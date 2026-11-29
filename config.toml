@@ -12,7 +12,6 @@ password = "admin"
 listen_addr = "0.0.0.0:10505"  # 127.0.0.1: only this device, 0.0.0.0: everything on LAN
 username = ""  # optional authentication for the exposed proxy
 password = ""
-
 # a leading period (.example.com) matches the domain and all of its
 # subdomains. without it only the exact domain matches.
 direct_domains = [
@@ -33,7 +32,6 @@ direct_domains = [
   ".parsimap.com",
   ".cafearz.com",
 ]
-
 # also accepts CIDRs
 direct_ips = [
   "10.0.0.0/8",
@@ -54,7 +52,6 @@ direct_ips = [
   "198.18.0.2",
   "185.38.109.201",
 ]
-
 blocked_domains = []
 blocked_ips = []
 
