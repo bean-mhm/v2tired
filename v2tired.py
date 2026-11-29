@@ -3705,7 +3705,7 @@ INDEX_HEAD: str = r"""<!doctype html>
       --veil: rgba(43, 18, 64, 0.55); --focus: #ff6a3d;
     }
     [data-palette="panda"] {
-      --paper: #efefef; --card: #ffffff; --ink: #141414; --pop: #444444;
+      --paper: #efefef; --card: #ffffff; --ink: #141414; --pop: #555555;
       --on-pop: #ffffff; --tint: #d6d6d6; --pop2: #333333; --mute: #707070;
       --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
     }
