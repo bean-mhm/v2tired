@@ -3820,12 +3820,12 @@ def main(argv: list[str] | None = None) -> int:
 
 FAVICON_SVG: str = """<svg xmlns="http://www.w3.org/2000/svg" \
 viewBox="0 0 64 64">
-  <circle cx="32" cy="32" r="30" fill="#fff"/>
-  <path d="M20 20 L44 20 L32 44 Z" fill="none" stroke="#000"
+  <circle cx="32" cy="32" r="32" fill="#fff"/>
+  <path d="M18 20 L46 20 L32 48 Z" fill="none" stroke="#000"
         stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="20" cy="20" r="4" fill="#000"/>
-  <circle cx="44" cy="20" r="4" fill="#000"/>
-  <circle cx="32" cy="44" r="4" fill="#000"/>
+  <circle cx="18" cy="20" r="5" fill="#000"/>
+  <circle cx="46" cy="20" r="5" fill="#000"/>
+  <circle cx="32" cy="48" r="5" fill="#000"/>
 </svg>"""
 
 INDEX_HEAD: str = r"""<!doctype html>
