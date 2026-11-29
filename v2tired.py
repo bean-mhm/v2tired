@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""v2tired: gathers and checks v2ray configs and exposes a socks proxy.
+"""v2tired keeps a SOCKS proxy on the best working V2Ray config.
 
-usage: python3 v2tired.py [--update-xray]
-
-the proxy always routes through the best working config found so far.
-settings live in config.toml, persistent data in state.toml, both next
-to this script. the control panel is a web page (see config.toml).
+it gathers share links from files and URLs, tests and scores configs,
+switches the proxy to a working config, and provides a web control panel.
+settings live in config.toml and persistent config data in state.toml.
 """
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import base64
 import binascii
@@ -448,6 +447,51 @@ SOURCE_URL: str = (
     "refs/heads/main/All_Configs_Sub.txt"
 )
 
+DEFAULT_DIRECT_DOMAINS: list = [
+    "localhost",
+    "google.com",
+    ".ir",
+    ".digikala.com",
+    ".eitaa.com",
+    ".wikishia.net",
+    ".utwente.nl",
+    ".par30games.net",
+    ".digikala.com",
+    ".gaplication.com",
+    ".snapp.taxi",
+    ".eitaa.com",
+    ".bale.ai",
+    ".thecaferobot.com",
+    ".parsimap.com",
+    ".cafearz.com",
+]
+DEFAULT_DIRECT_IPS: list = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "[::1]",
+    "[fc00::]/7",
+    "[fe80::]/10",
+    "185.166.104.30",
+    "2.189.68.106",
+    "185.166.104.6",
+    "2.188.186.84",
+    "2.189.58.63",
+    "198.18.0.2",
+    "2.188.186.88",
+    "198.18.0.2",
+    "185.38.109.201",
+]
+ROUTING_LIST_NAMES: tuple = (
+    "direct_domains",
+    "direct_ips",
+    "blocked_domains",
+    "blocked_ips",
+)
+
+
 DEFAULT_CONFIG_TEXT: str = "\n".join(
     [
         "[general]",
@@ -466,9 +510,25 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         'username = ""  # optional authentication for the exposed proxy',
         'password = ""',
         "",
+        "# a leading period (.example.com) matches the domain and all of its",
+        "# subdomains. without it only the exact domain matches.",
+        "direct_domains = [",
+        *[f'  {json.dumps(item, ensure_ascii=False)},'
+          for item in DEFAULT_DIRECT_DOMAINS],
+        "]",
+        "",
+        "# also accepts CIDRs",
+        "direct_ips = [",
+        *[f'  {json.dumps(item, ensure_ascii=False)},'
+          for item in DEFAULT_DIRECT_IPS],
+        "]",
+        "",
+        "blocked_domains = []",
+        "blocked_ips = []",
+        "",
         "[configs]",
         "refresh_interval_sec = 3600",
-        "recheck_active_config_interval_sec = 300.0",
+        "recheck_active_config_interval_sec = 120.0",
         "max_checks_per_refresh = 1000",
         "score_decay_rate = 0.65",
         "min_score = -0.5",
@@ -518,6 +578,10 @@ class Settings:
     socks_port: int
     socks_username: str
     socks_password: str
+    direct_domains: list
+    direct_ips: list
+    blocked_domains: list
+    blocked_ips: list
     refresh_interval_sec: float
     recheck_active_config_interval_sec: float
     max_checks_per_refresh: int
@@ -534,7 +598,9 @@ KNOWN_KEYS: dict = {
     "general": {"log_level", "verify_tls", "timeout_sec",
                 "max_redirects"},
     "control_panel": {"listen_addr", "password"},
-    "socks": {"listen_addr", "username", "password"},
+    "socks": {
+        "listen_addr", "username", "password", *ROUTING_LIST_NAMES,
+    },
     "configs": {
         "refresh_interval_sec",
         "recheck_active_config_interval_sec",
@@ -550,7 +616,14 @@ KNOWN_KEYS: dict = {
 }
 OPTIONAL_KEYS: dict = {
     "control_panel": {"password": ""},
-    "socks": {"username": "", "password": ""},
+    "socks": {
+        "username": "",
+        "password": "",
+        "direct_domains": DEFAULT_DIRECT_DOMAINS,
+        "direct_ips": DEFAULT_DIRECT_IPS,
+        "blocked_domains": [],
+        "blocked_ips": [],
+    },
     "configs": {
         "recheck_active_config_interval_sec": 300.0,
         "max_checks_per_refresh": 1000,
@@ -581,6 +654,20 @@ def read_value(table: dict, section: str, key: str, kind: str) -> Any:
     if not valid:
         raise ConfigError(f"[{section}] '{key}' must be of type {kind}")
     return float(value) if kind == "float" else value
+
+
+def read_string_list(table: dict, key: str) -> list:
+    """read a list of strings from [socks]."""
+    value = read_value(table, "socks", key, "list")
+    if not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"[socks] '{key}' must contain only strings")
+    converter = convert_domain_line if "domains" in key else convert_ip_line
+    for item in value:
+        try:
+            converter(item)
+        except ValueError as error:
+            raise ConfigError(f"[socks] '{key}': {error}")
+    return list(value)
 
 
 def parse_listen_addr(text: str, where: str) -> tuple:
@@ -682,6 +769,10 @@ def parse_settings_text(text: str) -> Settings:
     )
     username = read_value(socks, "socks", "username", "str")
     password = read_value(socks, "socks", "password", "str")
+    direct_domains = read_string_list(socks, "direct_domains")
+    direct_ips = read_string_list(socks, "direct_ips")
+    blocked_domains = read_string_list(socks, "blocked_domains")
+    blocked_ips = read_string_list(socks, "blocked_ips")
     if bool(username) != bool(password):
         raise ConfigError(
             "[socks] 'username' and 'password' must both be set or empty"
@@ -756,6 +847,10 @@ def parse_settings_text(text: str) -> Settings:
         socks_port=socks_port,
         socks_username=username,
         socks_password=password,
+        direct_domains=direct_domains,
+        direct_ips=direct_ips,
+        blocked_domains=blocked_domains,
+        blocked_ips=blocked_ips,
         refresh_interval_sec=interval,
         recheck_active_config_interval_sec=recheck,
         max_checks_per_refresh=max_checks,
@@ -812,51 +907,10 @@ class BlockedConfig:
     key: str
 
 
-DEFAULT_DIRECT_DOMAINS: list = [
-    "localhost",
-    "google.com",
-    ".ir",
-    ".digikala.com",
-    ".eitaa.com",
-    ".wikishia.net",
-    ".utwente.nl",
-    ".par30games.net",
-    ".digikala.com",
-    ".gaplication.com",
-    ".snapp.taxi",
-    ".eitaa.com",
-    ".bale.ai",
-    ".thecaferobot.com",
-    ".parsimap.com",
-    ".cafearz.com",
-]
-DEFAULT_DIRECT_IPS: list = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "[::1]",
-    "[fc00::]/7",
-    "[fe80::]/10",
-]
-LIST_NAMES: tuple = (
-    "direct_domains",
-    "direct_ips",
-    "blocked_domains",
-    "blocked_ips",
-)
-
 # all mutable state below is guarded by STATE_LOCK
 STATE_LOCK: threading.RLock = threading.RLock()
 configs: list = []  # list[Config], the global config list
 blocked_configs: list = []  # list[BlockedConfig]
-user_lists: dict = {
-    "direct_domains": list(DEFAULT_DIRECT_DOMAINS),
-    "direct_ips": list(DEFAULT_DIRECT_IPS),
-    "blocked_domains": [],
-    "blocked_ips": [],
-}
 auto_select: bool = True
 active_key: str | None = None
 active_name: str = ""
@@ -1984,7 +2038,32 @@ def toml_text(value: Any) -> str:
         return repr(value if math.isfinite(value) else 0.0)
     if isinstance(value, int):
         return str(value)
-    return json.dumps(str(value))
+    text = str(value)
+    text = text.encode("utf-16-le", "surrogatepass").decode(
+        "utf-16-le", "replace"
+    )
+    return json.dumps(text, ensure_ascii=False)
+
+
+def repair_toml_surrogates(text: str) -> str:
+    """repair JSON-style UTF-16 surrogate escapes found in old state files."""
+    pair = re.compile(
+        r"(?<!\\)\\u([dD][89aAbB][0-9a-fA-F]{2})"
+        r"\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    )
+
+    def combine(match: re.Match) -> str:
+        high = int(match.group(1), 16)
+        low = int(match.group(2), 16)
+        codepoint = 0x10000 + ((high - 0xD800) << 10) + low - 0xDC00
+        return chr(codepoint)
+
+    text = pair.sub(combine, text)
+    lone = re.compile(
+        r"(?<!\\)\\u(?:[dD][89aAbB][0-9a-fA-F]{2}"
+        r"|[dD][c-fC-F][0-9a-fA-F]{2})"
+    )
+    return lone.sub(lambda _match: "\\uFFFD", text)
 
 
 def dump_state_locked() -> str:
@@ -1998,13 +2077,6 @@ def dump_state_locked() -> str:
         "active_link = " + toml_text(active_link),
         "",
     ]
-    for name in LIST_NAMES:
-        if user_lists[name]:
-            lines.append(f"{name} = [")
-            lines += [f"  {toml_text(item)}," for item in user_lists[name]]
-            lines.append("]")
-        else:
-            lines.append(f"{name} = []")
     for config in configs:
         lines += [
             "",
@@ -2046,14 +2118,73 @@ def saver_loop() -> None:
         flush_state()
 
 
+def migrate_state_routing_lists(data: dict) -> bool:
+    """move legacy routing lists from state.toml into [socks]."""
+    global settings
+    if not any(name in data for name in ROUTING_LIST_NAMES):
+        return False
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as handle:
+            text = handle.read()
+        parsed = toml_loads(text)
+        socks = parsed.get("socks", {})
+        missing = [name for name in ROUTING_LIST_NAMES if name not in socks]
+        if not missing:
+            return True
+
+        lines = text.splitlines()
+        section_start = next(
+            index for index, line in enumerate(lines)
+            if line.strip() == "[socks]"
+        )
+        section_end = next(
+            (index for index in range(section_start + 1, len(lines))
+             if re.match(r"^\s*\[", lines[index])),
+            len(lines),
+        )
+        additions: list = []
+        for name in missing:
+            legacy = data.get(name)
+            values = (
+                legacy if isinstance(legacy, list)
+                and all(isinstance(item, str) for item in legacy)
+                else getattr(settings, name)
+            )
+            if name == "direct_domains":
+                additions.extend([
+                    "# a leading period (.example.com) matches the domain and",
+                    "# all of its subdomains. without it only the exact domain",
+                    "# matches.",
+                ])
+            elif name == "direct_ips":
+                additions.append("# also accepts CIDRs")
+            additions.append(f"{name} = [")
+            additions.extend(f"  {toml_text(item)}," for item in values)
+            additions.extend(["]", ""])
+        lines[section_end:section_end] = additions
+        updated = "\n".join(lines).rstrip() + "\n"
+        new_settings = parse_settings_text(updated)
+        write_text_atomic(CONFIG_PATH, updated)
+        settings = new_settings
+        LOG.info("migrated routing rules from state.toml to config.toml")
+    except (OSError, ValueError, ConfigError, StopIteration) as error:
+        LOG.warning(
+            "could not migrate routing rules from state.toml: %s", error
+        )
+        return False
+    return True
+
+
 def load_state() -> None:
-    """restore configs, blocked configs and lists from state.toml."""
+    """restore configs and blocked configs from state.toml."""
     global auto_select, active_key, active_name, active_link
     if not os.path.exists(STATE_PATH):
         return
     try:
         with open(STATE_PATH, encoding="utf-8") as handle:
-            data = toml_loads(handle.read())
+            raw = handle.read()
+        repaired = repair_toml_surrogates(raw)
+        data = toml_loads(repaired)
     except (OSError, ValueError) as error:
         backup = STATE_PATH + ".bad"
         LOG.error("state.toml unreadable (%s), moved to %s", error, backup)
@@ -2062,15 +2193,15 @@ def load_state() -> None:
         except OSError:
             pass
         return
+    if repaired != raw:
+        try:
+            write_text_atomic(STATE_PATH, repaired)
+        except OSError as error:
+            LOG.warning("could not rewrite repaired state.toml: %s", error)
 
+    legacy_routing_lists = migrate_state_routing_lists(data)
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
-        for name in LIST_NAMES:
-            value = data.get(name)
-            if isinstance(value, list) and all(
-                isinstance(item, str) for item in value
-            ):
-                user_lists[name] = list(value)
 
         # configs, skipping duplicates and anything unparsable
         seen: set = set()
@@ -2104,6 +2235,8 @@ def load_state() -> None:
         len(configs),
         len(blocked_configs),
     )
+    if legacy_routing_lists:
+        flush_state(force=True)
 
 
 # the main xray process (serves the exposed socks proxy)
@@ -2137,7 +2270,12 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
         with STATE_LOCK:
             link, name = active_link, active_name
             cfg = settings
-            lists = {key: list(value) for key, value in user_lists.items()}
+            lists = {
+                "direct_domains": list(cfg.direct_domains),
+                "direct_ips": list(cfg.direct_ips),
+                "blocked_domains": list(cfg.blocked_domains),
+                "blocked_ips": list(cfg.blocked_ips),
+            }
         if not link:
             return True
 
@@ -2745,14 +2883,52 @@ def mark_check_result(config: Config | None, outcome: tuple) -> None:
 
 
 def recheck_active() -> None:
-    """recheck the active config; switch or refresh if it stopped working."""
+    """recheck the active config or find one when the proxy is inactive."""
     with STATE_LOCK:
         link, key, name = active_link, active_key, active_name
         cfg = settings
         busy = refresh_running
-    if not link or busy:
+        best = (
+            max(configs, key=lambda item: item.score)
+            if not link and configs else None
+        )
+    if busy:
         return
-        
+
+    if not link:
+        if best is not None:
+            LOG.info(
+                "no active config; checking the best-scoring config '%s'",
+                best.name,
+            )
+            result = check_config_link(best.share_link, cfg)
+            if result is None:
+                return
+            mark_check_result(best, result)
+            if result[0]:
+                try:
+                    started = activate_config(best.key)
+                except KeyError:
+                    started = False
+                if started:
+                    LOG.info("selected active config '%s'", best.name)
+                    push_alert("info", f"selected active config: {best.name}")
+                    return
+                deactivate_config()
+                LOG.warning(
+                    "the best-scoring config '%s' passed its check but "
+                    "could not be activated",
+                    best.name,
+                )
+            else:
+                LOG.warning(
+                    "the best-scoring config '%s' failed its check", best.name
+                )
+        LOG.info("no working config is active, starting a refresh")
+        push_alert("info", "no working config is active, refreshing")
+        request_refresh()
+        return
+
     LOG.info("rechecking the active config '%s'", name)
     outcome = check_config_link(link, cfg)
     if outcome is None or outcome[0]:
@@ -2775,12 +2951,17 @@ def recheck_active() -> None:
         mark_check_result(best, result)
         if result[0]:
             try:
-                activate_config(best.key)
+                started = activate_config(best.key)
             except KeyError:
+                started = False
+            if started:
+                LOG.info("switched the active config to '%s'", best.name)
+                push_alert(
+                    "info", f"active config failed, switched to {best.name}"
+                )
                 return
-            LOG.info("switched the active config to '%s'", best.name)
-            push_alert("info", f"active config failed, switched to {best.name}")
-            return
+            deactivate_config()
+            LOG.warning("could not activate replacement config '%s'", best.name)
     LOG.info("no working replacement found, starting a refresh")
     push_alert("info", "active config failed, refreshing")
     request_refresh()
@@ -3125,37 +3306,11 @@ def api_settings_get(_query: dict) -> dict:
     with STATE_LOCK:
         return {
             "config_toml": config_text,
-            "lists": {k: "\n".join(v) for k, v in user_lists.items()},
             "blocked": [
                 {"key": b.key, "name": b.name, "share_link": b.share_link}
                 for b in blocked_configs
             ],
         }
-
-
-def api_settings_lists(body: dict) -> dict:
-    """save one of the four domain/ip lists and restart xray."""
-    name = str(body.get("name", ""))
-    if name not in LIST_NAMES:
-        raise ApiError("unknown list")
-    lines = [
-        line.strip()
-        for line in str(body.get("text", "")).splitlines()
-        if line.strip()
-    ]
-    converter = convert_domain_line if "domains" in name else convert_ip_line
-    for line in lines:
-        try:
-            converter(line)
-        except ValueError as error:
-            raise ApiError(str(error))
-    with STATE_LOCK:
-        changed = user_lists[name] != lines
-        user_lists[name] = lines
-        bump_rev()
-    if changed:
-        restart_main_xray()
-    return {"ok": True}
 
 
 def make_panel_server(cfg: Settings) -> http.server.ThreadingHTTPServer:
@@ -3191,10 +3346,12 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     # socks settings changed: restart xray
     socks_changed = (
         new.socks_host, new.socks_port, new.socks_username,
-        new.socks_password, new.log_level,
+        new.socks_password, new.direct_domains, new.direct_ips,
+        new.blocked_domains, new.blocked_ips, new.log_level,
     ) != (
         old.socks_host, old.socks_port, old.socks_username,
-        old.socks_password, old.log_level,
+        old.socks_password, old.direct_domains, old.direct_ips,
+        old.blocked_domains, old.blocked_ips, old.log_level,
     )
     if socks_changed and not restart_main_xray():
         notes.append("xray could not restart, check the logs")
@@ -3255,7 +3412,6 @@ POST_ROUTES: dict = {
     "/api/auto_select": api_auto_select,
     "/api/quit": api_quit,
     "/api/unblock": api_unblock,
-    "/api/settings/lists": api_settings_lists,
     "/api/check": api_check,
     "/api/local/add": api_local_add,
     "/api/local/remove": api_local_remove,
@@ -3437,12 +3593,32 @@ def warn_about_exposure(cfg: Settings) -> None:
         )
 
 
-def main() -> int:
+def build_argument_parser() -> argparse.ArgumentParser:
+    """build the command-line parser, including the generated help page."""
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description=(
+            "Keep a SOCKS proxy running through the best working V2Ray "
+            "config. v2tired gathers share links from files and URLs, "
+            "checks and scores them, switches configs when needed, and "
+            "provides a web control panel."
+        ),
+    )
+    parser.add_argument(
+        "--update-xray",
+        action="store_true",
+        help="download and install the latest Xray release before starting",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
     global settings, panel_server
+    args = build_argument_parser().parse_args(argv)
     check_environment()  # step 0
     settings = load_settings_file()  # step 3
     setup_logging(settings.log_level)
-    ensure_xray(force="--update-xray" in sys.argv)  # step 1
+    ensure_xray(force=args.update_xray)  # step 1
     ensure_fonts()
     load_state()
     warn_about_exposure(settings)
@@ -3699,6 +3875,8 @@ INDEX_HEAD: str = r"""<!doctype html>
     .sheet.tall { height: 100%; max-width: 1000px; }
     pre.logs { margin: 0; padding: 12px; overflow: auto; flex: 1;
       font: 12.5px/1.5 var(--mono); white-space: pre; }
+    pre.logs .log-warning { color: darkorange; font-weight: 700; }
+    pre.logs .log-error { color: darkred; font-weight: 700; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; }
 
     /* settings */
@@ -4231,6 +4409,16 @@ function show_login() {
 }
 
 // logs
+function log_line_html(line) {
+    const match = /^(\d{2}:\d{2}:\d{2}\s+)(WARNING|ERROR)(\s+.*)$/.exec(
+        line);
+    if (!match) {
+        return esc(line);
+    }
+    const level = match[2] === "WARNING" ? "warning" : "error";
+    return '<span class="log-' + level + '">' + esc(line) + "</span>";
+}
+
 async function load_logs() {
     try {
         const data = await api("logs?after=" + S.log_after);
@@ -4241,9 +4429,11 @@ async function load_logs() {
         if (data.lines.length) {
             const stick = pre.scrollHeight - pre.scrollTop -
                 pre.clientHeight < 40;
-            pre.textContent += data.lines.join("\n") + "\n";
+            pre.innerHTML += data.lines.map(log_line_html).join("\n") +
+                "\n";
             if (pre.textContent.length > 400000) {
-                pre.textContent = pre.textContent.slice(-300000);
+                pre.innerHTML = pre.textContent.slice(-300000)
+                    .split("\n").map(log_line_html).join("\n");
             }
             if (stick) {
                 pre.scrollTop = pre.scrollHeight;
@@ -4511,15 +4701,6 @@ function setup_editor() {
 }
 
 // settings page
-const LIST_TITLES = [
-    ["direct_domains", "direct domains (one per line)",
-        "a leading period (.example.com) matches the domain and all of " +
-        "its subdomains. without it only the exact domain matches."],
-    ["direct_ips", "direct IPs/CIDRs (one per line)", ""],
-    ["blocked_domains", "blocked domains (one per line)", ""],
-    ["blocked_ips", "blocked IPs/CIDRs (one per line)", ""]
-];
-
 function blocked_html(blocked) {
     if (!blocked.length) {
         return '<p class="hint">no blocked configs</p>';
@@ -4569,8 +4750,9 @@ async function show_settings() {
         '<div id="local-box"></div></section>' +
         '<section class="card"><div class="card-head"><h2>config.toml</h2>' +
         btn("save-config", "save", "save config.toml") + "</div>" +
-        '<p class="hint">changes apply immediately. invalid files are ' +
-        'not saved.</p><div class="editor"><pre id="cfg-hl" ' +
+        '<p class="hint">routing rules are under [socks]. changes apply ' +
+        'immediately. invalid files are not saved.</p>' +
+        '<div class="editor"><pre id="cfg-hl" ' +
         'aria-hidden="true"></pre><textarea id="cfg-text" ' +
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
@@ -4578,24 +4760,12 @@ async function show_settings() {
         '<p><button class="btn wide" data-action="show-logs">' +
         icon("terminal") + "show logs</button></p><div style=" +
         '"height:22px"></div>';
-    for (const [name, title, hint] of LIST_TITLES) {
-        html += '<section class="card"><div class="card-head"><h2>' +
-            esc(title) + "</h2>" +
-            btn("save-list", "save", "save " + title, "",
-                'data-name="' + name + '"') + "</div>" +
-            (hint ? '<p class="hint">' + esc(hint) + "</p>" : "") +
-            '<textarea class="mono" id="list-' + name + '" ' +
-            'spellcheck="false" wrap="off"></textarea></section>';
-    }
     html += '<details class="card"><summary>blocked configs (' +
         data.blocked.length + ")</summary><div style=" +
         '"margin-top:12px" id="blocked-box">' + blocked_html(data.blocked) +
         "</div></details>";
     $("#view").innerHTML = html;
     $("#cfg-text").value = data.config_toml;
-    for (const [name] of LIST_TITLES) {
-        $("#list-" + name).value = data.lists[name];
-    }
     setup_editor();
     $("#local-query").addEventListener("input", (event) => {
         S.local.query = event.target.value;
@@ -4893,11 +5063,6 @@ const ACTIONS = {
             item.classList.toggle("on", item === el));
     },
     "save-config": save_config,
-    "save-list": async (el) => {
-        const name = el.dataset.name;
-        await act("settings/lists", {name: name,
-            text: $("#list-" + name).value}, "saved, xray restarted");
-    },
     "unblock": async (el) => {
         await act("unblock", {key: el.dataset.key});
         show_settings();

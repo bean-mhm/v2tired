@@ -1,0 +1,74 @@
+[general]
+log_level = "info"  # error, warning, info, debug
+verify_tls = true
+timeout_sec = 10.0
+max_redirects = 10
+
+[control_panel]
+listen_addr = "127.0.0.1:7344"
+password = "admin"
+
+[socks]
+listen_addr = "0.0.0.0:10505"  # 127.0.0.1: only this device, 0.0.0.0: everything on LAN
+username = ""  # optional authentication for the exposed proxy
+password = ""
+
+# a leading period (.example.com) matches the domain and all of its
+# subdomains. without it only the exact domain matches.
+direct_domains = [
+  "localhost",
+  "google.com",
+  ".ir",
+  ".digikala.com",
+  ".eitaa.com",
+  ".wikishia.net",
+  ".utwente.nl",
+  ".par30games.net",
+  ".digikala.com",
+  ".gaplication.com",
+  ".snapp.taxi",
+  ".eitaa.com",
+  ".bale.ai",
+  ".thecaferobot.com",
+  ".parsimap.com",
+  ".cafearz.com",
+]
+
+# also accepts CIDRs
+direct_ips = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "[::1]",
+  "[fc00::]/7",
+  "[fe80::]/10",
+  "185.166.104.30",
+  "2.189.68.106",
+  "185.166.104.6",
+  "2.188.186.84",
+  "2.189.58.63",
+  "198.18.0.2",
+  "2.188.186.88",
+  "198.18.0.2",
+  "185.38.109.201",
+]
+
+blocked_domains = []
+blocked_ips = []
+
+[configs]
+refresh_interval_sec = 3600
+recheck_active_config_interval_sec = 120.0
+max_checks_per_refresh = 1000
+score_decay_rate = 0.65
+min_score = -0.5
+check_url = { url = "https://www.youtube.com/generate_204", status_code = 204 }
+speed_test_url = { url = "https://blog.adobe.com/en/publish/2026/11/10/media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg", md5 = "b547945fe30320ce3dfb2b65b85e8285" }
+top_configs_to_speed_test = 10
+max_concurrent_checks = 8
+sources = [
+  # { type = "file", path = "./configs.txt" },  # `.` is the script's parent directory
+  { type = "url", url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt" }
+]
