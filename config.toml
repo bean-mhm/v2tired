@@ -9,7 +9,7 @@ listen_addr = "127.0.0.1:7344"
 password = "admin"
 
 [socks]
-listen_addr = "0.0.0.0:10505"  # 127.0.0.1: only this device, 0.0.0.0: everything on LAN
+listen_addr = "127.0.0.1:10505"  # 127.0.0.1: only this device, 0.0.0.0: everything on LAN
 username = ""  # optional authentication for the exposed proxy
 password = ""
 # a leading period (.example.com) matches the domain and all of its
@@ -61,6 +61,7 @@ recheck_active_config_interval_sec = 120.0
 max_checks_per_refresh = 1000
 score_decay_rate = 0.65
 min_score = -0.5
+fail_penalty = 0.25
 check_url = { url = "https://www.youtube.com/generate_204", status_code = 204 }
 speed_test_url = { url = "https://blog.adobe.com/en/publish/2026/11/10/media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg", md5 = "b547945fe30320ce3dfb2b65b85e8285" }
 top_configs_to_speed_test = 10

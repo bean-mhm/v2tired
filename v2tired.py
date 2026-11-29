@@ -529,6 +529,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "max_checks_per_refresh = 1000",
         "score_decay_rate = 0.65",
         "min_score = -0.5",
+        "fail_penalty = 0.25",
         'check_url = { url = "https://www.youtube.com/generate_204", '
         "status_code = 204 }",
         'speed_test_url = { url = "%s", md5 = "%s" }'
@@ -584,6 +585,7 @@ class Settings:
     max_checks_per_refresh: int
     score_decay_rate: float
     min_score: float
+    fail_penalty: float
     check_url: CheckUrl
     speed_test_url: CheckUrl
     top_configs_to_speed_test: int
@@ -604,6 +606,7 @@ KNOWN_KEYS: dict = {
         "max_checks_per_refresh",
         "score_decay_rate",
         "min_score",
+        "fail_penalty",
         "check_url",
         "speed_test_url",
         "top_configs_to_speed_test",
@@ -622,8 +625,9 @@ OPTIONAL_KEYS: dict = {
         "blocked_ips": [],
     },
     "configs": {
-        "recheck_active_config_interval_sec": 300.0,
+        "recheck_active_config_interval_sec": 120.0,
         "max_checks_per_refresh": 1000,
+        "fail_penalty": 0.25,
     },
 }
 OLD_KEYS: set = {"check_urls", "check_timeout_sec", "check_max_redirects"}
@@ -779,6 +783,7 @@ def parse_settings_text(text: str) -> Settings:
     interval = read_value(configs, "configs", "refresh_interval_sec", "float")
     decay = read_value(configs, "configs", "score_decay_rate", "float")
     min_score = read_value(configs, "configs", "min_score", "float")
+    fail_penalty = read_value(configs, "configs", "fail_penalty", "float")
     workers = read_value(configs, "configs", "max_concurrent_checks", "int")
     top_n = read_value(configs, "configs", "top_configs_to_speed_test", "int")
     recheck = read_value(
@@ -801,6 +806,8 @@ def parse_settings_text(text: str) -> Settings:
         raise ConfigError(
             "[configs] 'score_decay_rate' must be >= 0 and < 1"
         )
+    if fail_penalty < 0:
+        raise ConfigError("[configs] 'fail_penalty' must be >= 0")
     if workers < 1:
         raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
     if top_n < 0:
@@ -853,6 +860,7 @@ def parse_settings_text(text: str) -> Settings:
         max_checks_per_refresh=max_checks,
         score_decay_rate=decay,
         min_score=min_score,
+        fail_penalty=fail_penalty,
         check_url=check_url,
         speed_test_url=speed_test_url,
         top_configs_to_speed_test=top_n,
@@ -888,13 +896,18 @@ def load_settings_file() -> Settings:
 class Config:
     name: str
     share_link: str
-    score: float = 0.0
+    score_base: float = 0.0  # earned by checks and speed tests
+    score_offset: float = 0.0  # constant shared by all configs
     avg_check_time: float = 999.0
     speed: float = 0.0  # bytes per second, 0 = never speed tested
     checked: bool = False  # true once a check has finished on this item
     never_remove: bool = False
     key: str = ""  # identity used for deduplication
     protocol: str = ""
+
+    def score(self) -> float:
+        """the score used for display, sorting and picking the best."""
+        return self.score_base + self.score_offset
 
 
 @dataclass
@@ -909,6 +922,7 @@ STATE_LOCK: threading.RLock = threading.RLock()
 configs: list = []  # list[Config], the global config list
 blocked_configs: list = []  # list[BlockedConfig]
 auto_select: bool = True
+global_score_offset: float = 0.0  # copied into every config
 active_key: str | None = None
 active_name: str = ""
 state_rev: int = 0
@@ -1311,6 +1325,7 @@ def make_config(link: str) -> Config | None:
         share_link=link.strip(),
         key=parsed.key,
         protocol=parsed.protocol,
+        score_offset=global_score_offset,
     )
 
 
@@ -2019,7 +2034,7 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
     speed = len(result.body) / result.elapsed_s
     speed_mib = speed / 1048576.0
     with STATE_LOCK:
-        config.score += speed_mib / (speed_mib + 2.0)
+        config.score_base += speed_mib / (speed_mib + 2.0)
         config.speed = speed
         bump_rev()
     return True
@@ -2069,6 +2084,7 @@ def dump_state_locked() -> str:
         "# v2tired state, managed automatically",
         "version = 1",
         "auto_select = " + toml_text(auto_select),
+        "score_offset = " + toml_text(float(global_score_offset)),
         "active_key = " + toml_text(active_key or ""),
         "active_name = " + toml_text(active_name),
         "active_link = " + toml_text(active_link),
@@ -2079,7 +2095,7 @@ def dump_state_locked() -> str:
             "",
             "[[configs]]",
             "share_link = " + toml_text(config.share_link),
-            "score = " + toml_text(float(config.score)),
+            "score_base = " + toml_text(float(config.score_base)),
             "avg_check_time = " + toml_text(float(config.avg_check_time)),
             "speed = " + toml_text(float(config.speed)),
             "checked = " + toml_text(config.checked),
@@ -2175,6 +2191,7 @@ def migrate_state_routing_lists(data: dict) -> bool:
 def load_state() -> None:
     """restore configs and blocked configs from state.toml."""
     global auto_select, active_key, active_name, active_link
+    global global_score_offset
     if not os.path.exists(STATE_PATH):
         return
     try:
@@ -2200,6 +2217,13 @@ def load_state() -> None:
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
 
+        # the shared offset must be set before configs are created
+        try:
+            offset = float(data.get("score_offset", 0.0))
+            global_score_offset = offset if math.isfinite(offset) else 0.0
+        except (TypeError, ValueError):
+            global_score_offset = 0.0
+
         # configs, skipping duplicates and anything unparsable
         seen: set = set()
         for item in data.get("configs", []):
@@ -2208,7 +2232,10 @@ def load_state() -> None:
                 continue
             seen.add(config.key)
             try:
-                config.score = float(item.get("score", 0.0))
+                # "score" is the name used by older state files
+                config.score_base = float(
+                    item.get("score_base", item.get("score", 0.0))
+                )
                 config.avg_check_time = float(item.get("avg_check_time", 999))
                 config.speed = float(item.get("speed", 0.0))
             except (TypeError, ValueError):
@@ -2552,9 +2579,6 @@ def load_source(
     return True
 
 
-FAILURE_PENALTY: float = 0.25
-
-
 def apply_check_result(
     config: Config, ok: bool, average_s: float, cfg: Settings
 ) -> None:
@@ -2562,15 +2586,16 @@ def apply_check_result(
     config.checked = True
     if not ok:
         config.avg_check_time = 999.0
-        config.score -= FAILURE_PENALTY
-        if config.score < cfg.min_score and not config.never_remove:
+        config.speed = 0.0  # shows as N/A
+        config.score_base -= cfg.fail_penalty
+        if config.score_base < cfg.min_score and not config.never_remove:
             if config in configs:
                 configs.remove(config)
         return
     config.avg_check_time = average_s
-    config.score += 1.0 + 1.0 / (average_s + 1.0)
-    if config.score < 0:
-        config.score = 0.0
+    config.score_base += 1.0 + 1.0 / (average_s + 1.0)
+    if config.score_base < 0:
+        config.score_base = 0.0
 
 
 def check_task(config: Config, cfg: Settings) -> None:
@@ -2591,6 +2616,34 @@ def check_task(config: Config, cfg: Settings) -> None:
         bump_rev()
 
 
+def restore_if_all_failed(snapshot: list, previous_scores: dict) -> None:
+    """undo the score changes of a refresh in which no sample passed.
+
+    the latest check times (999 = failed) are kept on purpose.
+    """
+    with STATE_LOCK:
+        if any(item.avg_check_time < 999.0 for item in snapshot):
+            return
+        text = (
+            f"all {len(snapshot)} samples failed the check, "
+            "restoring their scores."
+        )
+        blocked = {item.key for item in blocked_configs}
+        for item in snapshot:
+            item.score_base = previous_scores[id(item)]
+
+            # failures may have removed it from the list, put it back
+            if (
+                item not in configs
+                and item.key not in blocked
+                and find_config(item.key) is None
+            ):
+                configs.append(item)
+        bump_rev()
+    LOG.warning(text)
+    push_alert("info", text)
+
+
 def run_checks(
     cfg: Settings,
     selected: list | None = None,
@@ -2609,6 +2662,7 @@ def run_checks(
             LOG.info("checking a random sample of %d of %d configs",
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
+        previous_scores = {id(item): item.score_base for item in snapshot}
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
         bump_rev()
@@ -2616,6 +2670,8 @@ def run_checks(
         futures = [pool.submit(check_task, item, cfg) for item in snapshot]
         for future in futures:
             future.result()
+    if selected is None and snapshot and not aborted():
+        restore_if_all_failed(snapshot, previous_scores)
     return snapshot
 
 
@@ -2647,7 +2703,7 @@ def run_speed_tests(
         return
     with STATE_LOCK:
         passed = [c for c in checked if c.avg_check_time < 999.0]
-        passed.sort(key=lambda item: -item.score)
+        passed.sort(key=lambda item: -item.score())
         candidates = passed[:limit]
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(candidates)
@@ -2665,7 +2721,7 @@ def manual_check(key: str, with_speed: bool) -> None:
         if config is None:
             return
         cfg = settings
-        config.score *= cfg.score_decay_rate
+        config.score_base *= cfg.score_decay_rate
         name, link = config.name, config.share_link
         bump_rev()
     try:
@@ -2696,9 +2752,11 @@ def finish_refresh(cfg: Settings) -> None:
         configs[:] = [
             item
             for item in configs
-            if item.never_remove or not item.score < cfg.min_score
+            if item.never_remove or not item.score_base < cfg.min_score
         ]
-        configs.sort(key=lambda item: (-item.score, item.avg_check_time))
+        configs.sort(
+            key=lambda item: (-item.score(), item.avg_check_time)
+        )
         wanted = auto_select
         # only switch to a config whose latest check actually passed
         best = next(
@@ -2737,7 +2795,7 @@ def run_refresh_locked() -> None:
         refresh_phase = "reading sources"
         refresh_done = refresh_total = 0
         for config in configs:
-            config.score *= cfg.score_decay_rate
+            config.score_base *= cfg.score_decay_rate
         bump_rev()
     LOG.info("refresh started")
     try:
@@ -2876,6 +2934,8 @@ def mark_check_result(config: Config | None, outcome: tuple) -> None:
     with STATE_LOCK:
         config.checked = True
         config.avg_check_time = outcome[1] if outcome[0] else 999.0
+        if not outcome[0]:
+            config.speed = 0.0  # shows as N/A
         bump_rev()
 
 
@@ -2886,7 +2946,7 @@ def recheck_active() -> None:
         cfg = settings
         busy = refresh_running
         best = (
-            max(configs, key=lambda item: item.score)
+            max(configs, key=lambda item: item.score())
             if not link and configs else None
         )
     if busy:
@@ -2938,7 +2998,10 @@ def recheck_active() -> None:
             for item in configs
             if item.key != key and item.checked and item.avg_check_time < 999.0
         ]
-        best = max(others, key=lambda item: item.score) if others else None
+        best = (
+            max(others, key=lambda item: item.score())
+            if others else None
+        )
 
     # try the best other config that passed its last check
     if best is not None:
@@ -3062,6 +3125,7 @@ def status_payload() -> dict:
             "last_refresh_ts": last_refresh_end,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,
+            "score_offset": global_score_offset,
             "active_key": active_key,
             "active_name": active_name,
             "xray_running": main_xray_running(),
@@ -3083,7 +3147,7 @@ def api_configs(_query: dict) -> dict:
                 "key": item.key,
                 "name": item.name,
                 "share_link": item.share_link,
-                "score": round(item.score, 4),
+                "score": round(item.score(), 4),
                 "avg_check_time": round(item.avg_check_time, 3),
                 "speed": round(item.speed, 1),
                 "checked": item.checked,
@@ -3092,6 +3156,24 @@ def api_configs(_query: dict) -> dict:
             for item in configs
         ]
         return {"rev": state_rev, "configs": rows}
+
+
+def api_score_offset(body: dict) -> dict:
+    """set the constant score offset shared by all configs."""
+    global global_score_offset
+    value = body.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ApiError("the score offset must be a number")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ApiError("the score offset must be a finite number")
+    with STATE_LOCK:
+        global_score_offset = value
+        for item in configs:
+            item.score_offset = value
+        bump_rev()
+    LOG.info("score offset set to %s", value)
+    return {"ok": True, "value": value}
 
 
 def api_logs(query: dict) -> dict:
@@ -3151,7 +3233,7 @@ def api_speed_test_top(_body: dict) -> dict:
                 return {"ok": False}
             selected = sorted(
                 configs,
-                key=lambda item: (-item.score, item.avg_check_time),
+                key=lambda item: (-item.score(), item.avg_check_time),
             )[:TOP_SPEED_TEST_COUNT]
             if not selected:
                 return {"ok": True, "count": 0}
@@ -3159,7 +3241,7 @@ def api_speed_test_top(_body: dict) -> dict:
             cfg = settings
             CANCEL_REFRESH.clear()
             for config in selected:
-                config.score *= cfg.score_decay_rate
+                config.score_base *= cfg.score_decay_rate
             refresh_running = True
             refresh_phase = "checking top 10"
             refresh_done = 0
@@ -3403,6 +3485,7 @@ POST_ROUTES: dict = {
     "/api/block": api_block,
     "/api/refresh": api_refresh,
     "/api/speed_test_top": api_speed_test_top,
+    "/api/score_offset": api_score_offset,
     "/api/clear_refresh": api_clear_refresh,
     "/api/cancel_refresh": api_cancel_refresh,
     "/api/clear_failing": api_clear_failing,
@@ -4270,6 +4353,8 @@ function main_menu_items() {
     const on = S.status && S.status.auto_select;
     items.push({action: "auto-select", icon: "bolt",
         label: "auto select highest score: " + (on ? "on" : "off")});
+    items.push({action: "set-score-offset", icon: "sliders",
+        label: "set score offset"});
     items.push({action: "settings", icon: "sliders", label: "settings"});
     items.push({action: "quit", icon: "power", label: "shutdown"});
     return items;
@@ -4344,6 +4429,36 @@ function confirm_box(text, yes_label, on_yes) {
         close_overlay();
         on_yes();
     };
+}
+
+function input_box(title, label, initial, ok_label, on_ok) {
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:420px">' +
+        '<div class="sheet-head"><h2>' + esc(title) + "</h2></div>" +
+        '<div class="sheet-body"><div>' + esc(label) + "</div>" +
+        '<input type="text" id="input-value" inputmode="decimal" ' +
+        'autocomplete="off" value="' + esc(initial) + '">' +
+        '<div class="row"><button class="btn" id="input-ok">' +
+        esc(ok_label) + '</button><button class="btn" ' +
+        'data-action="close-overlay">cancel</button></div></div></div>');
+    const input = overlay.querySelector("#input-value");
+    const submit = () => {
+        const value = input.value.trim();
+        if (value === "" || !Number.isFinite(Number(value))) {
+            toast("enter a number", {bad: true});
+            return;
+        }
+        close_overlay();
+        on_ok(Number(value));
+    };
+    overlay.querySelector("#input-ok").onclick = submit;
+    input.onkeydown = (event) => {
+        if (event.key === "Enter") {
+            submit();
+        }
+    };
+    input.focus();
+    input.select();
 }
 
 function show_refresh_dialog() {
@@ -5044,6 +5159,12 @@ const ACTIONS = {
         "remove all configs and refresh from the sources?",
         "clear and refresh",
         () => act("clear_refresh", {}, "cleared, refreshing")),
+    "set-score-offset": () => input_box(
+        "set score offset",
+        "a constant added to the score of every config",
+        String(S.status ? S.status.score_offset : 0), "set",
+        (value) => act("score_offset", {value: value},
+            "score offset set to " + value)),
     "auto-select": () => act("auto_select",
         {value: !(S.status && S.status.auto_select)}),
     "settings": show_settings,
