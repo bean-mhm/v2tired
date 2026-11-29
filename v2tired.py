@@ -3875,8 +3875,8 @@ INDEX_HEAD: str = r"""<!doctype html>
     .sheet.tall { height: 100%; max-width: 1000px; }
     pre.logs { margin: 0; padding: 12px; overflow: auto; flex: 1;
       font: 12.5px/1.5 var(--mono); white-space: pre; }
-    pre.logs .log-warning { color: darkorange; font-weight: 700; }
-    pre.logs .log-error { color: darkred; font-weight: 700; }
+    pre.logs .log-warning { color: chocolate; font-weight: 700; }
+    pre.logs .log-error { color: crimson; font-weight: 700; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; }
 
     /* settings */
