@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 APP_NAME: str = "v2tired"
+VERSION: str = "0.1"
 MIN_PYTHON: tuple = (3, 8)
 SCRIPT_DIR: str = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH: str = os.path.join(SCRIPT_DIR, "config.toml")
@@ -2032,10 +2033,8 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
     if result.elapsed_s <= 0:
         return False
     speed = len(result.body) / result.elapsed_s
-    speed_mib = speed / 1048576.0
     with STATE_LOCK:
-        config.score_base += speed_mib / (speed_mib + 2.0)
-        config.speed = speed
+        update_config_score(config, cfg, speed=speed)
         bump_rev()
     return True
 
@@ -2579,23 +2578,39 @@ def load_source(
     return True
 
 
-def apply_check_result(
-    config: Config, ok: bool, average_s: float, cfg: Settings
+def update_config_score(
+    config: Config,
+    cfg: Settings,
+    check_result: tuple | None = None,
+    speed: float | None = None,
+    decay_rate: float = 1.0,
 ) -> None:
-    """update score and remove failing configs (caller holds the lock)."""
-    config.checked = True
-    if not ok:
-        config.avg_check_time = 999.0
-        config.speed = 0.0  # shows as N/A
-        config.score_base -= cfg.fail_penalty
-        if config.score_base < cfg.min_score and not config.never_remove:
-            if config in configs:
+    """apply score decay and all check or speed-test score changes."""
+    config.score_base *= decay_rate
+
+    if check_result is not None:
+        ok, average_s = check_result
+        config.checked = True
+        if not ok:
+            config.avg_check_time = 999.0
+            config.speed = 0.0  # shows as N/A
+            config.score_base -= cfg.fail_penalty
+            if (
+                config.score_base < cfg.min_score
+                and not config.never_remove
+                and config in configs
+            ):
                 configs.remove(config)
-        return
-    config.avg_check_time = average_s
-    config.score_base += 1.0 + 1.0 / (average_s + 1.0)
-    if config.score_base < 0:
-        config.score_base = 0.0
+        else:
+            config.avg_check_time = average_s
+            config.score_base += 1.0 + 1.0 / (average_s + 1.0)
+            if config.score_base < 0:
+                config.score_base = 0.0
+
+    if speed is not None:
+        speed_mib = speed / 1048576.0
+        config.score_base += speed_mib / (speed_mib + 2.0)
+        config.speed = speed
 
 
 def check_task(config: Config, cfg: Settings) -> None:
@@ -2612,7 +2627,7 @@ def check_task(config: Config, cfg: Settings) -> None:
         return
     with STATE_LOCK:
         refresh_done += 1
-        apply_check_result(config, outcome[0], outcome[1], cfg)
+        update_config_score(config, cfg, check_result=outcome)
         bump_rev()
 
 
@@ -2721,7 +2736,9 @@ def manual_check(key: str, with_speed: bool) -> None:
         if config is None:
             return
         cfg = settings
-        config.score_base *= cfg.score_decay_rate
+        update_config_score(
+            config, cfg, decay_rate=cfg.score_decay_rate
+        )
         name, link = config.name, config.share_link
         bump_rev()
     try:
@@ -2730,7 +2747,9 @@ def manual_check(key: str, with_speed: bool) -> None:
             return
         ok, seconds = outcome
         with STATE_LOCK:
-            apply_check_result(config, ok, seconds, cfg)
+            update_config_score(
+                config, cfg, check_result=(ok, seconds)
+            )
             bump_rev()
         if not ok:
             push_alert("info", f"{name}: check failed")
@@ -2795,7 +2814,9 @@ def run_refresh_locked() -> None:
         refresh_phase = "reading sources"
         refresh_done = refresh_total = 0
         for config in configs:
-            config.score_base *= cfg.score_decay_rate
+            update_config_score(
+                config, cfg, decay_rate=cfg.score_decay_rate
+            )
         bump_rev()
     LOG.info("refresh started")
     try:
@@ -2927,18 +2948,6 @@ def clear_failing_configs() -> int:
     return len(doomed)
 
 
-def mark_check_result(config: Config | None, outcome: tuple) -> None:
-    """record a recheck result on a config without touching its score."""
-    if config is None:
-        return
-    with STATE_LOCK:
-        config.checked = True
-        config.avg_check_time = outcome[1] if outcome[0] else 999.0
-        if not outcome[0]:
-            config.speed = 0.0  # shows as N/A
-        bump_rev()
-
-
 def recheck_active() -> None:
     """recheck the active config or find one when the proxy is inactive."""
     with STATE_LOCK:
@@ -2952,6 +2961,10 @@ def recheck_active() -> None:
     if busy:
         return
 
+    decay_rate = cfg.score_decay_rate ** (
+        cfg.recheck_active_config_interval_sec / cfg.refresh_interval_sec
+    )
+
     if not link:
         if best is not None:
             LOG.info(
@@ -2961,7 +2974,11 @@ def recheck_active() -> None:
             result = check_config_link(best.share_link, cfg)
             if result is None:
                 return
-            mark_check_result(best, result)
+            with STATE_LOCK:
+                update_config_score(
+                    best, cfg, check_result=result, decay_rate=decay_rate
+                )
+                bump_rev()
             if result[0]:
                 try:
                     started = activate_config(best.key)
@@ -2988,11 +3005,21 @@ def recheck_active() -> None:
 
     LOG.info("rechecking the active config '%s'", name)
     outcome = check_config_link(link, cfg)
-    if outcome is None or outcome[0]:
-        return  # aborted, or still working: nothing to do
-    LOG.warning("the active config '%s' has stopped working", name)
+    if outcome is None:
+        return
     with STATE_LOCK:
-        mark_check_result(find_config(key), outcome)
+        active_config = find_config(key)
+        if active_config is not None:
+            update_config_score(
+                active_config,
+                cfg,
+                check_result=outcome,
+                decay_rate=decay_rate,
+            )
+            bump_rev()
+        if outcome[0]:
+            return
+        LOG.warning("the active config '%s' has stopped working", name)
         others = [
             item
             for item in configs
@@ -3008,7 +3035,11 @@ def recheck_active() -> None:
         result = check_config_link(best.share_link, cfg)
         if result is None:
             return
-        mark_check_result(best, result)
+        with STATE_LOCK:
+            update_config_score(
+                best, cfg, check_result=result, decay_rate=decay_rate
+            )
+            bump_rev()
         if result[0]:
             try:
                 started = activate_config(best.key)
@@ -3241,7 +3272,9 @@ def api_speed_test_top(_body: dict) -> dict:
             cfg = settings
             CANCEL_REFRESH.clear()
             for config in selected:
-                config.score_base *= cfg.score_decay_rate
+                update_config_score(
+                    config, cfg, decay_rate=cfg.score_decay_rate
+                )
             refresh_running = True
             refresh_phase = "checking top 10"
             refresh_done = 0
@@ -3385,6 +3418,8 @@ def api_settings_get(_query: dict) -> dict:
     with STATE_LOCK:
         return {
             "config_toml": config_text,
+            "config_name": os.path.basename(CONFIG_PATH),
+            "version": VERSION,
             "blocked": [
                 {"key": b.key, "name": b.name, "share_link": b.share_link}
                 for b in blocked_configs
@@ -3568,6 +3603,14 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             self.send_bytes(200, INDEX_HTML.encode("utf-8"), "text/html")
             return
+        if parsed.path == "/favicon.svg":
+            self.send_bytes(
+                200,
+                FAVICON_SVG.encode("utf-8"),
+                "image/svg+xml",
+                cache="public, max-age=86400",
+            )
+            return
         if parsed.path.startswith("/fonts/"):
             self.send_font(parsed.path[len("/fonts/"):])
             return
@@ -3691,6 +3734,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "-c",
+        "--config",
+        metavar="FILE",
+        default=CONFIG_PATH,
+        help="use FILE instead of the default config.toml",
+    )
+    parser.add_argument(
         "--update-xray",
         action="store_true",
         help="force download and install the latest Xray release before starting",
@@ -3699,8 +3749,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global settings, panel_server
+    global settings, panel_server, CONFIG_PATH
     args = build_argument_parser().parse_args(argv)
+    CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
     check_environment()  # step 0
     settings = load_settings_file()  # step 3
     setup_logging(settings.log_level)
@@ -3747,12 +3798,23 @@ def main(argv: list[str] | None = None) -> int:
 
 # the control panel web page (one self-contained document)
 
+FAVICON_SVG: str = """<svg xmlns="http://www.w3.org/2000/svg" \
+viewBox="0 0 64 64">
+  <circle cx="32" cy="32" r="30" fill="#fff"/>
+  <path d="M20 20 L44 20 L32 44 Z" fill="none" stroke="#000"
+        stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="20" cy="20" r="4" fill="#000"/>
+  <circle cx="44" cy="20" r="4" fill="#000"/>
+  <circle cx="32" cy="44" r="4" fill="#000"/>
+</svg>"""
+
 INDEX_HEAD: str = r"""<!doctype html>
 <html lang="en" data-palette="flamingo">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>v2tired</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     @font-face {
       font-family: "Lato"; font-weight: 400; font-style: normal;
@@ -4866,8 +4928,9 @@ async function show_settings() {
         '<input type="text" id="local-query" autocomplete="off" ' +
         'placeholder="search by name or share link"></div>' +
         '<div id="local-box"></div></section>' +
-        '<section class="card"><div class="card-head"><h2>config.toml</h2>' +
-        btn("save-config", "save", "save config.toml") + "</div>" +
+        '<section class="card"><div class="card-head"><h2>' +
+        esc(data.config_name) + "</h2>" +
+        btn("save-config", "save", "save " + data.config_name) + "</div>" +
         '<p class="hint">routing rules are under [socks]. changes apply ' +
         'immediately. invalid files are not saved.</p>' +
         '<div class="editor"><pre id="cfg-hl" ' +
@@ -4882,6 +4945,10 @@ async function show_settings() {
         data.blocked.length + ")</summary><div style=" +
         '"margin-top:12px" id="blocked-box">' + blocked_html(data.blocked) +
         "</div></details>";
+    html += (
+        '<p class="hint" style="text-align:center;font-size:11px;' +
+        'margin:12px 0">v2tired v' + esc(data.version) + '</p>'
+    );
     $("#view").innerHTML = html;
     $("#cfg-text").value = data.config_toml;
     setup_editor();
