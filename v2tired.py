@@ -898,7 +898,7 @@ class Config:
     name: str
     share_link: str
     score_base: float = 0.0  # earned by checks and speed tests
-    score_offset: float = 0.0  # constant shared by all configs
+    score_offset: float = 0.0  # per-config score adjustment
     avg_check_time: float = 999.0
     speed: float = 0.0  # bytes per second, 0 = never speed tested
     checked: bool = False  # true once a check has finished on this item
@@ -923,7 +923,6 @@ STATE_LOCK: threading.RLock = threading.RLock()
 configs: list = []  # list[Config], the global config list
 blocked_configs: list = []  # list[BlockedConfig]
 auto_select: bool = True
-global_score_offset: float = 0.0  # copied into every config
 active_key: str | None = None
 active_name: str = ""
 state_rev: int = 0
@@ -1326,7 +1325,6 @@ def make_config(link: str) -> Config | None:
         share_link=link.strip(),
         key=parsed.key,
         protocol=parsed.protocol,
-        score_offset=global_score_offset,
     )
 
 
@@ -2083,7 +2081,6 @@ def dump_state_locked() -> str:
         "# v2tired state, managed automatically",
         "version = 1",
         "auto_select = " + toml_text(auto_select),
-        "score_offset = " + toml_text(float(global_score_offset)),
         "active_key = " + toml_text(active_key or ""),
         "active_name = " + toml_text(active_name),
         "active_link = " + toml_text(active_link),
@@ -2095,6 +2092,9 @@ def dump_state_locked() -> str:
             "[[configs]]",
             "share_link = " + toml_text(config.share_link),
             "score_base = " + toml_text(float(config.score_base)),
+            "score_offset = " + toml_text(
+                float(config.score_offset)
+            ),
             "avg_check_time = " + toml_text(float(config.avg_check_time)),
             "speed = " + toml_text(float(config.speed)),
             "checked = " + toml_text(config.checked),
@@ -2190,7 +2190,6 @@ def migrate_state_routing_lists(data: dict) -> bool:
 def load_state() -> None:
     """restore configs and blocked configs from state.toml."""
     global auto_select, active_key, active_name, active_link
-    global global_score_offset
     if not os.path.exists(STATE_PATH):
         return
     try:
@@ -2213,15 +2212,24 @@ def load_state() -> None:
             LOG.warning("could not rewrite repaired state.toml: %s", error)
 
     legacy_routing_lists = migrate_state_routing_lists(data)
+    saved_configs = data.get("configs", [])
+    score_offsets_need_migration = (
+        "score_offset" in data
+        or any(
+            isinstance(item, dict) and "score_offset" not in item
+            for item in saved_configs
+        )
+    )
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
 
-        # the shared offset must be set before configs are created
+        # migrate the old shared offset onto each saved config
         try:
-            offset = float(data.get("score_offset", 0.0))
-            global_score_offset = offset if math.isfinite(offset) else 0.0
+            legacy_offset = float(data.get("score_offset", 0.0))
+            if not math.isfinite(legacy_offset):
+                legacy_offset = 0.0
         except (TypeError, ValueError):
-            global_score_offset = 0.0
+            legacy_offset = 0.0
 
         # configs, skipping duplicates and anything unparsable
         seen: set = set()
@@ -2235,6 +2243,16 @@ def load_state() -> None:
                 config.score_base = float(
                     item.get("score_base", item.get("score", 0.0))
                 )
+            except (TypeError, ValueError):
+                pass
+            try:
+                offset = float(item.get("score_offset", legacy_offset))
+                config.score_offset = (
+                    offset if math.isfinite(offset) else legacy_offset
+                )
+            except (TypeError, ValueError):
+                config.score_offset = legacy_offset
+            try:
                 config.avg_check_time = float(item.get("avg_check_time", 999))
                 config.speed = float(item.get("speed", 0.0))
             except (TypeError, ValueError):
@@ -2258,7 +2276,7 @@ def load_state() -> None:
         len(configs),
         len(blocked_configs),
     )
-    if legacy_routing_lists:
+    if legacy_routing_lists or score_offsets_need_migration:
         flush_state(force=True)
 
 
@@ -3156,7 +3174,6 @@ def status_payload() -> dict:
             "last_refresh_ts": last_refresh_end,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,
-            "score_offset": global_score_offset,
             "active_key": active_key,
             "active_name": active_name,
             "xray_running": main_xray_running(),
@@ -3179,6 +3196,7 @@ def api_configs(_query: dict) -> dict:
                 "name": item.name,
                 "share_link": item.share_link,
                 "score": round(item.score(), 4),
+                "score_offset": item.score_offset,
                 "avg_check_time": round(item.avg_check_time, 3),
                 "speed": round(item.speed, 1),
                 "checked": item.checked,
@@ -3190,8 +3208,8 @@ def api_configs(_query: dict) -> dict:
 
 
 def api_score_offset(body: dict) -> dict:
-    """set the constant score offset shared by all configs."""
-    global global_score_offset
+    """set the score offset for one config."""
+    key = str(body.get("key", ""))
     value = body.get("value")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ApiError("the score offset must be a number")
@@ -3199,12 +3217,14 @@ def api_score_offset(body: dict) -> dict:
     if not math.isfinite(value):
         raise ApiError("the score offset must be a finite number")
     with STATE_LOCK:
-        global_score_offset = value
-        for item in configs:
-            item.score_offset = value
+        config = find_config(key)
+        if config is None:
+            raise ApiError("config not found", 404)
+        config.score_offset = value
+        name = config.name
         bump_rev()
-    LOG.info("score offset set to %s", value)
-    return {"ok": True, "value": value}
+    LOG.info("score offset for %s set to %s", name, value)
+    return {"ok": True, "key": key, "value": value}
 
 
 def api_logs(query: dict) -> dict:
@@ -4415,8 +4435,6 @@ function main_menu_items() {
     const on = S.status && S.status.auto_select;
     items.push({action: "auto-select", icon: "bolt",
         label: "auto select highest score: " + (on ? "on" : "off")});
-    items.push({action: "set-score-offset", icon: "sliders",
-        label: "set score offset"});
     items.push({action: "settings", icon: "sliders", label: "settings"});
     items.push({action: "quit", icon: "power", label: "shutdown"});
     return items;
@@ -4431,8 +4449,12 @@ function row_menu_items(key) {
         {action: "check-speed", icon: "bolt", key: key,
             label: "check + speed test"}
     ];
+    const score_offset = {
+        action: "set-score-offset", icon: "sliders", key: key,
+        label: "set score offset"
+    };
     if (!narrow) {
-        return checks;
+        return checks.concat([score_offset]);
     }
     return [
         {action: "copy", icon: "copy", key: key, label: "copy share link"},
@@ -4440,7 +4462,7 @@ function row_menu_items(key) {
             label: "set as active"},
         {action: "pin", icon: pinned ? "pin_on" : "pin", key: key,
             label: pinned ? "never remove: on" : "never remove"}
-    ].concat(checks, [
+    ].concat(checks, [score_offset], [
         {action: "remove", icon: "trash", key: key, label: "remove"},
         {action: "block", icon: "block", key: key,
             label: "block (remove & never add)"}
@@ -5226,12 +5248,20 @@ const ACTIONS = {
         "remove all configs and refresh from the sources?",
         "clear and refresh",
         () => act("clear_refresh", {}, "cleared, refreshing")),
-    "set-score-offset": () => input_box(
-        "set score offset",
-        "a constant added to the score of every config",
-        String(S.status ? S.status.score_offset : 0), "set",
-        (value) => act("score_offset", {value: value},
-            "score offset set to " + value)),
+    "set-score-offset": (el) => {
+        const key = row_key(el);
+        const config = S.configs.find((item) => item.key === key);
+        if (!config) {
+            toast("config not found", {bad: true});
+            return;
+        }
+        input_box(
+            "set score offset",
+            "a constant added to the score of this config",
+            String(config.score_offset || 0), "set",
+            (value) => act("score_offset", {key: key, value: value},
+                "score offset set to " + value));
+    },
     "auto-select": () => act("auto_select",
         {value: !(S.status && S.status.auto_select)}),
     "settings": show_settings,
