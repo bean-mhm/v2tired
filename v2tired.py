@@ -3601,7 +3601,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "keep a SOCKS proxy running through the best working V2Ray "
             "config. v2tired gathers share links from files and URLs, "
             "checks and scores them, switches configs when needed, and "
-            "provides a web control panel."
+            "provides a web control panel.\n"
+            "\n"
+            "NOTE: if you want to route this device's traffic through v2tired, "
+            "make sure v2tired is excluded and not routed through itself! for "
+            "example, use direct connections for 'python', 'python3', 'py', "
+            "and 'xray'. on Android, tell your VPN to bypass the Termux app."
         ),
     )
     parser.add_argument(
