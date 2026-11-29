@@ -2614,7 +2614,7 @@ def update_config_score(
             config.speed = 0.0  # shows as N/A
             config.score_base -= cfg.fail_penalty
             if (
-                config.score_base < cfg.min_score
+                config.score() < cfg.min_score
                 and not config.never_remove
                 and config in configs
             ):
@@ -2789,7 +2789,7 @@ def finish_refresh(cfg: Settings) -> None:
         configs[:] = [
             item
             for item in configs
-            if item.never_remove or not item.score_base < cfg.min_score
+            if item.never_remove or not item.score() < cfg.min_score
         ]
         configs.sort(
             key=lambda item: (-item.score(), item.avg_check_time)
