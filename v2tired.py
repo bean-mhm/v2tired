@@ -3598,7 +3598,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
         description=(
-            "Keep a SOCKS proxy running through the best working V2Ray "
+            "keep a SOCKS proxy running through the best working V2Ray "
             "config. v2tired gathers share links from files and URLs, "
             "checks and scores them, switches configs when needed, and "
             "provides a web control panel."
@@ -3607,7 +3607,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--update-xray",
         action="store_true",
-        help="download and install the latest Xray release before starting",
+        help="force download and install the latest Xray release before starting",
     )
     return parser
 
