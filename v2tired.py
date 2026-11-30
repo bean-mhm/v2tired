@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 APP_NAME: str = "v2tired"
@@ -58,10 +58,35 @@ XRAY_DOWNLOAD_BASE: str = (
 USER_AGENT: str = "v2tired/1.0 (+xray config checker)"
 SOURCE_MAX_BYTES: int = 32 * 1024 * 1024
 CHECK_MAX_BYTES: int = 64 * 1024 * 1024
+SEC_PER_MIN: float = 60.0
 
 # set by check_environment(), these modules are optional at import time
 toml_loads: Callable[[str], dict] = lambda text: {}
 ssl: Any = None
+
+
+# stable clock for all interval timing
+
+def pick_stable_clock() -> Callable[[], float]:
+    """return a clock that never jumps and keeps counting during sleep.
+
+    CLOCK_BOOTTIME keeps running while a phone is suspended. the plain
+    monotonic clock stops then, and the wall clock can be stepped
+    forwards or backwards by the system, so neither is dependable for
+    "run again in N minutes" on android.
+    """
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock_id is not None:
+        try:
+            time.clock_gettime(clock_id)
+        except OSError:
+            pass
+        else:
+            return lambda: time.clock_gettime(clock_id)
+    return time.monotonic
+
+
+stable_clock_s: Callable[[], float] = pick_stable_clock()
 
 
 # step 0: environment detection and dependency checks
@@ -525,10 +550,12 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "blocked_ips = []",
         "",
         "[configs]",
-        "refresh_interval_sec = 3600",
-        "recheck_active_config_interval_sec = 120.0",
+        "refresh_interval_min = 60  # minutes",
+        "recheck_active_config_interval_min = 2.0  # minutes",
         "max_checks_per_refresh = 1000",
-        "score_decay_rate = 0.65",
+        "n_recorded_checks_for_bonus = 24",
+        "max_score = 5.0",
+        "max_score_smoothing = 0.5",
         "min_score = -0.5",
         "fail_penalty = 0.25",
         'check_url = { url = "https://www.youtube.com/generate_204", '
@@ -581,10 +608,12 @@ class Settings:
     direct_ips: list
     blocked_domains: list
     blocked_ips: list
-    refresh_interval_sec: float
-    recheck_active_config_interval_sec: float
+    refresh_interval_min: float
+    recheck_active_config_interval_min: float
     max_checks_per_refresh: int
-    score_decay_rate: float
+    n_recorded_checks_for_bonus: int
+    max_score: float
+    max_score_smoothing: float
     min_score: float
     fail_penalty: float
     check_url: CheckUrl
@@ -602,10 +631,12 @@ KNOWN_KEYS: dict = {
         "listen_addr", "username", "password", *ROUTING_LIST_NAMES,
     },
     "configs": {
-        "refresh_interval_sec",
-        "recheck_active_config_interval_sec",
+        "refresh_interval_min",
+        "recheck_active_config_interval_min",
         "max_checks_per_refresh",
-        "score_decay_rate",
+        "n_recorded_checks_for_bonus",
+        "max_score",
+        "max_score_smoothing",
         "min_score",
         "fail_penalty",
         "check_url",
@@ -626,12 +657,27 @@ OPTIONAL_KEYS: dict = {
         "blocked_ips": [],
     },
     "configs": {
-        "recheck_active_config_interval_sec": 120.0,
+        "recheck_active_config_interval_min": 2.0,
         "max_checks_per_refresh": 1000,
+        "n_recorded_checks_for_bonus": 24,
+        "max_score": 5.0,
+        "max_score_smoothing": 0.5,
         "fail_penalty": 0.25,
     },
 }
 OLD_KEYS: set = {"check_urls", "check_timeout_sec", "check_max_redirects"}
+
+# keys renamed or removed since the last release, with advice for the user
+OUTDATED_KEY_ADVICE: dict = {
+    "refresh_interval_sec": (
+        "renamed to 'refresh_interval_min' and now counts minutes"
+    ),
+    "recheck_active_config_interval_sec": (
+        "renamed to 'recheck_active_config_interval_min' and now counts "
+        "minutes"
+    ),
+    "score_decay_rate": "removed (score decay no longer exists), delete it",
+}
 _MISSING: object = object()
 
 
@@ -733,6 +779,11 @@ def parse_settings_text(text: str) -> Settings:
         if not isinstance(data.get(section), dict):
             raise ConfigError(f"missing section [{section}]")
         for key in data[section]:
+            if key in OUTDATED_KEY_ADVICE:
+                raise ConfigError(
+                    f"[{section}] '{key}' is outdated: "
+                    + OUTDATED_KEY_ADVICE[key]
+                )
             if key in OLD_KEYS:
                 raise ConfigError(
                     f"[{section}] '{key}' is from an older version, see the "
@@ -781,31 +832,41 @@ def parse_settings_text(text: str) -> Settings:
         )
 
     # numeric settings of [configs]
-    interval = read_value(configs, "configs", "refresh_interval_sec", "float")
-    decay = read_value(configs, "configs", "score_decay_rate", "float")
+    interval = read_value(configs, "configs", "refresh_interval_min", "float")
+    bonus_checks = read_value(
+        configs, "configs", "n_recorded_checks_for_bonus", "int"
+    )
+    max_score = read_value(configs, "configs", "max_score", "float")
+    smoothing = read_value(configs, "configs", "max_score_smoothing", "float")
     min_score = read_value(configs, "configs", "min_score", "float")
     fail_penalty = read_value(configs, "configs", "fail_penalty", "float")
     workers = read_value(configs, "configs", "max_concurrent_checks", "int")
     top_n = read_value(configs, "configs", "top_configs_to_speed_test", "int")
     recheck = read_value(
-        configs, "configs", "recheck_active_config_interval_sec", "float"
+        configs, "configs", "recheck_active_config_interval_min", "float"
     )
     max_checks = read_value(
         configs, "configs", "max_checks_per_refresh", "int"
     )
     if recheck <= 0:
         raise ConfigError(
-            "[configs] 'recheck_active_config_interval_sec' must be positive"
+            "[configs] 'recheck_active_config_interval_min' must be positive"
         )
     if max_checks < 0:
         raise ConfigError(
             "[configs] 'max_checks_per_refresh' must be >= 0 (0 = no limit)"
         )
     if interval <= 0:
-        raise ConfigError("[configs] 'refresh_interval_sec' must be positive")
-    if not 0 <= decay < 1:
+        raise ConfigError("[configs] 'refresh_interval_min' must be positive")
+    if bonus_checks < 1:
         raise ConfigError(
-            "[configs] 'score_decay_rate' must be >= 0 and < 1"
+            "[configs] 'n_recorded_checks_for_bonus' must be >= 1"
+        )
+    if not math.isfinite(max_score):
+        raise ConfigError("[configs] 'max_score' must be a finite number")
+    if not (math.isfinite(smoothing) and smoothing >= 0):
+        raise ConfigError(
+            "[configs] 'max_score_smoothing' must be >= 0 and finite"
         )
     if fail_penalty < 0:
         raise ConfigError("[configs] 'fail_penalty' must be >= 0")
@@ -856,10 +917,12 @@ def parse_settings_text(text: str) -> Settings:
         direct_ips=direct_ips,
         blocked_domains=blocked_domains,
         blocked_ips=blocked_ips,
-        refresh_interval_sec=interval,
-        recheck_active_config_interval_sec=recheck,
+        refresh_interval_min=interval,
+        recheck_active_config_interval_min=recheck,
         max_checks_per_refresh=max_checks,
-        score_decay_rate=decay,
+        n_recorded_checks_for_bonus=bonus_checks,
+        max_score=max_score,
+        max_score_smoothing=smoothing,
         min_score=min_score,
         fail_penalty=fail_penalty,
         check_url=check_url,
@@ -893,12 +956,23 @@ def load_settings_file() -> Settings:
 
 # config model and global state (step 6)
 
+def smoothmin(a: float, b: float, k: float) -> float:
+    """quartic smooth minimum of a and b, rounded off over a width of k."""
+    k *= 16.0 / 3.0
+    if k <= 0.0:
+        return min(a, b)  # no smoothing, avoids dividing by zero
+    h = max(k - abs(a - b), 0.0) / k
+    return min(a, b) - h * h * h * (4.0 - h) * k * (1.0 / 16.0)
+
+
 @dataclass(eq=False)
 class Config:
     name: str
     share_link: str
     score_base: float = 0.0  # earned by checks and speed tests
     score_offset: float = 0.0  # per-config score adjustment
+    # outcome of the latest checks, oldest first, newest last
+    recent_checks: list = field(default_factory=list)
     avg_check_time: float = 999.0
     speed: float = 0.0  # bytes per second, 0 = never speed tested
     checked: bool = False  # true once a check has finished on this item
@@ -908,7 +982,15 @@ class Config:
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
-        return self.score_base + self.score_offset
+        cfg = settings
+
+        # share of the last n recorded checks that passed
+        count = cfg.n_recorded_checks_for_bonus
+        passed = sum(self.recent_checks[-count:])
+        bonus = passed / count
+
+        unclamped = self.score_base + bonus + self.score_offset
+        return smoothmin(unclamped, cfg.max_score, cfg.max_score_smoothing)
 
 
 @dataclass
@@ -1287,7 +1369,12 @@ def parse_share_link(link: str) -> ParsedLink:
             return parse_vmess(rest)
         if scheme == "ss":
             return parse_shadowsocks(rest)
-    except (KeyError, TypeError, binascii.Error) as error:
+    except ShareLinkError:
+        raise
+    except (
+        KeyError, TypeError, ValueError, IndexError, AttributeError,
+        binascii.Error,
+    ) as error:
         raise ShareLinkError(f"malformed link: {error}")
     raise ShareLinkError(f"unsupported scheme '{scheme}'")
 
@@ -2095,6 +2182,9 @@ def dump_state_locked() -> str:
             "score_offset = " + toml_text(
                 float(config.score_offset)
             ),
+            "recent_checks = " + toml_text(
+                "".join("1" if ok else "0" for ok in config.recent_checks)
+            ),
             "avg_check_time = " + toml_text(float(config.avg_check_time)),
             "speed = " + toml_text(float(config.speed)),
             "checked = " + toml_text(config.checked),
@@ -2259,6 +2349,14 @@ def load_state() -> None:
                 pass
             config.checked = bool(item.get("checked", False))
             config.never_remove = bool(item.get("never_remove", False))
+
+            # check history is stored as a string of 1 (passed) and 0
+            history = item.get("recent_checks", "")
+            if isinstance(history, str):
+                limit = settings.n_recorded_checks_for_bonus
+                config.recent_checks = [
+                    char == "1" for char in history if char in "01"
+                ][-limit:]
             configs.append(config)
         for item in data.get("blocked", []):
             config = make_config(str(item.get("share_link", "")))
@@ -2511,7 +2609,7 @@ refresh_running: bool = False
 refresh_phase: str = ""
 refresh_done: int = 0
 refresh_total: int = 0
-last_refresh_end: float | None = None
+last_refresh_end: float | None = None  # stable_clock_s() value
 
 
 def add_links(links: list) -> tuple:
@@ -2601,14 +2699,16 @@ def update_config_score(
     cfg: Settings,
     check_result: tuple | None = None,
     speed: float | None = None,
-    decay_rate: float = 1.0,
 ) -> None:
-    """apply score decay and all check or speed-test score changes."""
-    config.score_base *= decay_rate
-
+    """apply check and speed-test score changes and record the check."""
     if check_result is not None:
         ok, average_s = check_result
         config.checked = True
+
+        # remember the outcome, keeping only the latest recorded checks
+        config.recent_checks.append(bool(ok))
+        del config.recent_checks[:-cfg.n_recorded_checks_for_bonus]
+
         if not ok:
             config.avg_check_time = 999.0
             config.speed = 0.0  # shows as N/A
@@ -2649,8 +2749,10 @@ def check_task(config: Config, cfg: Settings) -> None:
         bump_rev()
 
 
-def restore_if_all_failed(snapshot: list, previous_scores: dict) -> None:
+def restore_if_all_failed(snapshot: list, previous_states: dict) -> None:
     """undo the score changes of a refresh in which no sample passed.
+
+    this restores both score_base and the recorded check history.
 
     the latest check times (999 = failed) are kept on purpose.
     """
@@ -2663,7 +2765,7 @@ def restore_if_all_failed(snapshot: list, previous_scores: dict) -> None:
         )
         blocked = {item.key for item in blocked_configs}
         for item in snapshot:
-            item.score_base = previous_scores[id(item)]
+            item.score_base, item.recent_checks = previous_states[id(item)]
 
             # failures may have removed it from the list, put it back
             if (
@@ -2695,7 +2797,10 @@ def run_checks(
             LOG.info("checking a random sample of %d of %d configs",
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
-        previous_scores = {id(item): item.score_base for item in snapshot}
+        previous_states = {
+            id(item): (item.score_base, list(item.recent_checks))
+            for item in snapshot
+        }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
         bump_rev()
@@ -2704,7 +2809,7 @@ def run_checks(
         for future in futures:
             future.result()
     if selected is None and snapshot and not aborted():
-        restore_if_all_failed(snapshot, previous_scores)
+        restore_if_all_failed(snapshot, previous_states)
     return snapshot
 
 
@@ -2754,11 +2859,7 @@ def manual_check(key: str, with_speed: bool) -> None:
         if config is None:
             return
         cfg = settings
-        update_config_score(
-            config, cfg, decay_rate=cfg.score_decay_rate
-        )
         name, link = config.name, config.share_link
-        bump_rev()
     try:
         outcome = check_config_link(link, cfg)
         if outcome is None:
@@ -2823,7 +2924,7 @@ def run_refresh() -> None:
 
 
 def run_refresh_locked() -> None:
-    """one full refresh: decay, sources, checks, prune, select."""
+    """one full refresh: sources, checks, prune, select."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
     CANCEL_REFRESH.clear()
     with STATE_LOCK:
@@ -2831,10 +2932,6 @@ def run_refresh_locked() -> None:
         refresh_running = True
         refresh_phase = "reading sources"
         refresh_done = refresh_total = 0
-        for config in configs:
-            update_config_score(
-                config, cfg, decay_rate=cfg.score_decay_rate
-            )
         bump_rev()
     LOG.info("refresh started")
     try:
@@ -2887,7 +2984,7 @@ def run_refresh_locked() -> None:
 def run_top_speed_test(
     cfg: Settings, selected: list
 ) -> None:
-    """decay, check and speed test the selected top configs."""
+    """check and speed test the selected top configs."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
     try:
         checked = run_checks(cfg, selected, "checking top 10")
@@ -2979,10 +3076,6 @@ def recheck_active() -> None:
     if busy:
         return
 
-    decay_rate = cfg.score_decay_rate ** (
-        cfg.recheck_active_config_interval_sec / cfg.refresh_interval_sec
-    )
-
     if not link:
         if best is not None:
             LOG.info(
@@ -2993,9 +3086,7 @@ def recheck_active() -> None:
             if result is None:
                 return
             with STATE_LOCK:
-                update_config_score(
-                    best, cfg, check_result=result, decay_rate=decay_rate
-                )
+                update_config_score(best, cfg, check_result=result)
                 bump_rev()
             if result[0]:
                 try:
@@ -3029,10 +3120,7 @@ def recheck_active() -> None:
         active_config = find_config(key)
         if active_config is not None:
             update_config_score(
-                active_config,
-                cfg,
-                check_result=outcome,
-                decay_rate=decay_rate,
+                active_config, cfg, check_result=outcome
             )
             bump_rev()
         if outcome[0]:
@@ -3054,9 +3142,7 @@ def recheck_active() -> None:
         if result is None:
             return
         with STATE_LOCK:
-            update_config_score(
-                best, cfg, check_result=result, decay_rate=decay_rate
-            )
+            update_config_score(best, cfg, check_result=result)
             bump_rev()
         if result[0]:
             try:
@@ -3078,40 +3164,39 @@ def recheck_active() -> None:
 
 def recheck_loop() -> None:
     """background thread running recheck_active() on its own interval."""
-    last = time.time()
+    last_s = stable_clock_s()
     while not STOP.wait(1.0):
-        now = time.time()
-        if now < last:
-            last = now  # the clock was set backwards
         with STATE_LOCK:
-            interval = settings.recheck_active_config_interval_sec
-        if now - last < interval:
+            interval_s = (
+                settings.recheck_active_config_interval_min * SEC_PER_MIN
+            )
+        if stable_clock_s() - last_s < interval_s:
             continue
         try:
             recheck_active()
         except Exception:
             LOG.exception("recheck of the active config failed")
-        last = time.time()
+        last_s = stable_clock_s()
 
 
 def scheduler_loop() -> None:
     """run refreshes at startup, on request, and every interval.
 
-    all timing uses the wall clock and waits at most a few seconds at a
-    time. a single long wait would be wrong: the monotonic clock behind
-    it stops while a phone is suspended, so a refresh could be delayed
-    for hours after the device wakes up.
+    all timing uses stable_clock_s(), which ignores wall-clock changes and
+    keeps counting while a phone sleeps. waits stay at a few seconds at
+    most so requests and setting changes are noticed quickly.
     """
     global refresh_requested, last_refresh_end
     while not STOP.is_set():
-        now = time.time()
+        now_s = stable_clock_s()
         with STATE_LOCK:
-            if last_refresh_end and now < last_refresh_end:
-                last_refresh_end = now  # the clock was set backwards
-            interval = settings.refresh_interval_sec
-            due = last_refresh_end + interval if last_refresh_end else 0.0
+            interval_s = settings.refresh_interval_min * SEC_PER_MIN
+            due_s = (
+                last_refresh_end + interval_s
+                if last_refresh_end is not None else 0.0
+            )
             requested = refresh_requested
-        if requested or now >= due:
+        if requested or now_s >= due_s:
             with STATE_LOCK:
                 refresh_requested = False
             try:
@@ -3120,10 +3205,10 @@ def scheduler_loop() -> None:
                 LOG.exception("refresh failed")
             # the interval timer restarts once the refresh is finished
             with STATE_LOCK:
-                last_refresh_end = time.time()
+                last_refresh_end = stable_clock_s()
                 bump_rev()
             continue
-        WAKE.wait(min(5.0, max(0.0, due - now)))
+        WAKE.wait(min(5.0, max(0.0, due_s - now_s)))
         WAKE.clear()
 
 
@@ -3161,17 +3246,22 @@ def status_payload() -> dict:
     """small, frequently polled summary of the program state."""
     with STATE_LOCK:
         cfg = settings
-        next_ts = None
-        if not refresh_running and last_refresh_end:
-            next_ts = last_refresh_end + cfg.refresh_interval_sec
+        now_ts = time.time()
+
+        # last_refresh_end is on the stable clock, the browser wants epoch
+        last_ts = next_ts = None
+        if last_refresh_end is not None:
+            last_ts = now_ts - (stable_clock_s() - last_refresh_end)
+            if not refresh_running:
+                next_ts = last_ts + cfg.refresh_interval_min * SEC_PER_MIN
         return {
             "rev": state_rev,
-            "now": time.time(),
+            "now": now_ts,
             "refreshing": refresh_running,
             "phase": refresh_phase,
             "done": refresh_done,
             "total": refresh_total,
-            "last_refresh_ts": last_refresh_end,
+            "last_refresh_ts": last_ts,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,
             "active_key": active_key,
@@ -3271,7 +3361,7 @@ def api_refresh(_body: dict) -> dict:
 
 
 def api_speed_test_top(_body: dict) -> dict:
-    """start a decay, check and speed test pass over the top ten configs."""
+    """start a check and speed test pass over the top ten configs."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
     if not REFRESH_LOCK.acquire(blocking=False):
         return {"ok": False}
@@ -3291,10 +3381,6 @@ def api_speed_test_top(_body: dict) -> dict:
 
             cfg = settings
             CANCEL_REFRESH.clear()
-            for config in selected:
-                update_config_score(
-                    config, cfg, decay_rate=cfg.score_decay_rate
-                )
             refresh_running = True
             refresh_phase = "checking top 10"
             refresh_done = 0
@@ -4150,12 +4236,15 @@ const ICONS = {
     plus: '<path d="M12 4v16M4 12h16"/>'
 };
 
+const LOCAL_START_LIMIT = 3;
+
 const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
     query: "", search_open: false, view: "table", limit: 100,
     seen_alert: null, offset_s: 0, polling: false, menu_anchor: null,
     log_after: 0, log_timer: null, offline: false,
-    local: {rows: [], query: "", limit: 100}, table_html: null
+    local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
+    table_html: null
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -4976,7 +5065,7 @@ async function show_settings() {
     setup_editor();
     $("#local-query").addEventListener("input", (event) => {
         S.local.query = event.target.value;
-        S.local.limit = 100;
+        S.local.limit = LOCAL_START_LIMIT;
         render_local();
     });
     load_local();
