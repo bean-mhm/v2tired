@@ -553,11 +553,8 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "refresh_interval_min = 60  # minutes",
         "recheck_active_config_interval_min = 2.0  # minutes",
         "max_checks_per_refresh = 1000",
-        "n_recorded_checks_for_bonus = 24",
-        "max_score = 5.0",
-        "max_score_smoothing = 0.5",
-        "min_score = -0.5",
-        "fail_penalty = 0.25",
+        "n_recorded_checks = 24",
+        "max_consecutive_fails = 3",
         'check_url = { url = "https://www.youtube.com/generate_204", '
         "status_code = 204 }",
         'speed_test_url = { url = "%s", md5 = "%s" }'
@@ -611,11 +608,8 @@ class Settings:
     refresh_interval_min: float
     recheck_active_config_interval_min: float
     max_checks_per_refresh: int
-    n_recorded_checks_for_bonus: int
-    max_score: float
-    max_score_smoothing: float
-    min_score: float
-    fail_penalty: float
+    n_recorded_checks: int
+    max_consecutive_fails: int
     check_url: CheckUrl
     speed_test_url: CheckUrl
     top_configs_to_speed_test: int
@@ -634,11 +628,8 @@ KNOWN_KEYS: dict = {
         "refresh_interval_min",
         "recheck_active_config_interval_min",
         "max_checks_per_refresh",
-        "n_recorded_checks_for_bonus",
-        "max_score",
-        "max_score_smoothing",
-        "min_score",
-        "fail_penalty",
+        "n_recorded_checks",
+        "max_consecutive_fails",
         "check_url",
         "speed_test_url",
         "top_configs_to_speed_test",
@@ -659,10 +650,8 @@ OPTIONAL_KEYS: dict = {
     "configs": {
         "recheck_active_config_interval_min": 2.0,
         "max_checks_per_refresh": 1000,
-        "n_recorded_checks_for_bonus": 24,
-        "max_score": 5.0,
-        "max_score_smoothing": 0.5,
-        "fail_penalty": 0.25,
+        "n_recorded_checks": 24,
+        "max_consecutive_fails": 3,
     },
 }
 OLD_KEYS: set = {"check_urls", "check_timeout_sec", "check_max_redirects"}
@@ -833,13 +822,12 @@ def parse_settings_text(text: str) -> Settings:
 
     # numeric settings of [configs]
     interval = read_value(configs, "configs", "refresh_interval_min", "float")
-    bonus_checks = read_value(
-        configs, "configs", "n_recorded_checks_for_bonus", "int"
+    recorded_checks = read_value(
+        configs, "configs", "n_recorded_checks", "int"
     )
-    max_score = read_value(configs, "configs", "max_score", "float")
-    smoothing = read_value(configs, "configs", "max_score_smoothing", "float")
-    min_score = read_value(configs, "configs", "min_score", "float")
-    fail_penalty = read_value(configs, "configs", "fail_penalty", "float")
+    max_consecutive_fails = read_value(
+        configs, "configs", "max_consecutive_fails", "int"
+    )
     workers = read_value(configs, "configs", "max_concurrent_checks", "int")
     top_n = read_value(configs, "configs", "top_configs_to_speed_test", "int")
     recheck = read_value(
@@ -858,18 +846,19 @@ def parse_settings_text(text: str) -> Settings:
         )
     if interval <= 0:
         raise ConfigError("[configs] 'refresh_interval_min' must be positive")
-    if bonus_checks < 1:
+    if recorded_checks < 0:
         raise ConfigError(
-            "[configs] 'n_recorded_checks_for_bonus' must be >= 1"
+            "[configs] 'n_recorded_checks' must be >= 0"
         )
-    if not math.isfinite(max_score):
-        raise ConfigError("[configs] 'max_score' must be a finite number")
-    if not (math.isfinite(smoothing) and smoothing >= 0):
+    if max_consecutive_fails < 0:
         raise ConfigError(
-            "[configs] 'max_score_smoothing' must be >= 0 and finite"
+            "[configs] 'max_consecutive_fails' must be >= 0"
         )
-    if fail_penalty < 0:
-        raise ConfigError("[configs] 'fail_penalty' must be >= 0")
+    if max_consecutive_fails > recorded_checks:
+        raise ConfigError(
+            "[configs] 'max_consecutive_fails' must be <= "
+            "'n_recorded_checks'"
+        )
     if workers < 1:
         raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
     if top_n < 0:
@@ -920,11 +909,8 @@ def parse_settings_text(text: str) -> Settings:
         refresh_interval_min=interval,
         recheck_active_config_interval_min=recheck,
         max_checks_per_refresh=max_checks,
-        n_recorded_checks_for_bonus=bonus_checks,
-        max_score=max_score,
-        max_score_smoothing=smoothing,
-        min_score=min_score,
-        fail_penalty=fail_penalty,
+        n_recorded_checks=recorded_checks,
+        max_consecutive_fails=max_consecutive_fails,
         check_url=check_url,
         speed_test_url=speed_test_url,
         top_configs_to_speed_test=top_n,
@@ -956,25 +942,15 @@ def load_settings_file() -> Settings:
 
 # config model and global state (step 6)
 
-def smoothmin(a: float, b: float, k: float) -> float:
-    """quartic smooth minimum of a and b, rounded off over a width of k."""
-    k *= 16.0 / 3.0
-    if k <= 0.0:
-        return min(a, b)  # no smoothing, avoids dividing by zero
-    h = max(k - abs(a - b), 0.0) / k
-    return min(a, b) - h * h * h * (4.0 - h) * k * (1.0 / 16.0)
-
-
 @dataclass(eq=False)
 class Config:
     name: str
     share_link: str
-    score_base: float = 0.0  # earned by checks and speed tests
-    score_offset: float = 0.0  # per-config score adjustment
     # outcome of the latest checks, oldest first, newest last
     recent_checks: list = field(default_factory=list)
-    avg_check_time: float = 999.0
-    speed: float = 0.0  # bytes per second, 0 = never speed tested
+    check_time: float = 999.0
+    speed: float = 0.0  # bytes per second
+    speed_test_passed: bool = False
     checked: bool = False  # true once a check has finished on this item
     never_remove: bool = False
     key: str = ""  # identity used for deduplication
@@ -983,14 +959,22 @@ class Config:
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
         cfg = settings
+        check_score = 0.0
+        if self.checked and self.check_time < 999.0:
+            check_score = 1.0 / (self.check_time + 1.0)
 
-        # share of the last n recorded checks that passed
-        count = cfg.n_recorded_checks_for_bonus
-        passed = sum(self.recent_checks[-count:])
-        bonus = passed / count
+        speed_score = 0.0
+        if self.speed_test_passed:
+            speed_mib = self.speed / 1048576.0
+            speed_score = speed_mib / (speed_mib + 2.0)
 
-        unclamped = self.score_base + bonus + self.score_offset
-        return smoothmin(unclamped, cfg.max_score, cfg.max_score_smoothing)
+        bonus = 0.0
+        count = cfg.n_recorded_checks
+        if count > 0:
+            passed = sum(self.recent_checks[-count:])
+            bonus = passed / count
+
+        return check_score + speed_score + bonus
 
 
 @dataclass
@@ -2107,19 +2091,26 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
                 cfg.timeout_sec,
                 cfg.max_redirects,
                 cfg.verify_tls,
-                CHECK_MAX_BYTES,
+                1024**4,
             )
-    except (FetchError, ShareLinkError) as error:
+        if not verify_response(cfg.speed_test_url, result):
+            raise FetchError("speed test response did not match")
+        if result.elapsed_s <= 0:
+            raise FetchError("speed test returned an invalid duration")
+        speed = len(result.body) / result.elapsed_s
+    except Exception as error:
         LOG.debug("speed test failed: %s", error)
+        with STATE_LOCK:
+            update_config_score(
+                config, cfg, speed_test_passed=False
+            )
+            bump_rev()
         return False
-    if not verify_response(cfg.speed_test_url, result):
-        LOG.debug("speed test failed (verification)")
-        return False
-    if result.elapsed_s <= 0:
-        return False
-    speed = len(result.body) / result.elapsed_s
+
     with STATE_LOCK:
-        update_config_score(config, cfg, speed=speed)
+        update_config_score(
+            config, cfg, speed=speed, speed_test_passed=True
+        )
         bump_rev()
     return True
 
@@ -2178,15 +2169,12 @@ def dump_state_locked() -> str:
             "",
             "[[configs]]",
             "share_link = " + toml_text(config.share_link),
-            "score_base = " + toml_text(float(config.score_base)),
-            "score_offset = " + toml_text(
-                float(config.score_offset)
-            ),
             "recent_checks = " + toml_text(
                 "".join("1" if ok else "0" for ok in config.recent_checks)
             ),
-            "avg_check_time = " + toml_text(float(config.avg_check_time)),
+            "check_time = " + toml_text(float(config.check_time)),
             "speed = " + toml_text(float(config.speed)),
+            "speed_test_passed = " + toml_text(config.speed_test_passed),
             "checked = " + toml_text(config.checked),
             "never_remove = " + toml_text(config.never_remove),
         ]
@@ -2302,24 +2290,8 @@ def load_state() -> None:
             LOG.warning("could not rewrite repaired state.toml: %s", error)
 
     legacy_routing_lists = migrate_state_routing_lists(data)
-    saved_configs = data.get("configs", [])
-    score_offsets_need_migration = (
-        "score_offset" in data
-        or any(
-            isinstance(item, dict) and "score_offset" not in item
-            for item in saved_configs
-        )
-    )
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
-
-        # migrate the old shared offset onto each saved config
-        try:
-            legacy_offset = float(data.get("score_offset", 0.0))
-            if not math.isfinite(legacy_offset):
-                legacy_offset = 0.0
-        except (TypeError, ValueError):
-            legacy_offset = 0.0
 
         # configs, skipping duplicates and anything unparsable
         seen: set = set()
@@ -2329,34 +2301,26 @@ def load_state() -> None:
                 continue
             seen.add(config.key)
             try:
-                # "score" is the name used by older state files
-                config.score_base = float(
-                    item.get("score_base", item.get("score", 0.0))
-                )
-            except (TypeError, ValueError):
-                pass
-            try:
-                offset = float(item.get("score_offset", legacy_offset))
-                config.score_offset = (
-                    offset if math.isfinite(offset) else legacy_offset
-                )
-            except (TypeError, ValueError):
-                config.score_offset = legacy_offset
-            try:
-                config.avg_check_time = float(item.get("avg_check_time", 999))
+                config.check_time = float(item.get("check_time", 999))
                 config.speed = float(item.get("speed", 0.0))
             except (TypeError, ValueError):
                 pass
+            config.speed_test_passed = bool(
+                item.get("speed_test_passed", False)
+            )
+            if not config.speed_test_passed:
+                config.speed = 0.0
             config.checked = bool(item.get("checked", False))
             config.never_remove = bool(item.get("never_remove", False))
 
             # check history is stored as a string of 1 (passed) and 0
             history = item.get("recent_checks", "")
             if isinstance(history, str):
-                limit = settings.n_recorded_checks_for_bonus
-                config.recent_checks = [
+                limit = settings.n_recorded_checks
+                recorded = [
                     char == "1" for char in history if char in "01"
-                ][-limit:]
+                ]
+                config.recent_checks = recorded[-limit:] if limit else []
             configs.append(config)
         for item in data.get("blocked", []):
             config = make_config(str(item.get("share_link", "")))
@@ -2369,12 +2333,13 @@ def load_state() -> None:
             active_key = make_config(link).key  # type: ignore[union-attr]
             active_link = link
             active_name = str(data.get("active_name", ""))
+        removed = prune_failed_configs(settings)
     LOG.info(
         "loaded %d configs and %d blocked configs",
         len(configs),
         len(blocked_configs),
     )
-    if legacy_routing_lists or score_offsets_need_migration:
+    if legacy_routing_lists or removed:
         flush_state(force=True)
 
 
@@ -2484,8 +2449,11 @@ def activate_config(key: str) -> bool:
         active_link = config.share_link
         bump_rev()
     if changed or not main_xray_running():
-        return restart_main_xray()
-    return True
+        started = restart_main_xray()
+    else:
+        started = True
+    prune_failed_configs(settings)
+    return started
 
 
 def deactivate_config() -> None:
@@ -2694,41 +2662,67 @@ def load_source(
     return True
 
 
+def consecutive_failures(config: Config) -> int:
+    """count the failed checks at the end of the recorded history."""
+    count = 0
+    for passed in reversed(config.recent_checks):
+        if passed:
+            break
+        count += 1
+    return count
+
+
+def should_prune_config(config: Config, cfg: Settings) -> bool:
+    """true when a config reached the failure limit and is not protected."""
+    limit = cfg.max_consecutive_fails
+    return (
+        limit > 0
+        and not config.never_remove
+        and config.key != active_key
+        and len(config.recent_checks) >= limit
+        and consecutive_failures(config) >= limit
+    )
+
+
+def prune_failed_configs(cfg: Settings) -> int:
+    """remove configs at the consecutive-failure limit, except protected."""
+    with STATE_LOCK:
+        doomed = [item for item in configs if should_prune_config(item, cfg)]
+        if doomed:
+            doomed_ids = {id(item) for item in doomed}
+            configs[:] = [
+                item for item in configs if id(item) not in doomed_ids
+            ]
+            bump_rev()
+        return len(doomed)
+
+
 def update_config_score(
     config: Config,
     cfg: Settings,
     check_result: tuple | None = None,
     speed: float | None = None,
+    speed_test_passed: bool | None = None,
 ) -> None:
-    """apply check and speed-test score changes and record the check."""
+    """record check results and the outcome of the latest speed test."""
     if check_result is not None:
-        ok, average_s = check_result
+        ok, check_time = check_result
         config.checked = True
-
-        # remember the outcome, keeping only the latest recorded checks
         config.recent_checks.append(bool(ok))
-        del config.recent_checks[:-cfg.n_recorded_checks_for_bonus]
-
-        if not ok:
-            config.avg_check_time = 999.0
-            config.speed = 0.0  # shows as N/A
-            config.score_base -= cfg.fail_penalty
-            if (
-                config.score() < cfg.min_score
-                and not config.never_remove
-                and config in configs
-            ):
-                configs.remove(config)
+        if cfg.n_recorded_checks:
+            del config.recent_checks[:-cfg.n_recorded_checks]
         else:
-            config.avg_check_time = average_s
-            config.score_base += 1.0 + 1.0 / (average_s + 1.0)
-            if config.score_base < 0:
-                config.score_base = 0.0
+            config.recent_checks.clear()
 
-    if speed is not None:
-        speed_mib = speed / 1048576.0
-        config.score_base += speed_mib / (speed_mib + 2.0)
-        config.speed = speed
+        config.check_time = check_time if ok else 999.0
+        prune_failed_configs(cfg)
+
+    if speed_test_passed is not None:
+        config.speed_test_passed = speed_test_passed
+        if not speed_test_passed:
+            config.speed = 0.0
+        elif speed is not None:
+            config.speed = speed
 
 
 def check_task(config: Config, cfg: Settings) -> None:
@@ -2750,22 +2744,20 @@ def check_task(config: Config, cfg: Settings) -> None:
 
 
 def restore_if_all_failed(snapshot: list, previous_states: dict) -> None:
-    """undo the score changes of a refresh in which no sample passed.
-
-    this restores both score_base and the recorded check history.
+    """restore check history when every config in a refresh sample fails.
 
     the latest check times (999 = failed) are kept on purpose.
     """
     with STATE_LOCK:
-        if any(item.avg_check_time < 999.0 for item in snapshot):
+        if any(item.check_time < 999.0 for item in snapshot):
             return
         text = (
             f"all {len(snapshot)} samples failed the check, "
-            "restoring their scores."
+            "restoring their check histories."
         )
         blocked = {item.key for item in blocked_configs}
         for item in snapshot:
-            item.score_base, item.recent_checks = previous_states[id(item)]
+            item.recent_checks = previous_states[id(item)]
 
             # failures may have removed it from the list, put it back
             if (
@@ -2798,8 +2790,7 @@ def run_checks(
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
         previous_states = {
-            id(item): (item.score_base, list(item.recent_checks))
-            for item in snapshot
+            id(item): list(item.recent_checks) for item in snapshot
         }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
@@ -2840,7 +2831,7 @@ def run_speed_tests(
     if limit <= 0:
         return
     with STATE_LOCK:
-        passed = [c for c in checked if c.avg_check_time < 999.0]
+        passed = [c for c in checked if c.check_time < 999.0]
         passed.sort(key=lambda item: -item.score())
         candidates = passed[:limit]
         refresh_phase = phase
@@ -2887,18 +2878,14 @@ def manual_check(key: str, with_speed: bool) -> None:
 def finish_refresh(cfg: Settings) -> None:
     """steps 7.4 to 7.6: prune, sort and pick the active config."""
     with STATE_LOCK:
-        configs[:] = [
-            item
-            for item in configs
-            if item.never_remove or not item.score() < cfg.min_score
-        ]
+        prune_failed_configs(cfg)
         configs.sort(
-            key=lambda item: (-item.score(), item.avg_check_time)
+            key=lambda item: (-item.score(), item.check_time)
         )
         wanted = auto_select
         # only switch to a config whose latest check actually passed
         best = next(
-            (c for c in configs if c.checked and c.avg_check_time < 999.0),
+            (c for c in configs if c.checked and c.check_time < 999.0),
             None,
         )
         bump_rev()
@@ -2912,7 +2899,11 @@ def finish_refresh(cfg: Settings) -> None:
         if orphan:
             deactivate_config()
     with STATE_LOCK:
-        working = sum(1 for c in configs if c.avg_check_time < 999.0)
+        prune_failed_configs(cfg)
+        configs.sort(
+            key=lambda item: (-item.score(), item.check_time)
+        )
+        working = sum(1 for c in configs if c.check_time < 999.0)
         total = len(configs)
     LOG.info("refresh finished: %d configs, %d working", total, working)
 
@@ -3043,24 +3034,8 @@ def cancel_refresh() -> bool:
 
 
 def clear_failing_configs() -> int:
-    """remove configs that failed their last check (pinned ones stay)."""
-    with STATE_LOCK:
-        doomed = {
-            id(item)
-            for item in configs
-            if item.checked
-            and item.avg_check_time >= 999.0
-            and not item.never_remove
-        }
-        was_active = any(
-            id(item) in doomed and item.key == active_key
-            for item in configs
-        )
-        configs[:] = [item for item in configs if id(item) not in doomed]
-        bump_rev()
-    if was_active:
-        deactivate_config()
-    return len(doomed)
+    """remove configs at the configured consecutive-failure limit."""
+    return prune_failed_configs(settings)
 
 
 def recheck_active() -> None:
@@ -3129,7 +3104,7 @@ def recheck_active() -> None:
         others = [
             item
             for item in configs
-            if item.key != key and item.checked and item.avg_check_time < 999.0
+            if item.key != key and item.checked and item.check_time < 999.0
         ]
         best = (
             max(others, key=lambda item: item.score())
@@ -3150,6 +3125,8 @@ def recheck_active() -> None:
             except KeyError:
                 started = False
             if started:
+                with STATE_LOCK:
+                    prune_failed_configs(cfg)
                 LOG.info("switched the active config to '%s'", best.name)
                 push_alert(
                     "info", f"active config failed, switched to {best.name}"
@@ -3264,6 +3241,7 @@ def status_payload() -> dict:
             "last_refresh_ts": last_ts,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,
+            "max_consecutive_fails": cfg.max_consecutive_fails,
             "active_key": active_key,
             "active_name": active_name,
             "xray_running": main_xray_running(),
@@ -3286,9 +3264,9 @@ def api_configs(_query: dict) -> dict:
                 "name": item.name,
                 "share_link": item.share_link,
                 "score": round(item.score(), 4),
-                "score_offset": item.score_offset,
-                "avg_check_time": round(item.avg_check_time, 3),
+                "check_time": round(item.check_time, 3),
                 "speed": round(item.speed, 1),
+                "consecutive_fails": consecutive_failures(item),
                 "checked": item.checked,
                 "never_remove": item.never_remove,
             }
@@ -3296,25 +3274,6 @@ def api_configs(_query: dict) -> dict:
         ]
         return {"rev": state_rev, "configs": rows}
 
-
-def api_score_offset(body: dict) -> dict:
-    """set the score offset for one config."""
-    key = str(body.get("key", ""))
-    value = body.get("value")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ApiError("the score offset must be a number")
-    value = float(value)
-    if not math.isfinite(value):
-        raise ApiError("the score offset must be a finite number")
-    with STATE_LOCK:
-        config = find_config(key)
-        if config is None:
-            raise ApiError("config not found", 404)
-        config.score_offset = value
-        name = config.name
-        bump_rev()
-    LOG.info("score offset for %s set to %s", name, value)
-    return {"ok": True, "key": key, "value": value}
 
 
 def api_logs(query: dict) -> dict:
@@ -3374,7 +3333,7 @@ def api_speed_test_top(_body: dict) -> dict:
                 return {"ok": False}
             selected = sorted(
                 configs,
-                key=lambda item: (-item.score(), item.avg_check_time),
+                key=lambda item: (-item.score(), item.check_time),
             )[:TOP_SPEED_TEST_COUNT]
             if not selected:
                 return {"ok": True, "count": 0}
@@ -3506,7 +3465,7 @@ def api_local_from_configs(body: dict) -> dict:
         links = [
             item.share_link
             for item in configs
-            if everything or (item.checked and item.avg_check_time < 999.0)
+            if everything or (item.checked and item.check_time < 999.0)
         ]
     try:
         added = local_add(links)
@@ -3552,6 +3511,12 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     with STATE_LOCK:
         old = settings
         settings = new
+        for config in configs:
+            if new.n_recorded_checks:
+                del config.recent_checks[:-new.n_recorded_checks]
+            else:
+                config.recent_checks.clear()
+        prune_failed_configs(new)
         bump_rev()
     setup_logging(new.log_level)
     notes: list = []
@@ -3626,7 +3591,6 @@ POST_ROUTES: dict = {
     "/api/block": api_block,
     "/api/refresh": api_refresh,
     "/api/speed_test_top": api_speed_test_top,
-    "/api/score_offset": api_score_offset,
     "/api/clear_refresh": api_clear_refresh,
     "/api/cancel_refresh": api_cancel_refresh,
     "/api/clear_failing": api_clear_failing,
@@ -4538,12 +4502,8 @@ function row_menu_items(key) {
         {action: "check-speed", icon: "bolt", key: key,
             label: "check + speed test"}
     ];
-    const score_offset = {
-        action: "set-score-offset", icon: "sliders", key: key,
-        label: "set score offset"
-    };
     if (!narrow) {
-        return checks.concat([score_offset]);
+        return checks;
     }
     return [
         {action: "copy", icon: "copy", key: key, label: "copy share link"},
@@ -4551,7 +4511,7 @@ function row_menu_items(key) {
             label: "set as active"},
         {action: "pin", icon: pinned ? "pin_on" : "pin", key: key,
             label: pinned ? "never remove: on" : "never remove"}
-    ].concat(checks, [score_offset], [
+    ].concat(checks, [
         {action: "remove", icon: "trash", key: key, label: "remove"},
         {action: "block", icon: "block", key: key,
             label: "block (remove & never add)"}
@@ -4751,10 +4711,10 @@ function fmt_time(config) {
     if (!config.checked) {
         return "N/A";
     }
-    if (config.avg_check_time >= 999) {
+    if (config.check_time >= 999) {
         return "failed";
     }
-    return Math.round(config.avg_check_time * 1000) + " ms";
+    return Math.round(config.check_time * 1000) + " ms";
 }
 
 function fmt_speed(speed) {
@@ -4780,7 +4740,7 @@ function sort_value(config) {
         return config.name.toLowerCase();
     }
     if (S.sort_key === "time") {
-        return config.checked ? config.avg_check_time : 1e9;
+        return config.checked ? config.check_time : 1e9;
     }
     return config.score;
 }
@@ -5319,38 +5279,29 @@ const ACTIONS = {
         }
     },
     "clear-failing": () => {
-        const count = S.configs.filter((item) => item.checked &&
-            item.avg_check_time >= 999 && !item.never_remove).length;
+        const limit = S.status && S.status.max_consecutive_fails || 0;
+        const active_key = S.status && S.status.active_key;
+        const count = limit ? S.configs.filter((item) =>
+            item.consecutive_fails >= limit && !item.never_remove &&
+            item.key !== active_key).length : 0;
         if (!count) {
-            toast("no failing configs");
+            toast(limit ? "no configs at the failure limit" :
+                "consecutive-failure removal is disabled");
             return;
         }
-        confirm_box("remove " + count + " configs that failed their last " +
-            "check? pinned configs stay.", "remove", async () => {
-            const data = await act("clear_failing", {});
-            if (data) {
-                toast("removed " + data.removed + " failing configs");
-            }
-        });
+        confirm_box("remove " + count + " configs with " + limit +
+            " consecutive failed checks? pinned and active configs stay.",
+            "remove", async () => {
+                const data = await act("clear_failing", {});
+                if (data) {
+                    toast("removed " + data.removed + " failing configs");
+                }
+            });
     },
     "clear-refresh": () => confirm_box(
         "remove all configs and refresh from the sources?",
         "clear and refresh",
         () => act("clear_refresh", {}, "cleared, refreshing")),
-    "set-score-offset": (el) => {
-        const key = row_key(el);
-        const config = S.configs.find((item) => item.key === key);
-        if (!config) {
-            toast("config not found", {bad: true});
-            return;
-        }
-        input_box(
-            "set score offset",
-            "a constant added to the score of this config",
-            String(config.score_offset || 0), "set",
-            (value) => act("score_offset", {key: key, value: value},
-                "score offset set to " + value));
-    },
     "auto-select": () => act("auto_select",
         {value: !(S.status && S.status.auto_select)}),
     "settings": show_settings,

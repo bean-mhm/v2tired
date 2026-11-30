@@ -71,13 +71,15 @@ when a refresh finishes). It has these phases:
    rules of `check_url` (see below).
 3. Speed test. The best `top_configs_to_speed_test` configs that passed in this
    refresh download `speed_test_url`, and their speed is measured.
-4. Finish. Configs whose score is below `min_score` are removed (pinned
-   configs are never removed), the list is sorted, and when "auto select" is
-   on the proxy switches to the best config whose latest check passed.
+4. Finish. When `max_consecutive_fails` is greater than 0, configs whose
+   last `max_consecutive_fails` checks all failed are removed, except
+   pinned configs and the active config. The list is sorted,
+   and when "auto select" is on the proxy switches to the best config whose
+   latest check passed.
 
 If every sampled config fails its check, v2tired assumes the problem is your
-connection and not the configs: scores and check history from that refresh are
-restored and nothing is removed.
+connection and not the configs: check history from that refresh is restored,
+so a connection-wide outage does not trigger config removal.
 
 ### Recheck of the active config
 
@@ -157,16 +159,13 @@ Keys marked "required" must be present. All others have the default shown.
   config. Default: `2.0`.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
   per refresh. `0` means no limit. Default: `1000`.
-- `n_recorded_checks_for_bonus`: how many of the latest checks of each config
-  are remembered and used for the reliability bonus. Must be at least 1.
-  Default: `24`.
-- `max_score`: the score ceiling, see "Scoring". Default: `5.0`.
-- `max_score_smoothing`: how softly the ceiling is approached, `0` is a hard
-  cut. Must be 0 or more. Default: `0.5`.
-- `min_score` (required): configs below this score are removed. Default file:
-  `-0.5`.
-- `fail_penalty`: subtracted from `score_base` for every failed check.
-  Default: `0.25`.
+- `n_recorded_checks`: how many of the latest check results are remembered
+  for the reliability bonus and consecutive-failure check. Must be `0` or
+  greater. `0` disables the bonus and records no check history. Default: `24`.
+- `max_consecutive_fails`: remove a config after this many consecutive failed
+  checks. Must be between `0` and `n_recorded_checks`. `0` disables automatic
+  removal. Pinned configs and the active config are never removed by this
+  rule. Default: `3`.
 - `check_url` (required): a table `{ url, status_code?, md5? }`. A check passes
   when the status code equals `status_code` (if given) and the MD5 of the body
   equals `md5` (if given). If neither is given, any status from 200 to 399
@@ -185,96 +184,90 @@ Keys marked "required" must be present. All others have the default shown.
 
 Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
 renamed to `refresh_interval_min` and `recheck_active_config_interval_min` and
-now count minutes. `score_decay_rate` no longer exists. v2tired stops with an
-explanation if it finds one of these old keys.
+now count minutes. Rename `n_recorded_checks_for_bonus` to
+`n_recorded_checks`. The old score settings (`max_score`,
+`max_score_smoothing`, `min_score` and `fail_penalty`) are no longer supported
+and must be deleted from `config.toml`. `score_decay_rate` also no longer
+exists. v2tired stops with an explanation if it finds an outdated or unknown
+key.
 
 ## Scoring
 
-Every config stores:
+The score is recalculated from the latest check, the latest speed test and the
+recorded check history. It is not cumulative.
 
-- `score_base`: points earned by checks and speed tests (starts at 0).
-- `score_offset`: your manual adjustment, set per config from the panel
-  (starts at 0).
-- the pass/fail outcome of its latest checks, at most
-  `n_recorded_checks_for_bonus` of them, oldest first.
-- the response time of its latest check (`999` means the latest check failed)
-  and its latest download speed.
+Each config stores the outcomes of up to `n_recorded_checks` checks, oldest
+first and newest last, the response time of its latest check, and the result of
+its latest speed test. Speed tests are not checks and are not added to the
+history. Checks come from refreshes, rechecks of the active config and the
+check actions in the panel (including "speed test top 10").
 
-### What changes `score_base`
-
-Each event is applied as soon as it happens. Nothing decays with time.
-
-- A check passes in `t` seconds: `score_base += 1 + 1 / (t + 1)`. A faster
-  response is worth up to 2 points, a slow one just over 1. Then, if
-  `score_base` is negative, it is set to 0.
-- A check fails: `score_base -= fail_penalty`, the speed is reset to "N/A", and
-  the response time is set to 999. If the config's score is now below
-  `min_score` and the config is not pinned, it is removed.
-- A speed test completes at `s` MiB/s: `score_base += s / (s + 2)`. This is
-  worth less than 1 point however fast the connection is (2 MiB/s gives 0.5,
-  8 MiB/s gives 0.8). A failed speed test changes nothing.
-
-Every check, whether it passed or failed, is also appended to the config's
-check history, and the history is cut to the latest
-`n_recorded_checks_for_bonus` entries. Speed tests are not checks and are not
-recorded. Checks come from refreshes, from rechecks of the active config
-and from the check actions in the panel (including "speed test top 10").
-
-### The score
+The score is the sum of three components:
 
 ```
-bonus     = (passed checks among the last n_recorded_checks_for_bonus)
-            / n_recorded_checks_for_bonus
-unclamped = score_base + bonus + score_offset
-score     = smoothmin(unclamped, max_score, max_score_smoothing)
+check_score = 1 / (avg_check_time + 1)
+              or 0 if no check has run or the latest check failed
+speed_score = speed_mib / (speed_mib + 2)
+              or 0 if the latest speed test failed or has never run
+bonus       = passed / n_recorded_checks
+              or 0 when n_recorded_checks is 0
+score       = check_score + speed_score + bonus
 ```
 
-The bonus always divides by `n_recorded_checks_for_bonus`, even when fewer
-checks have been recorded so far, so a new config has to earn a full bonus.
-The window is counted in checks, not in time: with the defaults the active
-config fills 24 checks in about 48 minutes, a config that is only checked by
-refreshes needs 24 refreshes.
+`passed` is the number of successful checks among the latest
+`n_recorded_checks` recorded results. The bonus always divides by
+`n_recorded_checks`, even when fewer checks have been recorded, so a new
+config earns only a partial bonus. When `n_recorded_checks = 0`, v2tired does
+not calculate or add a bonus and keeps no check history. In that case,
+`max_consecutive_fails` must also be `0` because it cannot exceed
+`n_recorded_checks`.
 
-`smoothmin` is a smooth version of `min` (a quartic polynomial):
+The check component rewards a quick response and is less than 1. For example,
+a successful check in 0.5 seconds contributes `1 / 1.5 = 0.6667`. A missing
+check or a failed latest check contributes 0.
 
-```python
-def smoothmin(a, b, k):
-    k *= 16 / 3
-    if k <= 0:
-        return min(a, b)  # no smoothing
-    h = max(k - abs(a - b), 0) / k
-    return min(a, b) - h * h * h * (4 - h) * k / 16
-```
+The speed component rewards a fast download and is less than 1. For example,
+a successful speed test at 4 MiB/s contributes `4 / 6 = 0.6667`. A failed
+speed test resets the recorded speed and contributes 0. The component is based
+on the latest speed-test attempt, not on an earlier successful test.
 
-With the defaults (`max_score = 5.0`, `max_score_smoothing = 0.5`) the score
-follows `unclamped` up to about 2.33, bends gradually, and is exactly 5.0 from
-7.67 upwards:
-
-```
-unclamped   2.0    3.0    4.0    5.0    6.0    7.0    8.0
-score       2.00   2.99   3.86   4.50   4.86   4.99   5.00
-```
-
-In general the curve is untouched below `max_score - smoothing * 16 / 3` and is
-flat at `max_score` above `max_score + smoothing * 16 / 3`. Because
-`score_base` has no decay, healthy configs eventually all reach the ceiling.
-Configs with equal scores are ordered by their response time (see below), so a
-higher `max_score` keeps configs apart for longer.
+The bonus is between 0 and 1. With the default window of 24 checks, each
+successful check contributes `1 / 24` to the bonus until it leaves the recorded
+window.
 
 ### Worked example
 
-A new config passes its first check in 0.5 s:
+A new config passes its first check in 0.5 seconds:
 
-- `score_base = 1 + 1 / 1.5 = 1.6667`, bonus `1 / 24 = 0.0417`, score `1.7083`.
+- Check component: `1 / 1.5 = 0.6667`.
+- Bonus: `1 / 24 = 0.0417`.
+- Score: `0.7083`.
 
 Its speed test measures 4 MiB/s:
 
-- `score_base += 4 / 6`, so `score_base = 2.3333`, score `2.375`.
+- Speed component: `4 / 6 = 0.6667`.
+- Score: `1.3750`.
 
-Its second check passes in 0.4 s:
+Its second check passes in 0.4 seconds:
 
-- `score_base += 1 + 1 / 1.4`, so `score_base = 4.0476`. The bonus is
-  `2 / 24 = 0.0833`, `unclamped = 4.131`, score `3.9611`.
+- Check component: `1 / 1.4 = 0.7143`.
+- Bonus: `2 / 24 = 0.0833`.
+- The previous successful speed test still contributes `0.6667`.
+- Score: `1.4643`.
+
+### Consecutive-failure removal
+
+When the last `max_consecutive_fails` recorded checks have all failed, the
+config is removed. A passing check resets the consecutive-failure streak.
+Pinned ("never remove") configs and the active config are exempt. Once a
+repeatedly failing active config is replaced, it can be removed. Set
+`max_consecutive_fails = 0` to disable this removal rule; this is also required
+when `n_recorded_checks = 0`.
+
+If a full refresh sample fails every check, v2tired restores the previous
+check histories because it assumes the connection may be down. The latest
+check result still shows as failed, but that refresh does not advance the
+consecutive-failure streak.
 
 ### How scores are used
 
@@ -285,9 +278,8 @@ Its second check passes in 0.4 s:
   whose latest check passed becomes active, if "auto select" is on.
 - Speed tests: only configs that passed a check in the same refresh are
   candidates, highest score first.
-- Pruning: `min_score` is compared with the full score (including bonus and
-  offset). Pruning happens at the end of a refresh and right after a failed
-  check. Pinned ("never remove") configs are never pruned.
+- Pruning: the consecutive-failure rule is checked after checks and at the end
+  of a refresh. Pinned and active configs are exempt.
 
 ## Control panel
 
@@ -296,12 +288,12 @@ Log in with the panel password, then:
 - The home page lists configs with name, score, check time and speed. Search
   by name or share link. 100 rows are shown first and "show more" adds 200
   each time. Each row can be activated, pinned ("never remove"), removed,
-  blocked (removed and never added again), copied, checked, checked with a
-  speed test, or given a score offset.
+  blocked (removed and never added again), copied, checked or checked with a
+  speed test.
 - The main menu can start or cancel a refresh, speed test the top 10 configs,
-  clear everything and refresh, clear failing configs, copy working or all
-  configs into `local-configs.txt`, toggle "auto select highest score", open
-  the settings, or shut v2tired down.
+  clear everything and refresh, clear configs at the consecutive-failure
+  limit, copy working or all configs into `local-configs.txt`, toggle
+  "auto select highest score", open the settings, or shut v2tired down.
 - Settings holds the color palette, the local configs, the `config.toml`
   editor (including routing rules), the list of blocked configs and the logs.
 - Local configs are the share links in `local-configs.txt`. The list shows 3
