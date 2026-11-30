@@ -92,6 +92,8 @@ running):
   refresh starts.
 - Without an active config: the highest-scoring config is checked. If it
   passes, it becomes active. Otherwise a refresh starts.
+- If a refresh is already running, the steps above are skipped. Instead, if no
+  config is active, we select the one with the highest score so far.
 
 Both timers (refresh and recheck) use a clock that is not affected by changes
 of the system time and keeps counting while the device sleeps

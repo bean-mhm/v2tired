@@ -55,7 +55,11 @@ XRAY_PATH: str = os.path.join(XRAY_DIR, "xray")
 XRAY_DOWNLOAD_BASE: str = (
     "https://github.com/XTLS/Xray-core/releases/latest/download/"
 )
-USER_AGENT: str = "v2tired/1.0 (+xray config checker)"
+DEFAULT_USER_AGENT: str = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/158.0.0.0 Safari/537.36"
+)
 SOURCE_MAX_BYTES: int = 32 * 1024 * 1024
 CHECK_MAX_BYTES: int = 64 * 1024 * 1024
 SEC_PER_MIN: float = 60.0
@@ -298,7 +302,13 @@ def xray_version_line() -> str:
 
 def http_get_bytes(url: str, timeout_s: float = 60.0) -> bytes:
     """plain https download used for the xray release (always verified)."""
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    user_agent = (
+        settings.user_agent if settings is not None
+        else DEFAULT_USER_AGENT
+    )
+    request = urllib.request.Request(
+        url, headers={"User-Agent": user_agent}
+    )
     with urllib.request.urlopen(request, timeout=timeout_s) as response:
         return response.read()
 
@@ -522,6 +532,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
     [
         "[general]",
         'log_level = "info"  # error, warning, info, debug',
+        'user_agent = "%s"' % DEFAULT_USER_AGENT,
         "verify_tls = true",
         "timeout_sec = 10.0",
         "max_redirects = 10",
@@ -551,7 +562,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "",
         "[configs]",
         "refresh_interval_min = 60  # minutes",
-        "recheck_active_config_interval_min = 2.0  # minutes",
+        "recheck_active_config_interval_min = 2  # minutes",
         "max_checks_per_refresh = 1000",
         "n_recorded_checks = 24",
         "max_consecutive_fails = 3",
@@ -591,6 +602,7 @@ class Source:
 @dataclass
 class Settings:
     log_level: str
+    user_agent: str
     verify_tls: bool
     timeout_sec: float
     max_redirects: int
@@ -618,8 +630,10 @@ class Settings:
 
 
 KNOWN_KEYS: dict = {
-    "general": {"log_level", "verify_tls", "timeout_sec",
-                "max_redirects"},
+    "general": {
+        "log_level", "user_agent", "verify_tls", "timeout_sec",
+        "max_redirects",
+    },
     "control_panel": {"listen_addr", "password"},
     "socks": {
         "listen_addr", "username", "password", *ROUTING_LIST_NAMES,
@@ -638,6 +652,7 @@ KNOWN_KEYS: dict = {
     },
 }
 OPTIONAL_KEYS: dict = {
+    "general": {"user_agent": DEFAULT_USER_AGENT},
     "control_panel": {"password": ""},
     "socks": {
         "username": "",
@@ -648,7 +663,7 @@ OPTIONAL_KEYS: dict = {
         "blocked_ips": [],
     },
     "configs": {
-        "recheck_active_config_interval_min": 2.0,
+        "recheck_active_config_interval_min": 2,
         "max_checks_per_refresh": 1000,
         "n_recorded_checks": 24,
         "max_consecutive_fails": 3,
@@ -788,6 +803,9 @@ def parse_settings_text(text: str) -> Settings:
 
     # general
     log_level = read_value(general, "general", "log_level", "str")
+    user_agent = read_value(
+        general, "general", "user_agent", "str"
+    )
     if log_level not in LEVELS:
         raise ConfigError("[general] 'log_level' must be one of: "
                           + ", ".join(LEVELS))
@@ -892,6 +910,7 @@ def parse_settings_text(text: str) -> Settings:
 
     return Settings(
         log_level=log_level,
+        user_agent=user_agent,
         verify_tls=verify_tls,
         timeout_sec=timeout,
         max_redirects=redirects,
@@ -1760,10 +1779,6 @@ def pick_free_port() -> int:
 
 # http fetching, directly or through a socks5 proxy (remote dns)
 
-BROWSER_AGENT: str = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
 TLS_CONTEXTS: dict = {}
 TLS_LOCK: threading.Lock = threading.Lock()
 
@@ -1922,6 +1937,7 @@ def fetch(
     max_redirects: int,
     verify_tls: bool,
     max_bytes: int,
+    user_agent: str,
 ) -> FetchResult:
     """download a url (following redirects) within an overall timeout."""
     started = time.monotonic()
@@ -1948,7 +1964,7 @@ def fetch(
                 "GET",
                 target,
                 headers={
-                    "User-Agent": BROWSER_AGENT,
+                    "User-Agent": user_agent,
                     "Accept": "*/*",
                     "Accept-Encoding": "identity",
                     "Connection": "close",
@@ -2057,6 +2073,7 @@ def check_config_link(share_link: str, cfg: Settings) -> tuple | None:
                 cfg.max_redirects,
                 cfg.verify_tls,
                 CHECK_MAX_BYTES,
+                cfg.user_agent,
             )
         if not verify_response(cfg.check_url, result):
             LOG.debug("check failed (verification): %s", cfg.check_url.url)
@@ -2092,6 +2109,7 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
                 cfg.max_redirects,
                 cfg.verify_tls,
                 1024**4,
+                cfg.user_agent,
             )
         if not verify_response(cfg.speed_test_url, result):
             raise FetchError("speed test response did not match")
@@ -2610,6 +2628,7 @@ def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
         cfg.max_redirects,
         cfg.verify_tls,
         SOURCE_MAX_BYTES,
+        cfg.user_agent,
     )
     if not 200 <= result.status <= 299:
         raise FetchError(f"http status {result.status}")
@@ -3044,11 +3063,31 @@ def recheck_active() -> None:
         link, key, name = active_link, active_key, active_name
         cfg = settings
         busy = refresh_running
+        select_best = auto_select
         best = (
             max(configs, key=lambda item: item.score())
             if not link and configs else None
         )
     if busy:
+        if not link and select_best and best is not None:
+            try:
+                started = activate_config(best.key)
+            except KeyError:
+                started = False
+            if started:
+                LOG.info(
+                    "selected active config '%s' during refresh", best.name
+                )
+                push_alert(
+                    "info", f"selected active config: {best.name}"
+                )
+            else:
+                deactivate_config()
+                LOG.warning(
+                    "could not activate the best-scoring config '%s' "
+                    "during refresh",
+                    best.name,
+                )
         return
 
     if not link:
