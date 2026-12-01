@@ -574,11 +574,9 @@ class LocalLogFormatter(logging.Formatter):
         self, record: logging.LogRecord, datefmt: str | None = None
     ) -> str:
         local_time = time.localtime(record.created)
-        timestamp = time.strftime(
+        return time.strftime(
             datefmt or "%Y-%m-%d  %H:%M:%S %z", local_time
         )
-        offset = time.strftime("%z", local_time)
-        return f"{timestamp} {offset}"
 
 
 def setup_logging(
@@ -589,7 +587,7 @@ def setup_logging(
     if not LOG.handlers:
         formatter = LocalLogFormatter(
             "%(asctime)s  %(levelname)-5s %(message)s",
-            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d  %H:%M:%S %z",
         )
         console = logging.StreamHandler(sys.stderr)
         console.setFormatter(formatter)
@@ -5347,7 +5345,7 @@ function show_login() {
 // logs
 function log_line_html(line) {
     const match = new RegExp(
-        "^(\\d{4}-\\d{2}-\\d{2} " +
+        "^(\\d{4}-\\d{2}-\\d{2}  " +
         "\\d{2}:\\d{2}:\\d{2} [+-]\\d{4}  )" +
         "(WARN|ERROR)(\\s+.*)$"
     ).exec(line);
