@@ -44,7 +44,7 @@ Command line options:
 - `-l LEVEL`, `--log-level LEVEL`: log verbosity, one of `error`, `warning`,
   `info`, `debug`. Default: `info`.
 - `-L FILE`, `--log-file FILE`: also write the logs to FILE. Default:
-  `./log.txt`.
+  `./log.txt`. Use `none` (in any letter case) to disable file logging.
 - `-m N`, `--log-lines N`: keep at most N lines in the log file, the oldest
   lines are dropped. Default: `2048`.
 - `--update-xray`: force download and install the latest Xray release before
@@ -85,7 +85,8 @@ when a refresh finishes). It has these phases:
    which disables automatic speed tests.
 4. Finish. When `max_consecutive_fails` is greater than 0, configs whose
    last `max_consecutive_fails` windows all failed are removed, except
-   pinned configs and the active config. The list is sorted,
+   the active config. Pinning changes the table order only. The list is
+   then sorted,
    and when "auto select" is on the proxy switches to the best config whose
    latest check passed.
 
@@ -183,8 +184,7 @@ Keys marked "required" must be present. All others have the default shown.
   the bonus and records no history. Default: `24`.
 - `max_consecutive_fails`: remove a config after this many consecutive failed
   windows. Must be between `0` and `n_recorded_checks`. `0` disables automatic
-  removal. Pinned configs and the active config are never removed by this
-  rule. Default: `3`.
+  removal. The active and pinned configs are exempt. Default: `3`.
 - `check_urls` (required): a non-empty list of `{ url, status_code?, md5? }`
   tables. A check passes only when every table passes. One table passes when
   the status code equals `status_code` (if given) and the MD5 of the body
@@ -290,7 +290,8 @@ check or a failed latest check contributes 0.
 
 The speed component rewards a fast download and is less than 1. For example,
 a successful speed test at 4 MiB/s contributes `4 / 6 = 0.6667`. A failed
-speed test resets the recorded speed and contributes 0. The component is based
+check or speed test resets the recorded speed and contributes 0. The component
+is based
 on the latest speed-test attempt, not on an earlier successful test.
 
 The bonus is between 0 and 1. With the default history of 24 windows, each
@@ -323,7 +324,7 @@ seconds:
 
 When the last `max_consecutive_fails` recorded windows have all failed, the
 config is removed. A successful window resets the consecutive-failure streak.
-Pinned ("never remove") configs and the active config are exempt. Once a
+The active and pinned configs are exempt. Once a
 repeatedly failing active config is replaced, it can be removed. Set
 `max_consecutive_fails = 0` to disable this removal rule; this is also required
 when `n_recorded_checks = 0`.
@@ -346,7 +347,7 @@ config.
 - Speed tests: only configs that passed a check in the same refresh are
   candidates, highest score first.
 - Pruning: the consecutive-failure rule is checked after checks and at the end
-  of a refresh. Pinned and active configs are exempt.
+  of a refresh. The active and pinned configs are exempt.
 
 ## Control panel
 
@@ -354,21 +355,22 @@ Log in with the panel password, then:
 
 - The home page lists configs with name, score, check time and speed. Search
   by name or share link. 100 rows are shown first and "show more" adds 200
-  each time. Each row can be activated, pinned ("never remove"), removed,
-  blocked (removed and never added again), copied, checked or checked with a
-  speed test. The speed column shows `N/A` until a speed test has run, and
+  each time. Each row can be activated, pinned to the top, removed, blocked
+  (removed and never added again), copied, checked or checked with a speed
+  test. The speed column shows `N/A` until a speed test has run, and
   `failed` when the latest check or speed test failed.
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
   block all selected configs. Clearing the selection hides the checkboxes.
-- The main menu can start or cancel a refresh, clear everything and refresh,
-  clear configs at the consecutive-failure limit, copy working or all configs
-  into `local-configs.txt`, toggle "auto select highest score", open the
-  settings, or shut v2tired down.
+- The main menu can start or cancel a refresh, show logs, clear everything
+  and refresh, clear configs at the consecutive-failure limit, copy working
+  or all configs into `local-configs.txt`, toggle "auto select highest score",
+  open the settings, or shut v2tired down.
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
-  black/light-blue raven theme), the local configs, the `config.toml` editor
-  (including routing rules), the list of blocked configs and the logs. Clicking
-  the dimmed background closes the logs window.
+  dark blue night-time raven theme), the local configs, the `config.toml`
+  editor (including routing rules) and the list of blocked configs. The logs
+  window is opened from the home page three-dots menu. Clicking its dimmed
+  background closes it.
 - Local configs are the share links in `local-configs.txt`. The list shows 3
   entries first and "show more" adds 200 each time. The add button takes any
   pasted text: valid share links are added, everything else is ignored.

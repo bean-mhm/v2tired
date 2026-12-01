@@ -561,9 +561,9 @@ class FileLineHandler(logging.Handler):
 
 
 def setup_logging(
-    level_name: str, log_file: str, log_lines: int
+    level_name: str, log_file: str | None, log_lines: int
 ) -> None:
-    """install console, ring and file handlers (once) and set the level."""
+    """install console and ring handlers, plus an optional file handler."""
     global LOG_LEVEL
     if not LOG.handlers:
         formatter = logging.Formatter(
@@ -576,15 +576,17 @@ def setup_logging(
         RING.setFormatter(formatter)
         LOG.addHandler(console)
         LOG.addHandler(RING)
-        try:
-            file_handler = FileLineHandler(log_file, log_lines)
-        except OSError as error:
-            print(
-                f"{APP_NAME}: cannot open log file {log_file}: {error}"
-            )
-        else:
-            file_handler.setFormatter(formatter)
-            LOG.addHandler(file_handler)
+        if log_file is not None:
+            try:
+                file_handler = FileLineHandler(log_file, log_lines)
+            except OSError as error:
+                print(
+                    f"{APP_NAME}: cannot open log file {log_file}: "
+                    f"{error}"
+                )
+            else:
+                file_handler.setFormatter(formatter)
+                LOG.addHandler(file_handler)
         LOG.propagate = False
     LOG_LEVEL = level_name
     LOG.setLevel(LOG_LEVELS[level_name])
@@ -1221,7 +1223,7 @@ class Config:
     speed_test_passed: bool = False
     speed_test_attempted: bool = False
     checked: bool = False  # true once a check has finished on this item
-    never_remove: bool = False
+    pinned: bool = False
     key: str = ""  # identity used for deduplication
     protocol: str = ""
 
@@ -2553,7 +2555,7 @@ def dump_state_locked() -> str:
                 config.speed_test_attempted
             ),
             "checked = " + toml_text(config.checked),
-            "never_remove = " + toml_text(config.never_remove),
+            "pinned = " + toml_text(config.pinned),
         ]
     for blocked in blocked_configs:
         lines += [
@@ -2698,7 +2700,13 @@ def load_state() -> None:
             if not config.speed_test_passed:
                 config.speed = 0.0
             config.checked = bool(item.get("checked", False))
-            config.never_remove = bool(item.get("never_remove", False))
+            if config.checked and config.check_time >= 999.0:
+                config.speed = 0.0
+                config.speed_test_passed = False
+                config.speed_test_attempted = True
+            config.pinned = bool(
+                item.get("pinned", item.get("never_remove", False))
+            )
             try:
                 config.window_started_at = float(
                     item.get("window_started_at", stable_clock_s())
@@ -3097,8 +3105,8 @@ def should_prune_config(config: Config, cfg: Settings) -> bool:
     limit = cfg.max_consecutive_fails
     return (
         limit > 0
-        and not config.never_remove
         and config.key != active_key
+        and not config.pinned
         and len(config.recent_checks) >= limit
         and consecutive_failures(config) >= limit
     )
@@ -3133,15 +3141,23 @@ def update_config_score(
             config.window_failed = True
 
         config.check_time = check_time if ok else 999.0
+        if not ok:
+            config.speed = 0.0
+            config.speed_test_passed = False
+            config.speed_test_attempted = True
         prune_failed_configs(cfg)
 
     if speed_test_passed is not None:
         config.speed_test_attempted = True
-        config.speed_test_passed = speed_test_passed
-        if not speed_test_passed:
+        if config.checked and config.check_time >= 999.0:
             config.speed = 0.0
-        elif speed is not None:
-            config.speed = speed
+            config.speed_test_passed = False
+        else:
+            config.speed_test_passed = speed_test_passed
+            if not speed_test_passed:
+                config.speed = 0.0
+            elif speed is not None:
+                config.speed = speed
 
 
 def check_task(config: Config, cfg: Settings) -> None:
@@ -3578,7 +3594,6 @@ def recheck_active() -> None:
         request_refresh()
         return
 
-    LOG.info("rechecking the active config '%s'", name)
     outcome = check_config_link(link, cfg)
     if outcome is None:
         return
@@ -3590,6 +3605,7 @@ def recheck_active() -> None:
             )
             bump_rev()
         if outcome[0]:
+            LOG.info("the active config '%s' is still working", name)
             return
         LOG.warning("the active config '%s' has stopped working", name)
         others = [
@@ -3782,7 +3798,7 @@ def api_configs(_query: dict) -> dict:
                 "speed_test_attempted": item.speed_test_attempted,
                 "consecutive_fails": consecutive_failures(item),
                 "checked": item.checked,
-                "never_remove": item.never_remove,
+                "pinned": item.pinned,
             }
             for item in configs
         ]
@@ -3817,15 +3833,15 @@ def api_pin(body: dict) -> dict:
             raise ApiError("config not found", 404)
         pinned = body.get("pinned")
         for config in found:
-            config.never_remove = (
+            config.pinned = (
                 bool(pinned) if pinned is not None
-                else not config.never_remove
+                else not config.pinned
             )
         bump_rev()
         return {
             "ok": True,
             "count": len(found),
-            "never_remove": found[0].never_remove,
+            "pinned": found[0].pinned,
         }
 
 
@@ -4325,7 +4341,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--log-file",
         metavar="FILE",
         default="./log.txt",
-        help="write logs to FILE (default: ./log.txt)",
+        help=("write logs to FILE, or use none to disable file logging "
+              "(default: ./log.txt)"),
     )
     parser.add_argument(
         "-m",
@@ -4349,11 +4366,11 @@ def main(argv: list[str] | None = None) -> int:
     CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
     check_environment()  # step 0
     settings = load_settings_file()  # step 3
-    setup_logging(
-        args.log_level,
-        os.path.abspath(os.path.expanduser(args.log_file)),
-        args.log_lines,
+    log_file = (
+        None if args.log_file.lower() == "none"
+        else os.path.abspath(os.path.expanduser(args.log_file))
     )
+    setup_logging(args.log_level, log_file, args.log_lines)
     ensure_xray(force=args.update_xray)  # step 1
     ensure_fonts()
     load_state()
@@ -4439,7 +4456,8 @@ INDEX_HEAD: str = r"""<!doctype html>
       --paper: #ffe0ec; --card: #fff6fa; --ink: #2a2140; --pop: #a8d8ff;
       --on-pop: #2a2140; --tint: #ffc6dc; --pop2: #1d5ea8; --mute: #7a6a8a;
       --veil: rgba(42, 33, 64, 0.55); --focus: #1d5ea8;
-      --bd: 3px; --shadow: 3px 3px 0 var(--ink);
+      --shadow-ink: var(--ink);
+      --bd: 3px; --shadow: 3px 3px 0 var(--shadow-ink);
     }
     [data-palette="penguin"] {
       --paper: #e6edf3; --card: #f8fafc; --ink: #10151c; --pop: #d96a0b;
@@ -4457,9 +4475,10 @@ INDEX_HEAD: str = r"""<!doctype html>
       --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
     }
     [data-palette="raven"] {
-      --paper: #000000; --card: #0b1117; --ink: #d7e3ea; --pop: #9dccdf;
-      --on-pop: #071014; --tint: #18242e; --pop2: #b7c9d4; --mute: #8496a3;
-      --veil: rgba(0, 0, 0, 0.78); --focus: #c8e7f3;
+      --paper: #000000; --card: #10141d; --ink: #e2e8f0; --pop: #174cff;
+      --on-pop: #ffffff; --tint: #14213b; --pop2: #5b82ff; --mute: #9aa8bb;
+      --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
+      --shadow-ink: #303030;
     }
     * { box-sizing: border-box; border-radius: 0; }
     html { -webkit-text-size-adjust: 100%; }
@@ -4484,9 +4503,9 @@ INDEX_HEAD: str = r"""<!doctype html>
       touch-action: manipulation;
     }
     .btn:hover { background: var(--tint); transform: translate(-1px, -1px);
-      box-shadow: 4px 4px 0 var(--ink); }
+      box-shadow: 4px 4px 0 var(--shadow-ink); }
     .btn:active { background: var(--pop); color: var(--on-pop);
-      transform: translate(3px, 3px); box-shadow: 0 0 0 var(--ink); }
+      transform: translate(3px, 3px); box-shadow: 0 0 0 var(--shadow-ink); }
     .btn:focus-visible, summary:focus-visible, .logo:focus-visible {
       outline: 3px solid var(--pop2); outline-offset: 2px; }
     .btn.icon { padding: 0; width: 40px; }
@@ -4559,14 +4578,20 @@ INDEX_HEAD: str = r"""<!doctype html>
     td { padding: 8px 12px; border-bottom: 2px solid var(--ink);
       vertical-align: middle; }
     td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .name-cell { display: flex; align-items: flex-start; gap: 7px;
+      min-width: 0; }
+    .name-cell .clamp { flex: 1; min-width: 0; }
+    .pinned-mark { display: inline-flex; flex: 0 0 auto;
+      color: currentColor; }
+    .pinned-mark .ic { width: 16px; height: 16px; }
     .clamp { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box;
       -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     tr.active td { background: var(--pop); color: var(--on-pop); }
     tr.selected td { background: var(--tint); }
     tr.active.selected td { background: var(--pop); }
-    td.muted { opacity: 0.65; }
+    td.muted > span { opacity: 0.65; }
     th.act-col, td.act-col { position: sticky; right: 0; z-index: 1;
-      box-shadow: inset 2px 0 0 var(--ink); }
+      box-shadow: inset 2px 0 0 var(--shadow-ink); }
     td.act-col { background: var(--card); }
     col.w-name { width: auto; }
     col.w-select { width: 42px; }
@@ -4582,7 +4607,8 @@ INDEX_HEAD: str = r"""<!doctype html>
       display: inline-grid; place-content: center;
       width: 22px; height: 22px; margin: 0; padding: 0;
       background: var(--card); color: var(--on-pop);
-      border: var(--bd) solid var(--ink); box-shadow: 2px 2px 0 var(--ink);
+      border: var(--bd) solid var(--ink);
+      box-shadow: 2px 2px 0 var(--shadow-ink);
       cursor: pointer; vertical-align: middle;
     }
     .nb-check::after {
@@ -4600,15 +4626,15 @@ INDEX_HEAD: str = r"""<!doctype html>
       transform: none; opacity: 1; margin: 0;
     }
     .nb-check:hover { transform: translate(-1px, -1px);
-      box-shadow: 3px 3px 0 var(--ink); }
+      box-shadow: 3px 3px 0 var(--shadow-ink); }
     .nb-check:active { transform: translate(2px, 2px);
-      box-shadow: 0 0 0 var(--ink); }
+      box-shadow: 0 0 0 var(--shadow-ink); }
     .nb-check:focus-visible {
       outline: 3px solid var(--pop2); outline-offset: 2px;
     }
-    th .nb-check { box-shadow: 2px 2px 0 var(--pop); }
-    th .nb-check:hover { box-shadow: 3px 3px 0 var(--pop); }
-    th .nb-check:active { box-shadow: 0 0 0 var(--pop); }
+    th .nb-check { box-shadow: 2px 2px 0 var(--pop2); }
+    th .nb-check:hover { box-shadow: 3px 3px 0 var(--pop2); }
+    th .nb-check:active { box-shadow: 0 0 0 var(--pop2); }
     .selection-bar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
       margin-bottom: 12px; padding: 8px 10px; background: var(--card);
@@ -4616,9 +4642,9 @@ INDEX_HEAD: str = r"""<!doctype html>
     }
     .selection-bar .grow { flex: 1; }
     .acts .btn, .row-more { min-height: 34px; width: 34px; padding: 0;
-      border-width: 2px; box-shadow: 2px 2px 0 var(--ink); }
+      border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
     .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
-      box-shadow: 0 0 0 var(--ink); }
+      box-shadow: 0 0 0 var(--shadow-ink); }
     .empty { padding: 28px 16px; text-align: center; font-weight: 700; }
     .more { margin-top: 18px; display: flex; justify-content: center; }
 
@@ -4657,7 +4683,7 @@ INDEX_HEAD: str = r"""<!doctype html>
       display: flex; align-items: center; justify-content: center;
       padding: 14px; }
     .sheet { background: var(--card); border: var(--bd) solid var(--ink);
-      box-shadow: 5px 5px 0 var(--ink); width: 100%; max-width: 760px;
+      box-shadow: 5px 5px 0 var(--shadow-ink); width: 100%; max-width: 760px;
       max-height: 100%; display: flex; flex-direction: column; }
     .sheet-head { display: flex; align-items: center; gap: 12px;
       justify-content: space-between; padding: 10px 12px;
@@ -5067,6 +5093,8 @@ function main_menu_items() {
     const on = S.status && S.status.auto_select;
     items.push({action: "auto-select", icon: "bolt",
         label: "auto select highest score: " + (on ? "on" : "off")});
+    items.push({action: "show-logs", icon: "terminal",
+        label: "show logs"});
     items.push({action: "settings", icon: "sliders", label: "settings"});
     items.push({action: "quit", icon: "power", label: "shutdown"});
     return items;
@@ -5075,7 +5103,7 @@ function main_menu_items() {
 function selection_menu_items() {
     const selected = selected_configs();
     const all_pinned = selected.length > 0 &&
-        selected.every((item) => item.never_remove);
+        selected.every((item) => item.pinned);
     return [
         {action: "check-selected", icon: "check", label: "check selected"},
         {action: "check-speed-selected", icon: "bolt",
@@ -5084,7 +5112,7 @@ function selection_menu_items() {
             label: "copy selected share links"},
         {action: all_pinned ? "unpin-selected" : "pin-selected",
             icon: all_pinned ? "pin_on" : "pin",
-            label: all_pinned ? "unpin selected" : "pin selected"},
+            label: all_pinned ? "unpin" : "pin"},
         {action: "remove-selected", icon: "trash", label: "remove selected"},
         {action: "block-selected", icon: "block", label: "block selected"}
     ];
@@ -5092,7 +5120,7 @@ function selection_menu_items() {
 
 function row_menu_items(key) {
     const config = S.configs.find((item) => item.key === key);
-    const pinned = config && config.never_remove;
+    const pinned = config && config.pinned;
     const narrow = window.matchMedia("(max-width: 760px)").matches;
     const checks = [
         {action: "check", icon: "check", key: key, label: "check"},
@@ -5107,7 +5135,7 @@ function row_menu_items(key) {
         {action: "activate", icon: "toggle_on", key: key,
             label: "set as active"},
         {action: "pin", icon: pinned ? "pin_on" : "pin", key: key,
-            label: pinned ? "never remove: on" : "never remove"}
+            label: pinned ? "unpin" : "pin"}
     ].concat(checks, [
         {action: "remove", icon: "trash", key: key, label: "remove"},
         {action: "block", icon: "block", key: key,
@@ -5408,6 +5436,9 @@ function visible_configs() {
         if (left_active !== right_active) {
             return left_active ? -1 : 1;
         }
+        if (a[0].pinned !== b[0].pinned) {
+            return a[0].pinned ? -1 : 1;
+        }
         const left = sort_value(a[0]);
         const right = sort_value(b[0]);
         if (left < right) {
@@ -5437,22 +5468,18 @@ function selection_bar_html(rows) {
         rows.every((item) => S.selected.has(item.key));
     return '<div class="selection-bar"><span><b>' + count +
         "</b> selected</span>" +
-        '<button class="btn" data-action="check-selected">' +
-        icon("check") + "check</button>" +
-        '<button class="btn" data-action="check-speed-selected">' +
-        icon("bolt") + "check + speed</button>" +
         '<span class="grow"></span>' +
         btn("selection-menu", "dots", "selected actions") +
         '<button class="btn" data-action="select-visible">' +
         (all_shown ? "unselect all matching" : "select all matching") +
-        '</button><button class="btn" data-action="clear-selection">' +
-        "clear</button></div>";
+        btn("clear-selection", "x", "clear selection", "icon") +
+        "</div>";
 }
 
 function row_html(config) {
     const active = S.status && config.key === S.status.active_key;
     const selected = S.selected.has(config.key);
-    const pinned = config.never_remove;
+    const pinned = config.pinned;
     const time = fmt_time(config);
     const speed = fmt_speed(config);
     const speed_state = speed_status(config);
@@ -5467,18 +5494,23 @@ function row_html(config) {
         'data-action="select-row" data-key="' + esc(config.key) + '" ' +
         (selected ? "checked " : "") +
         'aria-label="select config"></td>' : "") + "<td>" +
-        '<div class="clamp">' + esc(config.name) + "</div></td>" +
+        '<div class="name-cell">' +
+        (pinned ? '<span class="pinned-mark" aria-label="pinned">' +
+            icon("pin") + "</span>" : "") +
+        '<div class="clamp">' + esc(config.name) +
+        "</div></div></td>" +
         '<td class="num">' + config.score.toFixed(2) + "</td>" +
         '<td class="num' + (config.checked ? "" : " muted") + '">' +
-        time + "</td>" +
+        '<span>' + time + "</span></td>" +
         '<td class="num' + (speed_state === "na" ? " muted" : "") + '">' +
-        speed + "</td>" +
+        '<span>' + speed + "</span></td>" +
         '<td class="act-col"><div class="act-cell"><div class="acts">' +
         btn("copy", "copy", "copy share link") +
         btn("activate", active ? "toggle_on" : "toggle_off",
             active ? "active" : "set as active", active ? "on" : "") +
         btn("pin", pinned ? "pin_on" : "pin",
-            "never remove, even if badly scored", pinned ? "on" : "") +
+            pinned ? "unpin from top" : "pin to top",
+        pinned ? "on" : "") +
         btn("remove", "trash", "remove") +
         btn("block", "block", "block: remove & never add") +
         "</div>" + btn("row-menu", "dots", "more actions", "row-more") +
@@ -5699,7 +5731,7 @@ async function show_settings() {
         swatch("penguin", "#d96a0b", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
         swatch("panda", "#555555", "#efefef") +
-        swatch("raven", "#9dccdf", "#000000") + "</div></section>" +
+        swatch("raven", "#174cff", "#000000") + "</div></section>" +
         '<section class="card"><div class="card-head">' +
         "<h2>local configs</h2>" + '<div class="card-tools">' +
         btn("local-clear", "trash", "clear all local configs") +
@@ -5721,9 +5753,7 @@ async function show_settings() {
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
         '<div id="cfg-error" class="error" hidden></div></section>' +
-        '<p><button class="btn wide" data-action="show-logs">' +
-        icon("terminal") + "show logs</button></p><div style=" +
-        '"height:22px"></div>';
+        "<div style=\"height:22px\"></div>";
     html += '<details class="card"><summary>blocked configs (' +
         data.blocked.length + ")</summary><div style=" +
         '"margin-top:12px" id="blocked-box">' + blocked_html(data.blocked) +
@@ -6092,7 +6122,7 @@ const ACTIONS = {
         const limit = S.status && S.status.max_consecutive_fails || 0;
         const active_key = S.status && S.status.active_key;
         const count = limit ? S.configs.filter((item) =>
-            item.consecutive_fails >= limit && !item.never_remove &&
+            item.consecutive_fails >= limit &&
             item.key !== active_key).length : 0;
         if (!count) {
             toast(limit ? "no configs at the failure limit" :
@@ -6100,7 +6130,7 @@ const ACTIONS = {
             return;
         }
         confirm_box("remove " + count + " configs with " + limit +
-            " consecutive failed windows? pinned and active configs stay.",
+            " consecutive failed windows? the active config stays.",
             "remove", async () => {
                 const data = await act("clear_failing", {});
                 if (data) {
