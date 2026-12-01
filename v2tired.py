@@ -4952,6 +4952,7 @@ const S = {
     seen_alert: null, boot_id: null, offset_s: 0, polling: false,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
+    log_session: 0, log_loading: false,
     local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
     table_html: null, selected: new Set(), selecting: false
 };
@@ -4976,22 +4977,36 @@ function btn(action, icon_name, tip, cls, attrs) {
 }
 
 // api helper: json in, json out, login screen on 401
+const API_GET_TIMEOUT_MS = 15000;
+
 async function api(path, body) {
     const options = body === undefined ? {} : {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify(body)
     };
-    const response = await fetch("/api/" + path, options);
-    if (response.status === 401) {
-        show_login();
-        throw new Error("auth");
+
+    // a stalled read must not block the polling loops that wait for it
+    let timer = null;
+    if (body === undefined) {
+        const abort = new AbortController();
+        options.signal = abort.signal;
+        timer = setTimeout(() => abort.abort(), API_GET_TIMEOUT_MS);
     }
-    const data = await response.json();
-    if (!response.ok) {
-        throw new Error(data.error || "request failed");
+    try {
+        const response = await fetch("/api/" + path, options);
+        if (response.status === 401) {
+            show_login();
+            throw new Error("auth");
+        }
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || "request failed");
+        }
+        return data;
+    } finally {
+        clearTimeout(timer);
     }
-    return data;
 }
 
 async function act(path, body, done_text) {
@@ -5458,13 +5473,25 @@ function logs_are_selected() {
 }
 
 async function load_logs() {
-    if (logs_are_selected()) {
+    // one request at a time: on a slow connection overlapping requests ask
+    // for the same lines and each one would append them again
+    if (S.log_loading || logs_are_selected()) {
         return;
     }
+    const session = S.log_session;
+    S.log_loading = true;
     try {
         const data = await api("logs?after=" + S.log_after);
         const pre = $("#logs");
-        if (!pre) {
+
+        // drop an answer meant for a logs window that was closed or reopened
+        if (!pre || session !== S.log_session) {
+            return;
+        }
+        if (data.last < S.log_after) {
+            // v2tired restarted and numbers its log lines from 1 again
+            pre.textContent = "";
+            S.log_after = 0;
             return;
         }
         if (data.lines.length) {
@@ -5483,10 +5510,17 @@ async function load_logs() {
         S.log_after = data.last;
     } catch (error) {
         // the login screen handles auth errors
+    } finally {
+        // a window that was reopened meanwhile owns the flag now
+        if (session === S.log_session) {
+            S.log_loading = false;
+        }
     }
 }
 
 function show_logs() {
+    S.log_session += 1;
+    S.log_loading = false;
     S.log_after = 0;
     S.log_selecting = false;
     const overlay = open_overlay(
