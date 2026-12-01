@@ -183,12 +183,12 @@ Keys marked "required" must be present. All others have the default shown.
   config. Default: `2.0`.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
   per refresh. `0` means no limit. Default: `1000`.
-- `n_recorded_checks`: how many of the latest `refresh_interval_min`-minute
+- `n_recorded_windows`: how many of the latest `refresh_interval_min`-minute
   windows are remembered. A window is successful when it has no failed checks,
   including when it has no checks at all. Must be `0` or greater. `0` disables
   the bonus and records no history. Default: `24`.
 - `max_consecutive_fails`: remove a config after this many consecutive failed
-  windows. Must be between `0` and `n_recorded_checks`. `0` disables automatic
+  windows. Must be between `0` and `n_recorded_windows`. `0` disables automatic
   removal. The active and pinned configs are exempt. Default: `3`.
 - `check_urls` (required): a non-empty list of `{ url, status_code?, md5? }`
   tables. A check passes only when every table passes. One table passes when
@@ -243,8 +243,8 @@ tcp_fast_open = true
 
 Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
 renamed to `refresh_interval_min` and `recheck_active_config_interval_min` and
-now count minutes. Rename `n_recorded_checks_for_bonus` to
-`n_recorded_checks`. Rename `top_configs_to_speed_test` to
+now count minutes. Rename `n_recorded_checks_for_bonus` to `n_recorded_checks`, then
+rename `n_recorded_checks` to `n_recorded_windows`. Rename `top_configs_to_speed_test` to
 `top_configs_to_speed_test_after_refresh`; its default is now `0`. Rename
 `check_url` to `check_urls` and `speed_test_url` to `speed_test_urls`, and wrap
 their tables in lists. The old score settings (`max_score`,
@@ -258,7 +258,7 @@ key.
 The score is recalculated from the latest check, the latest speed test and the
 recorded window history. It is not cumulative.
 
-Each config stores the outcomes of up to `n_recorded_checks` completed
+Each config stores the outcomes of up to `n_recorded_windows` completed
 `refresh_interval_min`-minute windows, oldest first and newest last, the
 average response time of its latest check URLs and the result of its latest
 speed-test URLs. A
@@ -276,18 +276,18 @@ check_score = 1 / (avg_check_time + 1)
               or 0 if no check has run or the latest check failed
 speed_score = speed_mib / (speed_mib + 2)
               or 0 if the latest speed test failed or has never run
-bonus       = passed / n_recorded_checks
-              or 0 when n_recorded_checks is 0
+bonus       = passed / n_recorded_windows
+              or 0 when n_recorded_windows is 0
 score       = check_score + speed_score + bonus
 ```
 
 `passed` is the number of successful windows among the latest
-`n_recorded_checks` recorded windows. The bonus always divides by
-`n_recorded_checks`, even when fewer windows have completed, so a new
-config earns only a partial bonus. When `n_recorded_checks = 0`, v2tired does
+`n_recorded_windows` recorded windows. The bonus always divides by
+`n_recorded_windows`, even when fewer windows have completed, so a new
+config earns only a partial bonus. When `n_recorded_windows = 0`, v2tired does
 not calculate or add a bonus and keeps no window history. In that case,
 `max_consecutive_fails` must also be `0` because it cannot exceed
-`n_recorded_checks`.
+`n_recorded_windows`.
 
 The check component rewards a quick response and is less than 1. For example,
 a successful check in 0.5 seconds contributes `1 / 1.5 = 0.6667`. A missing
@@ -332,7 +332,7 @@ config is removed. A successful window resets the consecutive-failure streak.
 The active and pinned configs are exempt. Once a
 repeatedly failing active config is replaced, it can be removed. Set
 `max_consecutive_fails = 0` to disable this removal rule; this is also required
-when `n_recorded_checks = 0`.
+when `n_recorded_windows = 0`.
 
 If a full refresh sample fails every check, v2tired restores the previous
 check times, window histories and speed-test results because it assumes the

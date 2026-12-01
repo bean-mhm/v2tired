@@ -773,7 +773,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "refresh_interval_min = 60  # minutes",
         "recheck_active_config_interval_min = 1  # minutes",
         "max_checks_per_refresh = 300",
-        "n_recorded_checks = 24",
+        "n_recorded_windows = 24",
         "max_consecutive_fails = 3",
         "check_urls = [",
         '  { url = "https://www.youtube.com/generate_204", '
@@ -844,7 +844,7 @@ class Settings:
     refresh_interval_min: float
     recheck_active_config_interval_min: float
     max_checks_per_refresh: int
-    n_recorded_checks: int
+    n_recorded_windows: int
     max_consecutive_fails: int
     check_urls: list
     speed_test_urls: list
@@ -867,7 +867,7 @@ KNOWN_KEYS: dict = {
         "refresh_interval_min",
         "recheck_active_config_interval_min",
         "max_checks_per_refresh",
-        "n_recorded_checks",
+        "n_recorded_windows",
         "max_consecutive_fails",
         "check_urls",
         "speed_test_urls",
@@ -901,7 +901,7 @@ OPTIONAL_KEYS: dict = {
     "configs": {
         "recheck_active_config_interval_min": 1,
         "max_checks_per_refresh": 300,
-        "n_recorded_checks": 24,
+        "n_recorded_windows": 24,
         "max_consecutive_fails": 3,
         "top_configs_to_speed_test_after_refresh": 0,
     },
@@ -918,6 +918,9 @@ OLD_KEYS: set = {"check_timeout_sec", "check_max_redirects"}
 
 # keys renamed or removed since the last release, with advice for the user
 OUTDATED_KEY_ADVICE: dict = {
+    "n_recorded_checks": (
+        "renamed to 'n_recorded_windows' (number of refresh windows)"
+    ),
     "refresh_interval_sec": (
         "renamed to 'refresh_interval_min' and now counts minutes"
     ),
@@ -1170,8 +1173,8 @@ def parse_settings_text(text: str) -> Settings:
 
     # numeric settings of [configs]
     interval = read_value(configs, "configs", "refresh_interval_min", "float")
-    recorded_checks = read_value(
-        configs, "configs", "n_recorded_checks", "int"
+    recorded_windows = read_value(
+        configs, "configs", "n_recorded_windows", "int"
     )
     max_consecutive_fails = read_value(
         configs, "configs", "max_consecutive_fails", "int"
@@ -1199,18 +1202,18 @@ def parse_settings_text(text: str) -> Settings:
         )
     if interval <= 0:
         raise ConfigError("[configs] 'refresh_interval_min' must be positive")
-    if recorded_checks < 0:
+    if recorded_windows < 0:
         raise ConfigError(
-            "[configs] 'n_recorded_checks' must be >= 0"
+            "[configs] 'n_recorded_windows' must be >= 0"
         )
     if max_consecutive_fails < 0:
         raise ConfigError(
             "[configs] 'max_consecutive_fails' must be >= 0"
         )
-    if max_consecutive_fails > recorded_checks:
+    if max_consecutive_fails > recorded_windows:
         raise ConfigError(
             "[configs] 'max_consecutive_fails' must be <= "
-            "'n_recorded_checks'"
+            "'n_recorded_windows'"
         )
     if workers < 1:
         raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
@@ -1264,7 +1267,7 @@ def parse_settings_text(text: str) -> Settings:
         refresh_interval_min=interval,
         recheck_active_config_interval_min=recheck,
         max_checks_per_refresh=max_checks,
-        n_recorded_checks=recorded_checks,
+        n_recorded_windows=recorded_windows,
         max_consecutive_fails=max_consecutive_fails,
         check_urls=check_urls,
         speed_test_urls=speed_test_urls,
@@ -1344,7 +1347,7 @@ class Config:
             speed_score = speed_mib / (speed_mib + 2.0)
 
         bonus = 0.0
-        count = cfg.n_recorded_checks
+        count = cfg.n_recorded_windows
         if count > 0:
             passed = sum(self.recent_checks[-count:])
             bonus = passed / count
@@ -2599,7 +2602,7 @@ def advance_config_window(
 ) -> bool:
     """close every fully elapsed refresh window on one config."""
     now_s = stable_clock_s() if now_s is None else now_s
-    limit = cfg.n_recorded_checks
+    limit = cfg.n_recorded_windows
     if limit <= 0:
         changed = bool(config.recent_checks) or config.window_failed
         config.recent_checks.clear()
@@ -2847,7 +2850,7 @@ def load_state() -> None:
             # 0 (a window with at least one failed check)
             history = item.get("recent_checks", "")
             if isinstance(history, str):
-                limit = settings.n_recorded_checks
+                limit = settings.n_recorded_windows
                 recorded = [
                     char == "1" for char in history if char in "01"
                 ]
@@ -4157,8 +4160,8 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
         advance_all_check_windows(old)
         settings = new
         for config in configs:
-            if new.n_recorded_checks:
-                del config.recent_checks[:-new.n_recorded_checks]
+            if new.n_recorded_windows:
+                del config.recent_checks[:-new.n_recorded_windows]
             else:
                 config.recent_checks.clear()
         prune_failed_configs(new)
@@ -4269,16 +4272,20 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
         cookie: str = "",
         cache: str = "no-store",
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        if cookie:
-            self.send_header("Set-Cookie", cookie)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # the client disconnected before the response was sent
+            return
 
     def send_json(self, status: int, data: dict, cookie: str = "") -> None:
         body = json.dumps(data).encode("utf-8")
