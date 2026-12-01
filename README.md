@@ -1,4 +1,4 @@
-**I disclose if any of my projects are vibe-coded, and this is one of them.**
+**I disclose if any of my projects are (mostly) vibe-coded, and this is one of them.**
 
 # v2tired
 
