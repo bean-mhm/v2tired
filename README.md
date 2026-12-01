@@ -53,7 +53,7 @@ Command line options:
 Files next to the script:
 
 - `config.toml`: your settings (described below).
-- `state.toml`: configs, scores, check history, blocked configs and the active
+- `state.toml`: configs, scores, window history, blocked configs and the active
   config. Managed automatically, saved a few seconds after every change.
 - `local-configs.txt`: your own list of share links, one per line. It is read
   on every refresh.
@@ -78,17 +78,24 @@ when a refresh finishes). It has these phases:
    throwaway Xray process that only uses that one config, then downloads
    `check_url` through it. The check passes when the response matches the
    rules of `check_url` (see below).
-3. Speed test. The best `top_configs_to_speed_test` configs that passed in this
-   refresh download `speed_test_url`, and their speed is measured.
+3. Speed test. The best `top_configs_to_speed_test_after_refresh` configs that
+   passed in this refresh download `speed_test_url`, and their speed is
+   measured. The default is `0`, which disables automatic speed tests.
 4. Finish. When `max_consecutive_fails` is greater than 0, configs whose
-   last `max_consecutive_fails` checks all failed are removed, except
+   last `max_consecutive_fails` windows all failed are removed, except
    pinned configs and the active config. The list is sorted,
    and when "auto select" is on the proxy switches to the best config whose
    latest check passed.
 
 If every sampled config fails its check, v2tired assumes the problem is your
-connection and not the configs: check history from that refresh is restored,
-so a connection-wide outage does not trigger config removal.
+connection and not the configs: the previous check times, window histories and
+speed-test results are restored, so a connection-wide outage does not trigger
+config removal or switch the active config.
+
+On Linux and Termux/Android, v2tired also watches the network interfaces
+without requiring extra permissions. If every non-loopback interface is down
+(for example, airplane mode is on), the refresh is cancelled immediately,
+logged as a warning and shown as a panel toast.
 
 ### Recheck of the active config
 
@@ -168,11 +175,12 @@ Keys marked "required" must be present. All others have the default shown.
   config. Default: `2.0`.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
   per refresh. `0` means no limit. Default: `1000`.
-- `n_recorded_checks`: how many of the latest check results are remembered
-  for the reliability bonus and consecutive-failure check. Must be `0` or
-  greater. `0` disables the bonus and records no check history. Default: `24`.
+- `n_recorded_checks`: how many of the latest `refresh_interval_min`-minute
+  windows are remembered. A window is successful when it has no failed checks,
+  including when it has no checks at all. Must be `0` or greater. `0` disables
+  the bonus and records no history. Default: `24`.
 - `max_consecutive_fails`: remove a config after this many consecutive failed
-  checks. Must be between `0` and `n_recorded_checks`. `0` disables automatic
+  windows. Must be between `0` and `n_recorded_checks`. `0` disables automatic
   removal. Pinned configs and the active config are never removed by this
   rule. Default: `3`.
 - `check_url` (required): a table `{ url, status_code?, md5? }`. A check passes
@@ -182,8 +190,8 @@ Keys marked "required" must be present. All others have the default shown.
 - `speed_test_url` (required): same format. The body must match `md5` when it
   is given, so a truncated download does not count. Default file: an image
   from the Adobe blog with its MD5.
-- `top_configs_to_speed_test` (required): how many configs get a speed test
-  per refresh, `0` disables speed tests. Default file: `10`.
+- `top_configs_to_speed_test_after_refresh`: how many configs get a speed test
+  after each refresh. `0` disables automatic speed tests. Default: `0`.
 - `max_concurrent_checks` (required): size of the parallel check pool.
   Default file: `8`.
 - `sources` (required): list of `{ type = "file", path = "..." }` or
@@ -194,7 +202,9 @@ Keys marked "required" must be present. All others have the default shown.
 Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
 renamed to `refresh_interval_min` and `recheck_active_config_interval_min` and
 now count minutes. Rename `n_recorded_checks_for_bonus` to
-`n_recorded_checks`. The old score settings (`max_score`,
+`n_recorded_checks`. Rename `top_configs_to_speed_test` to
+`top_configs_to_speed_test_after_refresh`; its default is now `0`. The old score
+settings (`max_score`,
 `max_score_smoothing`, `min_score` and `fail_penalty`) are no longer supported
 and must be deleted from `config.toml`. `score_decay_rate` also no longer
 exists. v2tired stops with an explanation if it finds an outdated or unknown
@@ -203,13 +213,17 @@ key.
 ## Scoring
 
 The score is recalculated from the latest check, the latest speed test and the
-recorded check history. It is not cumulative.
+recorded window history. It is not cumulative.
 
-Each config stores the outcomes of up to `n_recorded_checks` checks, oldest
-first and newest last, the response time of its latest check, and the result of
-its latest speed test. Speed tests are not checks and are not added to the
-history. Checks come from refreshes, rechecks of the active config and the
-check actions in the panel (including "speed test top 10").
+Each config stores the outcomes of up to `n_recorded_checks` completed
+`refresh_interval_min`-minute windows, oldest first and newest last, the
+response time of its latest check and the result of its latest speed test. A
+window is `1` when it had no failed checks and `0` when it had one or more.
+Empty windows therefore count as successful. A newly added config starts with
+an empty history; it grows by one entry per completed window, even when no
+checks ran. Checks can come from refreshes, rechecks of the active config and
+the check actions in the panel. Speed tests are not checks and do not advance
+the window history.
 
 The score is the sum of three components:
 
@@ -223,11 +237,11 @@ bonus       = passed / n_recorded_checks
 score       = check_score + speed_score + bonus
 ```
 
-`passed` is the number of successful checks among the latest
-`n_recorded_checks` recorded results. The bonus always divides by
-`n_recorded_checks`, even when fewer checks have been recorded, so a new
+`passed` is the number of successful windows among the latest
+`n_recorded_checks` recorded windows. The bonus always divides by
+`n_recorded_checks`, even when fewer windows have completed, so a new
 config earns only a partial bonus. When `n_recorded_checks = 0`, v2tired does
-not calculate or add a bonus and keeps no check history. In that case,
+not calculate or add a bonus and keeps no window history. In that case,
 `max_consecutive_fails` must also be `0` because it cannot exceed
 `n_recorded_checks`.
 
@@ -240,13 +254,14 @@ a successful speed test at 4 MiB/s contributes `4 / 6 = 0.6667`. A failed
 speed test resets the recorded speed and contributes 0. The component is based
 on the latest speed-test attempt, not on an earlier successful test.
 
-The bonus is between 0 and 1. With the default window of 24 checks, each
-successful check contributes `1 / 24` to the bonus until it leaves the recorded
-window.
+The bonus is between 0 and 1. With the default history of 24 windows, each
+successful window contributes `1 / 24` to the bonus until it leaves the
+recorded history.
 
 ### Worked example
 
-A new config passes its first check in 0.5 seconds:
+A new config passes its first check in 0.5 seconds, and its first window
+completes successfully:
 
 - Check component: `1 / 1.5 = 0.6667`.
 - Bonus: `1 / 24 = 0.0417`.
@@ -257,7 +272,8 @@ Its speed test measures 4 MiB/s:
 - Speed component: `4 / 6 = 0.6667`.
 - Score: `1.3750`.
 
-Its second check passes in 0.4 seconds:
+Its second window completes successfully, and its latest check takes 0.4
+seconds:
 
 - Check component: `1 / 1.4 = 0.7143`.
 - Bonus: `2 / 24 = 0.0833`.
@@ -266,17 +282,18 @@ Its second check passes in 0.4 seconds:
 
 ### Consecutive-failure removal
 
-When the last `max_consecutive_fails` recorded checks have all failed, the
-config is removed. A passing check resets the consecutive-failure streak.
+When the last `max_consecutive_fails` recorded windows have all failed, the
+config is removed. A successful window resets the consecutive-failure streak.
 Pinned ("never remove") configs and the active config are exempt. Once a
 repeatedly failing active config is replaced, it can be removed. Set
 `max_consecutive_fails = 0` to disable this removal rule; this is also required
 when `n_recorded_checks = 0`.
 
 If a full refresh sample fails every check, v2tired restores the previous
-check histories because it assumes the connection may be down. The latest
-check result still shows as failed, but that refresh does not advance the
-consecutive-failure streak.
+check times, window histories and speed-test results because it assumes the
+connection may be down. That refresh behaves as if its check phase never ran:
+it does not advance the consecutive-failure streak or switch the active
+config.
 
 ### How scores are used
 
@@ -299,10 +316,13 @@ Log in with the panel password, then:
   each time. Each row can be activated, pinned ("never remove"), removed,
   blocked (removed and never added again), copied, checked or checked with a
   speed test.
-- The main menu can start or cancel a refresh, speed test the top 10 configs,
-  clear everything and refresh, clear configs at the consecutive-failure
-  limit, copy working or all configs into `local-configs.txt`, toggle
-  "auto select highest score", open the settings, or shut v2tired down.
+- Use "select configs" in the main menu to show the checkboxes, then select
+  one or more rows to check, check and speed test, copy, pin, unpin, remove or
+  block all selected configs. Clearing the selection hides the checkboxes.
+- The main menu can start or cancel a refresh, clear everything and refresh,
+  clear configs at the consecutive-failure limit, copy working or all configs
+  into `local-configs.txt`, toggle "auto select highest score", open the
+  settings, or shut v2tired down.
 - Settings holds the color palette, the local configs, the `config.toml`
   editor (including routing rules), the list of blocked configs and the logs.
 - Local configs are the share links in `local-configs.txt`. The list shows 3

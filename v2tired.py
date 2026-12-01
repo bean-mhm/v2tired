@@ -110,6 +110,54 @@ def is_android() -> bool:
     )
 
 
+def network_is_disconnected(net_dir: str = "/sys/class/net") -> bool:
+    """detect a device with every non-loopback network interface down.
+
+    /sys/class/net is readable without special permissions on Linux and
+    Termux/Android. when it is unavailable, return false instead of risking
+    a false cancellation.
+    """
+    try:
+        names = [
+            name for name in os.listdir(net_dir)
+            if name != "lo"
+        ]
+    except OSError:
+        LOG.debug("cannot inspect network interfaces at %s", net_dir)
+        return False
+    if not names:
+        return True
+
+    inspected = False
+    for name in names:
+        base = os.path.join(net_dir, name)
+        try:
+            with open(
+                os.path.join(base, "operstate"), encoding="ascii"
+            ) as handle:
+                state = handle.read().strip().lower()
+            inspected = True
+        except OSError:
+            state = ""
+        if state == "up":
+            return False
+        if state and state != "unknown":
+            continue
+        # UNKNOWN is used by tunnels and some virtual devices while they
+        # are usable, so check their interface flags before deciding.
+        try:
+            with open(os.path.join(base, "flags"), encoding="ascii") as handle:
+                flags = int(handle.read().strip(), 16)
+            inspected = True
+        except (OSError, ValueError):
+            if state == "unknown":
+                return False
+            continue
+        if flags & 0x1 and flags & 0x40:  # IFF_UP and IFF_RUNNING
+            return False
+    return inspected
+
+
 def detect_package_manager() -> str:
     """return the system package manager key used by install_hint()."""
     if is_termux():
@@ -649,7 +697,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "status_code = 204 }",
         'speed_test_url = { url = "%s", md5 = "%s" }'
         % (ADOBE_URL, ADOBE_MD5),
-        "top_configs_to_speed_test = 10",
+        "top_configs_to_speed_test_after_refresh = 0",
         "max_concurrent_checks = 8",
         "sources = [",
         '  # { type = "file", path = "./configs.txt" },  '
@@ -702,7 +750,7 @@ class Settings:
     max_consecutive_fails: int
     check_url: CheckUrl
     speed_test_url: CheckUrl
-    top_configs_to_speed_test: int
+    top_configs_to_speed_test_after_refresh: int
     max_concurrent_checks: int
     sources: list
 
@@ -723,7 +771,7 @@ KNOWN_KEYS: dict = {
         "max_consecutive_fails",
         "check_url",
         "speed_test_url",
-        "top_configs_to_speed_test",
+        "top_configs_to_speed_test_after_refresh",
         "max_concurrent_checks",
         "sources",
     },
@@ -744,6 +792,7 @@ OPTIONAL_KEYS: dict = {
         "max_checks_per_refresh": 300,
         "n_recorded_checks": 24,
         "max_consecutive_fails": 3,
+        "top_configs_to_speed_test_after_refresh": 0,
     },
 }
 OLD_KEYS: set = {"check_urls", "check_timeout_sec", "check_max_redirects"}
@@ -759,6 +808,9 @@ OUTDATED_KEY_ADVICE: dict = {
     ),
     "score_decay_rate": "removed (score decay no longer exists), delete it",
     "log_level": "moved to the command line, use -l/--log-level",
+    "top_configs_to_speed_test": (
+        "renamed to 'top_configs_to_speed_test_after_refresh'"
+    ),
 }
 _MISSING: object = object()
 
@@ -921,7 +973,12 @@ def parse_settings_text(text: str) -> Settings:
         configs, "configs", "max_consecutive_fails", "int"
     )
     workers = read_value(configs, "configs", "max_concurrent_checks", "int")
-    top_n = read_value(configs, "configs", "top_configs_to_speed_test", "int")
+    top_n = read_value(
+        configs,
+        "configs",
+        "top_configs_to_speed_test_after_refresh",
+        "int",
+    )
     recheck = read_value(
         configs, "configs", "recheck_active_config_interval_min", "float"
     )
@@ -955,7 +1012,7 @@ def parse_settings_text(text: str) -> Settings:
         raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
     if top_n < 0:
         raise ConfigError(
-            "[configs] 'top_configs_to_speed_test' must be >= 0"
+            "[configs] 'top_configs_to_speed_test_after_refresh' must be >= 0"
         )
 
     # check_url and speed_test_url share one format
@@ -1005,7 +1062,7 @@ def parse_settings_text(text: str) -> Settings:
         max_consecutive_fails=max_consecutive_fails,
         check_url=check_url,
         speed_test_url=speed_test_url,
-        top_configs_to_speed_test=top_n,
+        top_configs_to_speed_test_after_refresh=top_n,
         max_concurrent_checks=workers,
         sources=sources,
     )
@@ -1038,8 +1095,14 @@ def load_settings_file() -> Settings:
 class Config:
     name: str
     share_link: str
-    # outcome of the latest checks, oldest first, newest last
+    # completed refresh windows, oldest first, newest last. true means the
+    # window had no failed checks (including windows with no checks at all).
     recent_checks: list = field(default_factory=list)
+    # stable-clock start of the currently open refresh window
+    window_started_at: float = field(
+        default_factory=lambda: stable_clock_s()
+    )
+    window_failed: bool = False
     check_time: float = 999.0
     speed: float = 0.0  # bytes per second
     speed_test_passed: bool = False
@@ -1088,6 +1151,7 @@ state_dirty: bool = False
 settings: Settings = None  # type: ignore[assignment]
 alerts: list = []  # recent (id, kind, text) shown as toasts
 alert_counter: int = 0
+network_outage_reported: bool = False
 
 
 def bump_rev() -> None:
@@ -2246,6 +2310,57 @@ def repair_toml_surrogates(text: str) -> str:
     return lone.sub(lambda _match: "\\uFFFD", text)
 
 
+def advance_config_window(
+    config: Config, cfg: Settings, now_s: float | None = None
+) -> bool:
+    """close every fully elapsed refresh window on one config."""
+    now_s = stable_clock_s() if now_s is None else now_s
+    limit = cfg.n_recorded_checks
+    if limit <= 0:
+        changed = bool(config.recent_checks) or config.window_failed
+        config.recent_checks.clear()
+        config.window_failed = False
+        config.window_started_at = now_s
+        return changed
+
+    interval_s = cfg.refresh_interval_min * SEC_PER_MIN
+    changed = False
+    if (
+        not math.isfinite(config.window_started_at)
+        or config.window_started_at <= 0
+        or config.window_started_at > now_s
+    ):
+        config.window_started_at = now_s
+        changed = True
+
+    elapsed = now_s - config.window_started_at
+    if elapsed < interval_s:
+        return changed
+
+    completed = int(elapsed // interval_s)
+    # the pending failure belongs to the first elapsed window; later
+    # elapsed windows had no checks observed and therefore passed.
+    fresh = [not config.window_failed]
+    fresh.extend([True] * min(completed - 1, limit))
+    config.recent_checks.extend(fresh)
+    if len(config.recent_checks) > limit:
+        del config.recent_checks[:-limit]
+    config.window_failed = False
+    config.window_started_at += completed * interval_s
+    return True
+
+
+def advance_all_check_windows(
+    cfg: Settings, now_s: float | None = None
+) -> bool:
+    """close elapsed refresh windows for all configs (hold STATE_LOCK)."""
+    now_s = stable_clock_s() if now_s is None else now_s
+    changed = False
+    for config in configs:
+        changed = advance_config_window(config, cfg, now_s) or changed
+    return changed
+
+
 def dump_state_locked() -> str:
     """serialize the persistent state (caller holds STATE_LOCK)."""
     lines = [
@@ -2265,6 +2380,10 @@ def dump_state_locked() -> str:
             "recent_checks = " + toml_text(
                 "".join("1" if ok else "0" for ok in config.recent_checks)
             ),
+            "window_started_at = " + toml_text(
+                float(config.window_started_at)
+            ),
+            "window_failed = " + toml_text(config.window_failed),
             "check_time = " + toml_text(float(config.check_time)),
             "speed = " + toml_text(float(config.speed)),
             "speed_test_passed = " + toml_text(config.speed_test_passed),
@@ -2298,6 +2417,10 @@ def flush_state(force: bool = False) -> None:
 def saver_loop() -> None:
     """background thread saving the state a few seconds after changes."""
     while not STOP.wait(3.0):
+        with STATE_LOCK:
+            if settings is not None and advance_all_check_windows(settings):
+                prune_failed_configs(settings)
+                bump_rev()
         flush_state()
 
 
@@ -2405,8 +2528,16 @@ def load_state() -> None:
                 config.speed = 0.0
             config.checked = bool(item.get("checked", False))
             config.never_remove = bool(item.get("never_remove", False))
+            try:
+                config.window_started_at = float(
+                    item.get("window_started_at", stable_clock_s())
+                )
+            except (TypeError, ValueError):
+                pass
+            config.window_failed = bool(item.get("window_failed", False))
 
-            # check history is stored as a string of 1 (passed) and 0
+            # check history is stored as a string of 1 (passed window) and
+            # 0 (a window with at least one failed check)
             history = item.get("recent_checks", "")
             if isinstance(history, str):
                 limit = settings.n_recorded_checks
@@ -2426,6 +2557,7 @@ def load_state() -> None:
             active_key = make_config(link).key  # type: ignore[union-attr]
             active_link = link
             active_name = str(data.get("active_name", ""))
+        advance_all_check_windows(settings)
         removed = prune_failed_configs(settings)
     LOG.info(
         "loaded %d configs and %d blocked configs",
@@ -2663,7 +2795,6 @@ def activate_local(key: str) -> bool:
 
 # refresh (step 7)
 
-TOP_SPEED_TEST_COUNT: int = 10
 REFRESH_LOCK: threading.Lock = threading.Lock()
 refresh_requested: bool = True
 refresh_running: bool = False
@@ -2671,6 +2802,30 @@ refresh_phase: str = ""
 refresh_done: int = 0
 refresh_total: int = 0
 last_refresh_end: float | None = None  # stable_clock_s() value
+
+
+def cancel_refresh_for_network() -> bool:
+    """cancel the running refresh once when the device goes offline."""
+    global network_outage_reported
+    with STATE_LOCK:
+        if not refresh_running or network_outage_reported:
+            return False
+        network_outage_reported = True
+    LOG.warning(
+        "network is disconnected; cancelling the refresh"
+    )
+    push_alert("warning", "network disconnected; refresh cancelled")
+    CANCEL_REFRESH.set()
+    kill_temporary_processes()
+    return True
+
+
+def network_watch_loop(stop_event: threading.Event) -> None:
+    """cancel a refresh promptly if all network interfaces go down."""
+    while not stop_event.wait(1.0):
+        if network_is_disconnected():
+            cancel_refresh_for_network()
+            return
 
 
 def add_links(links: list) -> tuple:
@@ -2801,12 +2956,10 @@ def update_config_score(
     """record check results and the outcome of the latest speed test."""
     if check_result is not None:
         ok, check_time = check_result
+        advance_config_window(config, cfg)
         config.checked = True
-        config.recent_checks.append(bool(ok))
-        if cfg.n_recorded_checks:
-            del config.recent_checks[:-cfg.n_recorded_checks]
-        else:
-            config.recent_checks.clear()
+        if not ok:
+            config.window_failed = True
 
         config.check_time = check_time if ok else 999.0
         prune_failed_configs(cfg)
@@ -2837,21 +2990,46 @@ def check_task(config: Config, cfg: Settings) -> None:
         bump_rev()
 
 
-def restore_if_all_failed(snapshot: list, previous_states: dict) -> None:
-    """restore check history when every config in a refresh sample fails.
+def config_check_state(config: Config) -> tuple:
+    """snapshot all state changed by checks or speed tests."""
+    return (
+        list(config.recent_checks),
+        config.window_started_at,
+        config.window_failed,
+        config.check_time,
+        config.speed,
+        config.speed_test_passed,
+        config.checked,
+    )
 
-    the latest check times (999 = failed) are kept on purpose.
-    """
+
+def restore_config_check_state(config: Config, state: tuple) -> None:
+    """restore one config to a snapshot from config_check_state()."""
+    (
+        config.recent_checks,
+        config.window_started_at,
+        config.window_failed,
+        config.check_time,
+        config.speed,
+        config.speed_test_passed,
+        config.checked,
+    ) = state
+
+
+def restore_if_all_failed(
+    snapshot: list, previous_states: dict
+) -> bool:
+    """restore the pre-refresh check state if every sample failed."""
     with STATE_LOCK:
         if any(item.check_time < 999.0 for item in snapshot):
-            return
+            return False
         text = (
             f"all {len(snapshot)} samples failed the check, "
-            "restoring their check histories."
+            "restoring their check times, histories and speed test results."
         )
         blocked = {item.key for item in blocked_configs}
         for item in snapshot:
-            item.recent_checks = previous_states[id(item)]
+            restore_config_check_state(item, previous_states[id(item)])
 
             # failures may have removed it from the list, put it back
             if (
@@ -2863,17 +3041,18 @@ def restore_if_all_failed(snapshot: list, previous_states: dict) -> None:
         bump_rev()
     LOG.warning(text)
     push_alert("info", text)
+    return True
 
 
 def run_checks(
     cfg: Settings,
     selected: list | None = None,
     phase: str = "checking",
-) -> list:
+) -> tuple:
     """check configs in parallel (pool size = max_concurrent_checks).
 
     when selected is omitted, max_checks_per_refresh may limit the sample.
-    returns the list of configs that were selected for checking.
+    returns (selected configs, whether every full-refresh sample failed).
     """
     global refresh_phase, refresh_done, refresh_total
     with STATE_LOCK:
@@ -2884,7 +3063,7 @@ def run_checks(
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
         previous_states = {
-            id(item): list(item.recent_checks) for item in snapshot
+            id(item): config_check_state(item) for item in snapshot
         }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
@@ -2893,9 +3072,10 @@ def run_checks(
         futures = [pool.submit(check_task, item, cfg) for item in snapshot]
         for future in futures:
             future.result()
+    all_failed = False
     if selected is None and snapshot and not aborted():
-        restore_if_all_failed(snapshot, previous_states)
-    return snapshot
+        all_failed = restore_if_all_failed(snapshot, previous_states)
+    return snapshot, all_failed
 
 
 def speed_task(config: Config, cfg: Settings) -> None:
@@ -2921,7 +3101,7 @@ def run_speed_tests(
     """speed test the best scoring configs that passed this refresh."""
     global refresh_phase, refresh_done, refresh_total
     if limit is None:
-        limit = cfg.top_configs_to_speed_test
+        limit = cfg.top_configs_to_speed_test_after_refresh
     if limit <= 0:
         return
     with STATE_LOCK:
@@ -2937,7 +3117,9 @@ def run_speed_tests(
             future.result()
 
 
-def manual_check(key: str, with_speed: bool) -> None:
+def manual_check(
+    key: str, with_speed: bool, notify: bool = True
+) -> bool | None:
     """check (and maybe speed test) a single config from the table menu."""
     with STATE_LOCK:
         config = find_config(key)
@@ -2956,27 +3138,59 @@ def manual_check(key: str, with_speed: bool) -> None:
             )
             bump_rev()
         if not ok:
-            push_alert("info", f"{name}: check failed")
-            return
+            if notify:
+                push_alert("info", f"{name}: check failed")
+            return False
         text = f"{name}: check passed in {seconds * 1000:.0f} ms"
         if with_speed:
             if speed_test_config(config, cfg):
                 text += ", " + format_speed(config.speed)
             else:
                 text += ", speed test failed"
-        push_alert("info", text)
+        if notify:
+            push_alert("info", text)
+        return True
     except Exception:
         LOG.exception("manual check failed")
+        return None
 
 
-def finish_refresh(cfg: Settings) -> None:
-    """steps 7.4 to 7.6: prune, sort and pick the active config."""
+def manual_check_many(keys: list, with_speed: bool) -> None:
+    """check a selected batch with the configured concurrency limit."""
     with STATE_LOCK:
+        cfg = settings
+        wanted = set(keys)
+        found = [
+            config.key for config in configs
+            if config.key in wanted
+        ]
+    if not found:
+        return
+    passed = 0
+    with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
+        futures = [
+            pool.submit(manual_check, key, with_speed, False)
+            for key in found
+        ]
+        for future in futures:
+            if future.result():
+                passed += 1
+    push_alert(
+        "info",
+        f"checked {len(found)} configs: {passed} passed, "
+        f"{len(found) - passed} failed",
+    )
+
+
+def finish_refresh(cfg: Settings, all_failed: bool = False) -> None:
+    """prune, sort and pick the active config."""
+    with STATE_LOCK:
+        advance_all_check_windows(cfg)
         prune_failed_configs(cfg)
         configs.sort(
             key=lambda item: (-item.score(), item.check_time)
         )
-        wanted = auto_select
+        wanted = auto_select and not all_failed
         # only switch to a config whose latest check actually passed
         best = next(
             (c for c in configs if c.checked and c.check_time < 999.0),
@@ -2997,7 +3211,10 @@ def finish_refresh(cfg: Settings) -> None:
         configs.sort(
             key=lambda item: (-item.score(), item.check_time)
         )
-        working = sum(1 for c in configs if c.check_time < 999.0)
+        working = (
+            0 if all_failed
+            else sum(1 for c in configs if c.check_time < 999.0)
+        )
         total = len(configs)
     LOG.info("refresh finished: %d configs, %d working", total, working)
 
@@ -3011,13 +3228,29 @@ def run_refresh() -> None:
 def run_refresh_locked() -> None:
     """one full refresh: sources, checks, prune, select."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
+    global network_outage_reported
     CANCEL_REFRESH.clear()
     with STATE_LOCK:
         cfg = settings
+        network_outage_reported = False
         refresh_running = True
         refresh_phase = "reading sources"
         refresh_done = refresh_total = 0
         bump_rev()
+    if network_is_disconnected():
+        cancel_refresh_for_network()
+        with STATE_LOCK:
+            refresh_running = False
+            refresh_phase = ""
+            bump_rev()
+        if not STOP.is_set():
+            CANCEL_REFRESH.clear()
+        flush_state()
+        return
+    watch_stop = threading.Event()
+    threading.Thread(
+        target=network_watch_loop, args=(watch_stop,), daemon=True
+    ).start()
     LOG.info("refresh started")
     try:
         # the local file is always included, then the listed sources
@@ -3049,14 +3282,16 @@ def run_refresh_locked() -> None:
             LOG.info("no configs available; skipping checks and speed tests")
             finish_refresh(cfg)
             return
-        checked = run_checks(cfg)
+        checked, all_failed = run_checks(cfg)
         if aborted():
             return
-        run_speed_tests(cfg, checked)
-        if aborted():
-            return
-        finish_refresh(cfg)
+        if not all_failed:
+            run_speed_tests(cfg, checked)
+            if aborted():
+                return
+        finish_refresh(cfg, all_failed=all_failed)
     finally:
+        watch_stop.set()
         with STATE_LOCK:
             refresh_running = False
             refresh_phase = ""
@@ -3064,40 +3299,6 @@ def run_refresh_locked() -> None:
         if not STOP.is_set():
             CANCEL_REFRESH.clear()
         flush_state()
-
-
-def run_top_speed_test(
-    cfg: Settings, selected: list
-) -> None:
-    """check and speed test the selected top configs."""
-    global refresh_running, refresh_phase, refresh_done, refresh_total
-    try:
-        checked = run_checks(cfg, selected, "checking top 10")
-        if aborted():
-            return
-        run_speed_tests(
-            cfg,
-            checked,
-            TOP_SPEED_TEST_COUNT,
-            "speed testing top 10",
-        )
-        if aborted():
-            return
-        LOG.info(
-            "top %d speed test finished", len(selected)
-        )
-    except Exception:
-        LOG.exception("top configs speed test failed")
-        push_alert("error", "top configs speed test failed")
-    finally:
-        with STATE_LOCK:
-            refresh_running = False
-            refresh_phase = ""
-            bump_rev()
-        if not STOP.is_set():
-            CANCEL_REFRESH.clear()
-        flush_state()
-        REFRESH_LOCK.release()
 
 
 def request_refresh(clear: bool = False) -> bool:
@@ -3321,6 +3522,23 @@ class ApiError(Exception):
         self.status: int = status
 
 
+def keys_from_body(body: dict) -> list:
+    """return unique config keys from a body's 'keys' or single 'key'."""
+    raw = body.get("keys")
+    if raw is None:
+        raw = [body.get("key", "")]
+    if not isinstance(raw, list):
+        return []
+    keys: list = []
+    seen: set = set()
+    for value in raw:
+        key = str(value)
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
 def socks_share_link(cfg: Settings) -> str:
     """a share link of the exposed socks proxy, e.g. socks://h:p#v2tired."""
     host = cfg.socks_host
@@ -3339,6 +3557,8 @@ def status_payload() -> dict:
     """small, frequently polled summary of the program state."""
     with STATE_LOCK:
         cfg = settings
+        if advance_all_check_windows(cfg):
+            bump_rev()
         now_ts = time.time()
 
         # last_refresh_end is on the stable clock, the browser wants epoch
@@ -3374,6 +3594,8 @@ def api_status(_query: dict) -> dict:
 
 def api_configs(_query: dict) -> dict:
     with STATE_LOCK:
+        if advance_all_check_windows(settings):
+            bump_rev()
         rows = [
             {
                 "key": item.key,
@@ -3411,77 +3633,44 @@ def api_activate(body: dict) -> dict:
 
 def api_pin(body: dict) -> dict:
     with STATE_LOCK:
-        config = find_config(str(body.get("key", "")))
-        if config is None:
+        keys = set(keys_from_body(body))
+        found = [
+            config for config in configs if config.key in keys
+        ]
+        if not found:
             raise ApiError("config not found", 404)
-        config.never_remove = not config.never_remove
+        pinned = body.get("pinned")
+        for config in found:
+            config.never_remove = (
+                bool(pinned) if pinned is not None
+                else not config.never_remove
+            )
         bump_rev()
-        return {"ok": True, "never_remove": config.never_remove}
+        return {
+            "ok": True,
+            "count": len(found),
+            "never_remove": found[0].never_remove,
+        }
 
 
 def api_remove(body: dict) -> dict:
-    if not remove_config(str(body.get("key", "")), block=False):
+    keys = keys_from_body(body)
+    removed = sum(remove_config(key, block=False) for key in keys)
+    if not removed:
         raise ApiError("config not found", 404)
-    return {"ok": True}
+    return {"ok": True, "count": removed}
 
 
 def api_block(body: dict) -> dict:
-    if not remove_config(str(body.get("key", "")), block=True):
+    keys = keys_from_body(body)
+    removed = sum(remove_config(key, block=True) for key in keys)
+    if not removed:
         raise ApiError("config not found", 404)
-    return {"ok": True}
+    return {"ok": True, "count": removed}
 
 
 def api_refresh(_body: dict) -> dict:
     return {"ok": request_refresh(clear=False)}
-
-
-def api_speed_test_top(_body: dict) -> dict:
-    """start a check and speed test pass over the top ten configs."""
-    global refresh_running, refresh_phase, refresh_done, refresh_total
-    if not REFRESH_LOCK.acquire(blocking=False):
-        return {"ok": False}
-
-    started = False
-    marked_running = False
-    try:
-        with STATE_LOCK:
-            if refresh_running:
-                return {"ok": False}
-            selected = sorted(
-                configs,
-                key=lambda item: (-item.score(), item.check_time),
-            )[:TOP_SPEED_TEST_COUNT]
-            if not selected:
-                return {"ok": True, "count": 0}
-
-            cfg = settings
-            CANCEL_REFRESH.clear()
-            refresh_running = True
-            refresh_phase = "checking top 10"
-            refresh_done = 0
-            refresh_total = len(selected)
-            bump_rev()
-            marked_running = True
-
-        thread = threading.Thread(
-            target=run_top_speed_test,
-            args=(cfg, selected),
-            daemon=True,
-        )
-        thread.start()
-        started = True
-        return {"ok": True, "count": len(selected)}
-    except Exception:
-        LOG.exception("could not start the top configs speed test")
-        return {"ok": False}
-    finally:
-        if not started:
-            if marked_running:
-                with STATE_LOCK:
-                    refresh_running = False
-                    refresh_phase = ""
-                    bump_rev()
-            REFRESH_LOCK.release()
 
 
 def api_clear_refresh(_body: dict) -> dict:
@@ -3522,15 +3711,24 @@ def api_unblock(body: dict) -> dict:
 
 
 def api_check(body: dict) -> dict:
-    """check (and maybe speed test) one config in the background."""
-    key = str(body.get("key", ""))
+    """check (and maybe speed test) selected configs in the background."""
+    wanted = set(keys_from_body(body))
     with STATE_LOCK:
-        if find_config(key) is None:
+        found = [
+            config.key for config in configs if config.key in wanted
+        ]
+        if not found:
             raise ApiError("config not found", 404)
+    with_speed = bool(body.get("speed"))
+    target = manual_check_many if len(found) > 1 else manual_check
+    if len(found) > 1:
+        args = (found, with_speed)
+    else:
+        args = (found[0], with_speed)
     threading.Thread(
-        target=manual_check, args=(key, bool(body.get("speed"))), daemon=True
+        target=target, args=args, daemon=True
     ).start()
-    return {"ok": True}
+    return {"ok": True, "count": len(found)}
 
 
 def api_local_list(_query: dict) -> dict:
@@ -3626,6 +3824,7 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     global settings, panel_server
     with STATE_LOCK:
         old = settings
+        advance_all_check_windows(old)
         settings = new
         for config in configs:
             if new.n_recorded_checks:
@@ -3705,7 +3904,6 @@ POST_ROUTES: dict = {
     "/api/remove": api_remove,
     "/api/block": api_block,
     "/api/refresh": api_refresh,
-    "/api/speed_test_top": api_speed_test_top,
     "/api/clear_refresh": api_clear_refresh,
     "/api/cancel_refresh": api_cancel_refresh,
     "/api/clear_failing": api_clear_failing,
@@ -4181,17 +4379,59 @@ INDEX_HEAD: str = r"""<!doctype html>
     .clamp { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box;
       -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     tr.active td { background: var(--pop); color: var(--on-pop); }
+    tr.selected td { background: var(--tint); }
+    tr.active.selected td { background: var(--pop); }
     td.muted { opacity: 0.65; }
     th.act-col, td.act-col { position: sticky; right: 0; z-index: 1;
       box-shadow: inset 2px 0 0 var(--ink); }
     td.act-col { background: var(--card); }
     col.w-name { width: auto; }
+    col.w-select { width: 42px; }
     col.w-score { width: 84px; } col.w-time { width: 104px; }
     col.w-speed { width: 112px; } col.w-act { width: 282px; }
     col.w-lact { width: 170px; }
     .narrow-only { display: none; }
     .acts { display: inline-flex; gap: 8px; justify-content: flex-end; }
     .act-cell { display: flex; gap: 8px; justify-content: flex-end; }
+    .select-col { width: 42px; text-align: center; }
+    .nb-check {
+      appearance: none; -webkit-appearance: none;
+      display: inline-grid; place-content: center;
+      width: 22px; height: 22px; margin: 0; padding: 0;
+      background: var(--card); color: var(--on-pop);
+      border: var(--bd) solid var(--ink); box-shadow: 2px 2px 0 var(--ink);
+      cursor: pointer; vertical-align: middle;
+    }
+    .nb-check::after {
+      content: ""; width: 6px; height: 11px;
+      border: solid currentColor; border-width: 0 3px 3px 0;
+      transform: rotate(45deg) scale(0); opacity: 0;
+    }
+    .nb-check:checked { background: var(--pop); color: var(--on-pop); }
+    .nb-check:checked::after {
+      transform: rotate(45deg); opacity: 1; margin-top: -2px;
+    }
+    .nb-check:indeterminate { background: var(--tint); color: var(--ink); }
+    .nb-check:indeterminate::after {
+      width: 11px; height: 3px; border: 0; background: currentColor;
+      transform: none; opacity: 1; margin: 0;
+    }
+    .nb-check:hover { transform: translate(-1px, -1px);
+      box-shadow: 3px 3px 0 var(--ink); }
+    .nb-check:active { transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink); }
+    .nb-check:focus-visible {
+      outline: 3px solid var(--pop2); outline-offset: 2px;
+    }
+    th .nb-check { box-shadow: 2px 2px 0 var(--pop); }
+    th .nb-check:hover { box-shadow: 3px 3px 0 var(--pop); }
+    th .nb-check:active { box-shadow: 0 0 0 var(--pop); }
+    .selection-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin-bottom: 12px; padding: 8px 10px; background: var(--card);
+      border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
+    }
+    .selection-bar .grow { flex: 1; }
     .acts .btn, .row-more { min-height: 34px; width: 34px; padding: 0;
       border-width: 2px; box-shadow: 2px 2px 0 var(--ink); }
     .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
@@ -4303,6 +4543,7 @@ INDEX_HEAD: str = r"""<!doctype html>
       col.w-time { width: 90px; } col.w-speed { width: 96px; }
       td, th { padding: 8px; }
       table.main-table { min-width: 462px; }
+      table.main-table.selecting { min-width: 504px; }
     }
     @media (max-width: 560px) {
       .wide-only { display: none !important; }
@@ -4361,7 +4602,7 @@ const S = {
     seen_alert: null, offset_s: 0, polling: false, menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
-    table_html: null
+    table_html: null, selected: new Set(), selecting: false
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -4628,12 +4869,12 @@ function main_menu_items() {
     }
     items.push({action: "refresh", icon: "refresh", id: "refresh",
         label: refresh_label()});
-    items.push({action: "speed-test-top", icon: "bolt",
-        label: "speed test top 10"});
     items.push({action: "clear-refresh", icon: "sweep",
         label: "clear and refresh"});
     items.push({action: "clear-failing", icon: "trash",
         label: "clear failing configs"});
+    items.push({action: "select-configs", icon: "check",
+        label: S.selecting ? "cancel selection" : "select configs"});
     items.push({action: "make-local-working", icon: "check",
         label: "make working configs local"});
     items.push({action: "make-local-all", icon: "save",
@@ -4644,6 +4885,24 @@ function main_menu_items() {
     items.push({action: "settings", icon: "sliders", label: "settings"});
     items.push({action: "quit", icon: "power", label: "shutdown"});
     return items;
+}
+
+function selection_menu_items() {
+    const selected = selected_configs();
+    const all_pinned = selected.length > 0 &&
+        selected.every((item) => item.never_remove);
+    return [
+        {action: "check-selected", icon: "check", label: "check selected"},
+        {action: "check-speed-selected", icon: "bolt",
+            label: "check + speed test selected"},
+        {action: "copy-selected", icon: "copy",
+            label: "copy selected share links"},
+        {action: all_pinned ? "unpin-selected" : "pin-selected",
+            icon: all_pinned ? "pin_on" : "pin",
+            label: all_pinned ? "unpin selected" : "pin selected"},
+        {action: "remove-selected", icon: "trash", label: "remove selected"},
+        {action: "block-selected", icon: "block", label: "block selected"}
+    ];
 }
 
 function row_menu_items(key) {
@@ -4951,13 +5210,52 @@ function visible_configs() {
     }).map((pair) => pair[0]);
 }
 
+function selected_configs() {
+    return S.configs.filter((item) => S.selected.has(item.key));
+}
+
+function selected_keys() {
+    return Array.from(S.selected);
+}
+
+function selection_bar_html(rows) {
+    const count = S.selected.size;
+    if (!S.selecting || !count) {
+        return "";
+    }
+    const all_shown = rows.length > 0 &&
+        rows.every((item) => S.selected.has(item.key));
+    return '<div class="selection-bar"><span><b>' + count +
+        "</b> selected</span>" +
+        '<button class="btn" data-action="check-selected">' +
+        icon("check") + "check</button>" +
+        '<button class="btn" data-action="check-speed-selected">' +
+        icon("bolt") + "check + speed</button>" +
+        '<span class="grow"></span>' +
+        btn("selection-menu", "dots", "selected actions") +
+        '<button class="btn" data-action="select-visible">' +
+        (all_shown ? "unselect all matching" : "select all matching") +
+        '</button><button class="btn" data-action="clear-selection">' +
+        "clear</button></div>";
+}
+
 function row_html(config) {
     const active = S.status && config.key === S.status.active_key;
+    const selected = S.selected.has(config.key);
     const pinned = config.never_remove;
     const time = fmt_time(config);
     const speed = fmt_speed(config.speed);
+    const classes = [
+        active ? "active" : "",
+        selected ? "selected" : ""
+    ].filter(Boolean).join(" ");
     return '<tr data-key="' + esc(config.key) + '"' +
-        (active ? ' class="active"' : "") + "><td>" +
+        (classes ? ' class="' + classes + '"' : "") + ">" +
+        (S.selecting ? '<td class="select-col"><input type="checkbox" ' +
+        'class="nb-check" ' +
+        'data-action="select-row" data-key="' + esc(config.key) + '" ' +
+        (selected ? "checked " : "") +
+        'aria-label="select config"></td>' : "") + "<td>" +
         '<div class="clamp">' + esc(config.name) + "</div></td>" +
         '<td class="num">' + config.score.toFixed(2) + "</td>" +
         '<td class="num' + (config.checked ? "" : " muted") + '">' +
@@ -4989,18 +5287,30 @@ function render_table() {
     }
     const rows = visible_configs();
     const shown = rows.slice(0, S.limit);
-    let html;
+    const all_shown_selected = rows.length > 0 &&
+        rows.every((item) => S.selected.has(item.key));
+    const any_shown_selected =
+        rows.some((item) => S.selected.has(item.key));
+    let html = selection_bar_html(rows);
     if (!rows.length) {
-        html = '<div class="empty">' + (S.configs.length ?
+        html += '<div class="empty">' + (S.configs.length ?
             "no configs match your search" :
             "no configs yet. add share links to your sources, then refresh") +
             "</div>";
     } else {
-        html = '<div class="table-wrap"><table class="main-table">' +
-            '<colgroup><col class="w-name"><col class="w-score">' +
+        html += '<div class="table-wrap"><table class="main-table' +
+            (S.selecting ? " selecting" : "") + '">' +
+            "<colgroup>" +
+            (S.selecting ? '<col class="w-select">' : "") +
+            '<col class="w-name"><col class="w-score">' +
             '<col class="w-time"><col class="w-speed">' +
             '<col class="w-act"></colgroup>' +
             "<thead><tr>" +
+            (S.selecting ? '<th class="plain select-col">' +
+            '<input type="checkbox" class="nb-check" ' +
+            'data-action="select-visible" ' +
+            (all_shown_selected ? "checked " : "") +
+            'aria-label="select all shown"></th>' : "") +
             head_html("name", "name") + head_html("score", "score") +
             head_html("time", "check time") + head_html("speed", "speed") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
@@ -5019,6 +5329,10 @@ function render_table() {
     const scroll_left = previous ? previous.scrollLeft : 0;
     $("#view").innerHTML = html;
     S.table_html = html;
+    const select_all = $("#view input[data-action=select-visible]");
+    if (select_all) {
+        select_all.indeterminate = any_shown_selected && !all_shown_selected;
+    }
     const wrap = $("#view .table-wrap");
     if (wrap && scroll_left) {
         wrap.scrollLeft = scroll_left;
@@ -5069,6 +5383,14 @@ async function poll() {
             const data = await api("configs");
             S.configs = data.configs;
             S.rev = data.rev;
+            const had_selected = S.selected.size > 0;
+            const keys = new Set(S.configs.map((item) => item.key));
+            S.selected = new Set(
+                Array.from(S.selected).filter((key) => keys.has(key))
+            );
+            if (had_selected && !S.selected.size) {
+                S.selecting = false;
+            }
             render_table();
         }
         render_strip();
@@ -5417,6 +5739,115 @@ const ACTIONS = {
             toast("could not copy", {bad: true});
         }
     },
+    "select-row": (el) => {
+        const key = row_key(el);
+        if (el.checked) {
+            S.selected.add(key);
+        } else {
+            S.selected.delete(key);
+        }
+        if (!S.selected.size) {
+            S.selecting = false;
+        }
+        render_table();
+    },
+    "select-visible": (el) => {
+        const rows = visible_configs();
+        const all_selected = rows.length > 0 &&
+            rows.every((item) => S.selected.has(item.key));
+        const select = el.tagName === "INPUT" ? el.checked : !all_selected;
+        rows.forEach((item) => {
+            if (select) {
+                S.selected.add(item.key);
+            } else {
+                S.selected.delete(item.key);
+            }
+        });
+        if (!S.selected.size) {
+            S.selecting = false;
+        }
+        render_table();
+    },
+    "clear-selection": () => {
+        S.selected.clear();
+        S.selecting = false;
+        render_table();
+    },
+    "select-configs": () => {
+        S.selecting = !S.selecting;
+        S.selected.clear();
+        render_table();
+    },
+    "selection-menu": (el) => open_menu(el, selection_menu_items()),
+    "check-selected": () => {
+        const keys = selected_keys();
+        if (keys.length) {
+            act("check", {keys: keys, speed: false},
+                "checking " + keys.length + " selected configs...");
+        }
+    },
+    "check-speed-selected": () => {
+        const keys = selected_keys();
+        if (keys.length) {
+            act("check", {keys: keys, speed: true},
+                "checking and speed testing " + keys.length + " configs...");
+        }
+    },
+    "copy-selected": async () => {
+        const links = selected_configs().map((item) => item.share_link);
+        if (links.length && await copy_text(links.join("\n"))) {
+            toast("copied " + links.length + " share links");
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "pin-selected": async () => {
+        const keys = selected_keys();
+        if (!keys.length) {
+            return;
+        }
+        await act("pin", {keys: keys, pinned: true},
+            "pinned " + keys.length + " configs");
+    },
+    "unpin-selected": async () => {
+        const keys = selected_keys();
+        if (!keys.length) {
+            return;
+        }
+        await act("pin", {keys: keys, pinned: false},
+            "unpinned " + keys.length + " configs");
+    },
+    "remove-selected": () => {
+        const keys = selected_keys();
+        if (!keys.length) {
+            return;
+        }
+        confirm_box("remove " + keys.length + " selected configs?", "remove",
+            async () => {
+                const data = await act("remove", {keys: keys});
+                if (data) {
+                    S.selected.clear();
+                    S.selecting = false;
+                    toast("removed " + data.count + " configs");
+                }
+            });
+    },
+    "block-selected": () => {
+        const keys = selected_keys();
+        if (!keys.length) {
+            return;
+        }
+        confirm_box("remove and block " + keys.length +
+            " selected configs from future refreshes?", "block",
+            async () => {
+                const data = await act("block", {keys: keys});
+                if (data) {
+                    S.selected.clear();
+                    S.selecting = false;
+                    toast("blocked " + data.count + " configs");
+                }
+            });
+    },
     "activate": (el) => act("activate", {key: row_key(el)}),
     "pin": (el) => act("pin", {key: row_key(el)}),
     "remove": (el) => act("remove", {key: row_key(el)}, "removed"),
@@ -5445,17 +5876,6 @@ const ACTIONS = {
             toast("a refresh is already running");
         }
     },
-    "speed-test-top": async () => {
-        const data = await act("speed_test_top", {});
-        if (data && !data.ok) {
-            toast("a refresh or speed test is already running",
-                {bad: true});
-        } else if (data && data.count === 0) {
-            toast("no configs to speed test");
-        } else if (data) {
-            toast("checking and speed testing top " + data.count);
-        }
-    },
     "clear-failing": () => {
         const limit = S.status && S.status.max_consecutive_fails || 0;
         const active_key = S.status && S.status.active_key;
@@ -5468,7 +5888,7 @@ const ACTIONS = {
             return;
         }
         confirm_box("remove " + count + " configs with " + limit +
-            " consecutive failed checks? pinned and active configs stay.",
+            " consecutive failed windows? pinned and active configs stay.",
             "remove", async () => {
                 const data = await act("clear_failing", {});
                 if (data) {
