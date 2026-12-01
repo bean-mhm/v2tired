@@ -4475,7 +4475,7 @@ INDEX_HEAD: str = r"""<!doctype html>
       --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
     }
     [data-palette="raven"] {
-      --paper: #000000; --card: #10141d; --ink: #e2e8f0; --pop: #174cff;
+      --paper: #000000; --card: #10141d; --ink: #e2e8f0; --pop: #2646eb;
       --on-pop: #ffffff; --tint: #14213b; --pop2: #5b82ff; --mute: #9aa8bb;
       --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
       --shadow-ink: #303030;
@@ -5731,7 +5731,7 @@ async function show_settings() {
         swatch("penguin", "#d96a0b", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
         swatch("panda", "#555555", "#efefef") +
-        swatch("raven", "#174cff", "#000000") + "</div></section>" +
+        swatch("raven", "#2646eb", "#000000") + "</div></section>" +
         '<section class="card"><div class="card-head">' +
         "<h2>local configs</h2>" + '<div class="card-tools">' +
         btn("local-clear", "trash", "clear all local configs") +
