@@ -5111,7 +5111,7 @@ function selection_menu_items() {
         {action: "copy-selected", icon: "copy",
             label: "copy selected share links"},
         {action: all_pinned ? "unpin-selected" : "pin-selected",
-            icon: all_pinned ? "pin_on" : "pin selected",
+            icon: all_pinned ? "pin_on" : "pin",
             label: all_pinned ? "unpin selected" : "pin selected"},
         {action: "remove-selected", icon: "trash", label: "remove selected"},
         {action: "block-selected", icon: "block", label: "block selected"}
