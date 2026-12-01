@@ -76,11 +76,13 @@ when a refresh finishes). It has these phases:
 2. Check. Every config (or a random sample of `max_checks_per_refresh`) is
    checked in parallel, `max_concurrent_checks` at a time. A check starts a
    throwaway Xray process that only uses that one config, then downloads
-   `check_url` through it. The check passes when the response matches the
-   rules of `check_url` (see below).
+   every entry in `check_urls` through it. The check passes only when every
+   response matches its rules (see below). The recorded check time is the
+   average request time across those URLs.
 3. Speed test. The best `top_configs_to_speed_test_after_refresh` configs that
-   passed in this refresh download `speed_test_url`, and their speed is
-   measured. The default is `0`, which disables automatic speed tests.
+   passed in this refresh download every entry in `speed_test_urls`. Their
+   speed is the average of the individual download speeds. The default is `0`,
+   which disables automatic speed tests.
 4. Finish. When `max_consecutive_fails` is greater than 0, configs whose
    last `max_consecutive_fails` windows all failed are removed, except
    pinned configs and the active config. The list is sorted,
@@ -183,13 +185,16 @@ Keys marked "required" must be present. All others have the default shown.
   windows. Must be between `0` and `n_recorded_checks`. `0` disables automatic
   removal. Pinned configs and the active config are never removed by this
   rule. Default: `3`.
-- `check_url` (required): a table `{ url, status_code?, md5? }`. A check passes
-  when the status code equals `status_code` (if given) and the MD5 of the body
+- `check_urls` (required): a non-empty list of `{ url, status_code?, md5? }`
+  tables. A check passes only when every table passes. One table passes when
+  the status code equals `status_code` (if given) and the MD5 of the body
   equals `md5` (if given). If neither is given, any status from 200 to 399
-  passes. Default file: the YouTube `generate_204` URL with `status_code = 204`.
-- `speed_test_url` (required): same format. The body must match `md5` when it
-  is given, so a truncated download does not count. Default file: an image
-  from the Adobe blog with its MD5.
+  passes. The config's check time is the average request time across the list.
+  Default file: the YouTube `generate_204` URL with `status_code = 204`.
+- `speed_test_urls` (required): a non-empty list in the same format. Every
+  response must match its own rules, so a truncated download does not count.
+  The config's speed is the average of the download speeds for the list.
+  Default file: an image from the Adobe blog with its MD5.
 - `top_configs_to_speed_test_after_refresh`: how many configs get a speed test
   after each refresh. `0` disables automatic speed tests. Default: `0`.
 - `max_concurrent_checks` (required): size of the parallel check pool.
@@ -199,12 +204,45 @@ Keys marked "required" must be present. All others have the default shown.
   script's directory. `local-configs.txt` is always included on top of this
   list.
 
+### [xray]
+
+The `[xray]` section is optional and is not included in the default
+`config.toml`. It applies a few useful client-side Xray options to every
+config checked, speed-tested or served by v2tired. These options can improve
+performance or help with DPI, but they can also break providers that do not
+support them, so enable only what you need.
+
+```toml
+[xray]
+mux_concurrency = 8
+fragment = true
+fragment_packets = "tlshello"
+fragment_length = "100-200"
+fragment_interval = "10-20"
+tcp_fast_open = true
+```
+
+- `mux_concurrency`: enable Xray multiplexing with this many concurrent
+  streams. `0` (the default) disables it. It is applied only to VLESS and VMess
+  outbounds; some flows and servers do not support multiplexing.
+- `fragment`: enable TCP fragmentation for the configured outbound. Default:
+  `false`. The remaining fragment fields are ignored when this is `false`.
+- `fragment_packets`: `"tlshello"` to fragment only the TLS ClientHello, or a
+  positive packet number/range such as `"1-3"`. Default: `"tlshello"`.
+- `fragment_length`: byte length or range used for each fragment. Default:
+  `"100-200"`.
+- `fragment_interval`: delay or delay range between fragments in milliseconds.
+  Default: `"10-20"`.
+- `tcp_fast_open`: request TCP Fast Open for the outbound connection. Default:
+  `false`.
+
 Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
 renamed to `refresh_interval_min` and `recheck_active_config_interval_min` and
 now count minutes. Rename `n_recorded_checks_for_bonus` to
 `n_recorded_checks`. Rename `top_configs_to_speed_test` to
-`top_configs_to_speed_test_after_refresh`; its default is now `0`. The old score
-settings (`max_score`,
+`top_configs_to_speed_test_after_refresh`; its default is now `0`. Rename
+`check_url` to `check_urls` and `speed_test_url` to `speed_test_urls`, and wrap
+their tables in lists. The old score settings (`max_score`,
 `max_score_smoothing`, `min_score` and `fail_penalty`) are no longer supported
 and must be deleted from `config.toml`. `score_decay_rate` also no longer
 exists. v2tired stops with an explanation if it finds an outdated or unknown
@@ -217,7 +255,8 @@ recorded window history. It is not cumulative.
 
 Each config stores the outcomes of up to `n_recorded_checks` completed
 `refresh_interval_min`-minute windows, oldest first and newest last, the
-response time of its latest check and the result of its latest speed test. A
+average response time of its latest check URLs and the result of its latest
+speed-test URLs. A
 window is `1` when it had no failed checks and `0` when it had one or more.
 Empty windows therefore count as successful. A newly added config starts with
 an empty history; it grows by one entry per completed window, even when no
@@ -298,8 +337,10 @@ config.
 ### How scores are used
 
 - Sorting: at the end of a refresh configs are sorted by score, highest first.
-  Ties are broken by the latest response time, lowest first. The panel table
-  can also be sorted by name, check time or speed.
+  Ties are broken by the latest average response time, lowest first. The panel
+  table can also be sorted by name, average check time or speed. When sorting
+  by speed, measured speeds come first, then `N/A` (never tested), then
+  `failed`.
 - Choosing the active config: after a refresh, the first config in that order
   whose latest check passed becomes active, if "auto select" is on.
 - Speed tests: only configs that passed a check in the same refresh are
@@ -315,7 +356,8 @@ Log in with the panel password, then:
   by name or share link. 100 rows are shown first and "show more" adds 200
   each time. Each row can be activated, pinned ("never remove"), removed,
   blocked (removed and never added again), copied, checked or checked with a
-  speed test.
+  speed test. The speed column shows `N/A` until a speed test has run, and
+  `failed` when the latest check or speed test failed.
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
   block all selected configs. Clearing the selection hides the checkboxes.
@@ -323,8 +365,10 @@ Log in with the panel password, then:
   clear configs at the consecutive-failure limit, copy working or all configs
   into `local-configs.txt`, toggle "auto select highest score", open the
   settings, or shut v2tired down.
-- Settings holds the color palette, the local configs, the `config.toml`
-  editor (including routing rules), the list of blocked configs and the logs.
+- Settings holds the color palette (flamingo, penguin, chicken, panda and the
+  black/light-blue raven theme), the local configs, the `config.toml` editor
+  (including routing rules), the list of blocked configs and the logs. Clicking
+  the dimmed background closes the logs window.
 - Local configs are the share links in `local-configs.txt`. The list shows 3
   entries first and "show more" adds 200 each time. The add button takes any
   pasted text: valid share links are added, everything else is ignored.

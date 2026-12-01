@@ -14,6 +14,7 @@ import base64
 import binascii
 import collections
 import contextlib
+import copy
 import hashlib
 import hmac
 import http.client
@@ -693,10 +694,13 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "max_checks_per_refresh = 300",
         "n_recorded_checks = 24",
         "max_consecutive_fails = 3",
-        'check_url = { url = "https://www.youtube.com/generate_204", '
-        "status_code = 204 }",
-        'speed_test_url = { url = "%s", md5 = "%s" }'
-        % (ADOBE_URL, ADOBE_MD5),
+        "check_urls = [",
+        '  { url = "https://www.youtube.com/generate_204", '
+        "status_code = 204 },",
+        "]",
+        "speed_test_urls = [",
+        '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
+        "]",
         "top_configs_to_speed_test_after_refresh = 0",
         "max_concurrent_checks = 8",
         "sources = [",
@@ -718,6 +722,18 @@ class CheckUrl:
     url: str
     status_code: int | None = None
     md5: str | None = None
+
+
+@dataclass
+class XrayExtras:
+    """optional client-side tweaks applied to every parsed outbound."""
+
+    mux_concurrency: int = 0
+    fragment: bool = False
+    fragment_packets: str = "tlshello"
+    fragment_length: str = "100-200"
+    fragment_interval: str = "10-20"
+    tcp_fast_open: bool = False
 
 
 @dataclass
@@ -748,11 +764,12 @@ class Settings:
     max_checks_per_refresh: int
     n_recorded_checks: int
     max_consecutive_fails: int
-    check_url: CheckUrl
-    speed_test_url: CheckUrl
+    check_urls: list
+    speed_test_urls: list
     top_configs_to_speed_test_after_refresh: int
     max_concurrent_checks: int
     sources: list
+    xray: XrayExtras = field(default_factory=XrayExtras)
 
 
 KNOWN_KEYS: dict = {
@@ -769,11 +786,19 @@ KNOWN_KEYS: dict = {
         "max_checks_per_refresh",
         "n_recorded_checks",
         "max_consecutive_fails",
-        "check_url",
-        "speed_test_url",
+        "check_urls",
+        "speed_test_urls",
         "top_configs_to_speed_test_after_refresh",
         "max_concurrent_checks",
         "sources",
+    },
+    "xray": {
+        "mux_concurrency",
+        "fragment",
+        "fragment_packets",
+        "fragment_length",
+        "fragment_interval",
+        "tcp_fast_open",
     },
 }
 OPTIONAL_KEYS: dict = {
@@ -794,8 +819,16 @@ OPTIONAL_KEYS: dict = {
         "max_consecutive_fails": 3,
         "top_configs_to_speed_test_after_refresh": 0,
     },
+    "xray": {
+        "mux_concurrency": 0,
+        "fragment": False,
+        "fragment_packets": "tlshello",
+        "fragment_length": "100-200",
+        "fragment_interval": "10-20",
+        "tcp_fast_open": False,
+    },
 }
-OLD_KEYS: set = {"check_urls", "check_timeout_sec", "check_max_redirects"}
+OLD_KEYS: set = {"check_timeout_sec", "check_max_redirects"}
 
 # keys renamed or removed since the last release, with advice for the user
 OUTDATED_KEY_ADVICE: dict = {
@@ -810,6 +843,10 @@ OUTDATED_KEY_ADVICE: dict = {
     "log_level": "moved to the command line, use -l/--log-level",
     "top_configs_to_speed_test": (
         "renamed to 'top_configs_to_speed_test_after_refresh'"
+    ),
+    "check_url": "renamed to 'check_urls' and is now a list of tables",
+    "speed_test_url": (
+        "renamed to 'speed_test_urls' and is now a list of tables"
     ),
 }
 _MISSING: object = object()
@@ -877,10 +914,8 @@ def resolve_script_path(path: str) -> str:
     return os.path.normpath(path)
 
 
-def parse_check_url(configs: dict, key: str) -> CheckUrl:
-    """parse a { url, status_code?, md5? } table such as check_url."""
-    where = f"[configs] '{key}'"
-    item = read_value(configs, "configs", key, "table")
+def parse_check_url(item: dict, where: str) -> CheckUrl:
+    """parse one { url, status_code?, md5? } table."""
     if not isinstance(item.get("url"), str):
         raise ConfigError(f"{where} needs a 'url' string")
     if not re.match(r"^https?://[^/\s]+", item["url"]):
@@ -901,6 +936,79 @@ def parse_check_url(configs: dict, key: str) -> CheckUrl:
     return CheckUrl(item["url"], status, digest.lower() if digest else None)
 
 
+def parse_check_urls(configs: dict, key: str) -> list:
+    """parse a non-empty list of check-url tables from [configs]."""
+    value = read_value(configs, "configs", key, "list")
+    if not value:
+        raise ConfigError(f"[configs] '{key}' must contain at least one table")
+    parsed: list = []
+    for index, item in enumerate(value, 1):
+        where = f"[configs] '{key}' item {index}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where} must be a table")
+        parsed.append(parse_check_url(item, where))
+    return parsed
+
+
+def validate_int_range(
+    text: str, where: str, minimum: int
+) -> None:
+    """validate an xray integer or 'min-max' range string."""
+    match = re.fullmatch(r"(\d+)(?:-(\d+))?", text)
+    if match is None:
+        raise ConfigError(f"{where} must be an integer or 'min-max' range")
+    values = [int(value) for value in match.groups() if value is not None]
+    if any(value < minimum for value in values):
+        raise ConfigError(f"{where} values must be >= {minimum}")
+
+
+def parse_xray_extras(data: dict) -> XrayExtras:
+    """parse the optional [xray] section."""
+    table = data.get("xray", {})
+    mux = read_value(
+        table, "xray", "mux_concurrency", "int"
+    )
+    fragment = read_value(table, "xray", "fragment", "bool")
+    packets = read_value(
+        table, "xray", "fragment_packets", "str"
+    ).strip()
+    length = read_value(
+        table, "xray", "fragment_length", "str"
+    ).strip()
+    interval = read_value(
+        table, "xray", "fragment_interval", "str"
+    ).strip()
+    fast_open = read_value(table, "xray", "tcp_fast_open", "bool")
+
+    if not 0 <= mux <= 32767:
+        raise ConfigError(
+            "[xray] 'mux_concurrency' must be between 0 and 32767"
+        )
+    if fragment:
+        if not (
+            packets.lower() == "tlshello"
+            or re.fullmatch(r"[1-9]\d*(?:-[1-9]\d*)?", packets)
+        ):
+            raise ConfigError(
+                "[xray] 'fragment_packets' must be 'tlshello' "
+                "or a positive integer/range"
+            )
+        validate_int_range(
+            length, "[xray] 'fragment_length'", 1
+        )
+        validate_int_range(
+            interval, "[xray] 'fragment_interval'", 0
+        )
+    return XrayExtras(
+        mux_concurrency=mux,
+        fragment=fragment,
+        fragment_packets=packets,
+        fragment_length=length,
+        fragment_interval=interval,
+        tcp_fast_open=fast_open,
+    )
+
+
 def parse_settings_text(text: str) -> Settings:
     """parse and validate config.toml text, raising ConfigError."""
     try:
@@ -910,9 +1018,12 @@ def parse_settings_text(text: str) -> Settings:
 
     # sections and unknown keys
     for section, keys in KNOWN_KEYS.items():
-        if not isinstance(data.get(section), dict):
+        section_data = data.get(section)
+        if section_data is None and section == "xray":
+            continue
+        if not isinstance(section_data, dict):
             raise ConfigError(f"missing section [{section}]")
-        for key in data[section]:
+        for key in section_data:
             if key in OUTDATED_KEY_ADVICE:
                 raise ConfigError(
                     f"[{section}] '{key}' is outdated: "
@@ -1015,9 +1126,10 @@ def parse_settings_text(text: str) -> Settings:
             "[configs] 'top_configs_to_speed_test_after_refresh' must be >= 0"
         )
 
-    # check_url and speed_test_url share one format
-    check_url = parse_check_url(configs, "check_url")
-    speed_test_url = parse_check_url(configs, "speed_test_url")
+    # each check/speed-test list uses the same table format
+    check_urls = parse_check_urls(configs, "check_urls")
+    speed_test_urls = parse_check_urls(configs, "speed_test_urls")
+    xray = parse_xray_extras(data)
 
     # sources (local-configs.txt is always included implicitly)
     sources: list = []
@@ -1060,11 +1172,12 @@ def parse_settings_text(text: str) -> Settings:
         max_checks_per_refresh=max_checks,
         n_recorded_checks=recorded_checks,
         max_consecutive_fails=max_consecutive_fails,
-        check_url=check_url,
-        speed_test_url=speed_test_url,
+        check_urls=check_urls,
+        speed_test_urls=speed_test_urls,
         top_configs_to_speed_test_after_refresh=top_n,
         max_concurrent_checks=workers,
         sources=sources,
+        xray=xray,
     )
 
 
@@ -1106,6 +1219,7 @@ class Config:
     check_time: float = 999.0
     speed: float = 0.0  # bytes per second
     speed_test_passed: bool = False
+    speed_test_attempted: bool = False
     checked: bool = False  # true once a check has finished on this item
     never_remove: bool = False
     key: str = ""  # identity used for deduplication
@@ -1671,6 +1785,44 @@ def xray_log_level(level_name: str) -> str:
     return {"info": "warning"}.get(level_name, level_name)
 
 
+def apply_xray_extras(outbound: dict, cfg: Settings) -> dict:
+    """return a copy of an outbound with optional [xray] tweaks applied."""
+    result = copy.deepcopy(outbound)
+    extras = cfg.xray
+
+    if extras.mux_concurrency and result.get("protocol") in (
+        "vless", "vmess"
+    ):
+        settings_part = result.setdefault("settings", {})
+        settings_part["multiplex"] = {
+            "concurrency": extras.mux_concurrency,
+        }
+
+    stream = result.get("streamSettings")
+    if extras.fragment or extras.tcp_fast_open:
+        stream = result.setdefault("streamSettings", {})
+    if extras.tcp_fast_open:
+        sockopt = stream.setdefault("sockopt", {})
+        sockopt["tcpFastOpen"] = True
+    if extras.fragment:
+        finalmask = stream.setdefault("finalmask", {})
+        tcp_masks = finalmask.setdefault("tcp", [])
+        tcp_masks.append({
+            "type": "fragment",
+            "settings": {
+                "packets": extras.fragment_packets,
+                "length": extras.fragment_length,
+                "delay": extras.fragment_interval,
+            },
+        })
+    return result
+
+
+def outbound_from_link(link: str, cfg: Settings) -> dict:
+    """parse a share link and apply the optional client-side xray extras."""
+    return apply_xray_extras(parse_share_link(link).outbound, cfg)
+
+
 def build_main_config(
     outbound: dict, cfg: Settings, lists: dict
 ) -> dict:
@@ -2200,24 +2352,27 @@ def temporary_proxy(outbound: dict):
 
 
 def check_config_link(share_link: str, cfg: Settings) -> tuple | None:
-    """check one config; returns (ok, seconds), None when aborted."""
+    """check one config; returns (ok, average seconds), or None."""
     try:
-        outbound = parse_share_link(share_link).outbound
+        outbound = outbound_from_link(share_link, cfg)
+        elapsed: list = []
         with temporary_proxy(outbound) as port:
-            result = fetch(
-                cfg.check_url.url,
-                ("127.0.0.1", port),
-                None,
-                cfg.timeout_sec,
-                cfg.max_redirects,
-                cfg.verify_tls,
-                CHECK_MAX_BYTES,
-                cfg.user_agent,
-            )
-        if not verify_response(cfg.check_url, result):
-            LOG.debug("check failed (verification): %s", cfg.check_url.url)
-            return False, 999.0
-        return True, result.elapsed_s
+            for item in cfg.check_urls:
+                result = fetch(
+                    item.url,
+                    ("127.0.0.1", port),
+                    None,
+                    cfg.timeout_sec,
+                    cfg.max_redirects,
+                    cfg.verify_tls,
+                    CHECK_MAX_BYTES,
+                    cfg.user_agent,
+                )
+                if not verify_response(item, result):
+                    LOG.debug("check failed (verification): %s", item.url)
+                    return False, 999.0
+                elapsed.append(result.elapsed_s)
+        return True, sum(elapsed) / len(elapsed)
     except (FetchError, ShareLinkError) as error:
         if aborted():
             return None
@@ -2236,25 +2391,32 @@ def format_speed(speed: float) -> str:
 
 
 def speed_test_config(config: Config, cfg: Settings) -> bool:
-    """download the speed test url through a config; true on success."""
+    """download every speed test url; return true when all succeed."""
     try:
-        outbound = parse_share_link(config.share_link).outbound
+        outbound = outbound_from_link(config.share_link, cfg)
+        speeds: list = []
         with temporary_proxy(outbound) as port:
-            result = fetch(
-                cfg.speed_test_url.url,
-                ("127.0.0.1", port),
-                None,
-                cfg.timeout_sec,
-                cfg.max_redirects,
-                cfg.verify_tls,
-                1024**4,
-                cfg.user_agent,
-            )
-        if not verify_response(cfg.speed_test_url, result):
-            raise FetchError("speed test response did not match")
-        if result.elapsed_s <= 0:
-            raise FetchError("speed test returned an invalid duration")
-        speed = len(result.body) / result.elapsed_s
+            for item in cfg.speed_test_urls:
+                result = fetch(
+                    item.url,
+                    ("127.0.0.1", port),
+                    None,
+                    cfg.timeout_sec,
+                    cfg.max_redirects,
+                    cfg.verify_tls,
+                    1024**4,
+                    cfg.user_agent,
+                )
+                if not verify_response(item, result):
+                    raise FetchError(
+                        f"speed test response did not match: {item.url}"
+                    )
+                if result.elapsed_s <= 0:
+                    raise FetchError(
+                        "speed test returned an invalid duration"
+                    )
+                speeds.append(len(result.body) / result.elapsed_s)
+        speed = sum(speeds) / len(speeds)
     except Exception as error:
         LOG.debug("speed test failed: %s", error)
         with STATE_LOCK:
@@ -2387,6 +2549,9 @@ def dump_state_locked() -> str:
             "check_time = " + toml_text(float(config.check_time)),
             "speed = " + toml_text(float(config.speed)),
             "speed_test_passed = " + toml_text(config.speed_test_passed),
+            "speed_test_attempted = " + toml_text(
+                config.speed_test_attempted
+            ),
             "checked = " + toml_text(config.checked),
             "never_remove = " + toml_text(config.never_remove),
         ]
@@ -2524,6 +2689,12 @@ def load_state() -> None:
             config.speed_test_passed = bool(
                 item.get("speed_test_passed", False)
             )
+            config.speed_test_attempted = bool(
+                item.get(
+                    "speed_test_attempted",
+                    config.speed_test_passed or config.speed > 0,
+                )
+            )
             if not config.speed_test_passed:
                 config.speed = 0.0
             config.checked = bool(item.get("checked", False))
@@ -2610,7 +2781,7 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
 
         # build the config and start the process
         try:
-            outbound = parse_share_link(link).outbound
+            outbound = outbound_from_link(link, cfg)
         except ShareLinkError as error:
             push_alert("error", f"active config is invalid: {error}")
             return False
@@ -2873,7 +3044,7 @@ def fetch_through_active(url: str, cfg: Settings) -> str | None:
         LOG.info("no active config to fetch %s through", url)
         return None
     try:
-        with temporary_proxy(parse_share_link(link).outbound) as port:
+        with temporary_proxy(outbound_from_link(link, cfg)) as port:
             return fetch_source_text(url, cfg, ("127.0.0.1", port))
     except (FetchError, ShareLinkError) as error:
         LOG.warning("fetching %s through the active config failed: %s",
@@ -2965,6 +3136,7 @@ def update_config_score(
         prune_failed_configs(cfg)
 
     if speed_test_passed is not None:
+        config.speed_test_attempted = True
         config.speed_test_passed = speed_test_passed
         if not speed_test_passed:
             config.speed = 0.0
@@ -2999,6 +3171,7 @@ def config_check_state(config: Config) -> tuple:
         config.check_time,
         config.speed,
         config.speed_test_passed,
+        config.speed_test_attempted,
         config.checked,
     )
 
@@ -3012,6 +3185,7 @@ def restore_config_check_state(config: Config, state: tuple) -> None:
         config.check_time,
         config.speed,
         config.speed_test_passed,
+        config.speed_test_attempted,
         config.checked,
     ) = state
 
@@ -3604,6 +3778,8 @@ def api_configs(_query: dict) -> dict:
                 "score": round(item.score(), 4),
                 "check_time": round(item.check_time, 3),
                 "speed": round(item.speed, 1),
+                "speed_test_passed": item.speed_test_passed,
+                "speed_test_attempted": item.speed_test_attempted,
                 "consecutive_fails": consecutive_failures(item),
                 "checked": item.checked,
                 "never_remove": item.never_remove,
@@ -3842,17 +4018,19 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
             if current_token and new.panel_password:
                 sessions.add(current_token)
 
-    # socks settings changed: restart xray
-    socks_changed = (
+    # proxy settings changed: restart xray
+    proxy_changed = (
         new.socks_host, new.socks_port, new.socks_username,
         new.socks_password, new.direct_domains, new.direct_ips,
         new.blocked_domains, new.blocked_ips,
+        new.xray,
     ) != (
         old.socks_host, old.socks_port, old.socks_username,
         old.socks_password, old.direct_domains, old.direct_ips,
         old.blocked_domains, old.blocked_ips,
+        old.xray,
     )
-    if socks_changed and not restart_main_xray():
+    if proxy_changed and not restart_main_xray():
         notes.append("xray could not restart, check the logs")
 
     # new listen address: serve there and retire the old server
@@ -4278,6 +4456,11 @@ INDEX_HEAD: str = r"""<!doctype html>
       --on-pop: #ffffff; --tint: #d6d6d6; --pop2: #333333; --mute: #707070;
       --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
     }
+    [data-palette="raven"] {
+      --paper: #000000; --card: #0b1117; --ink: #d7e3ea; --pop: #9dccdf;
+      --on-pop: #071014; --tint: #18242e; --pop2: #b7c9d4; --mute: #8496a3;
+      --veil: rgba(0, 0, 0, 0.78); --focus: #c8e7f3;
+    }
     * { box-sizing: border-box; border-radius: 0; }
     html { -webkit-text-size-adjust: 100%; }
     body {
@@ -4591,6 +4774,8 @@ const ICONS = {
     up: '<path d="M6 15l6-7 6 7z"/>',
     down: '<path d="M6 9l6 7 6-7z"/>',
     check: '<path d="M4 12l5 5 11-11"/>',
+    select: '<rect x="3" y="3" width="18" height="18"/>' +
+        '<path d="M7 12l3 3 7-8"/>',
     plus: '<path d="M12 4v16M4 12h16"/>'
 };
 
@@ -4873,7 +5058,7 @@ function main_menu_items() {
         label: "clear and refresh"});
     items.push({action: "clear-failing", icon: "trash",
         label: "clear failing configs"});
-    items.push({action: "select-configs", icon: "check",
+    items.push({action: "select-configs", icon: "select",
         label: S.selecting ? "cancel selection" : "select configs"});
     items.push({action: "make-local-working", icon: "check",
         label: "make working configs local"});
@@ -5128,10 +5313,15 @@ async function load_logs() {
 function show_logs() {
     S.log_after = 0;
     S.log_selecting = false;
-    open_overlay(
+    const overlay = open_overlay(
         '<div class="sheet tall"><div class="sheet-head"><h2>logs</h2>' +
         btn("close-overlay", "x", "close") + '</div>' +
         '<pre class="logs" id="logs"></pre></div>');
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            close_overlay();
+        }
+    });
     const pre = $("#logs");
     pre.addEventListener("pointerdown", () => {
         S.log_selecting = true;
@@ -5154,24 +5344,44 @@ function fmt_time(config) {
     return Math.round(config.check_time * 1000) + " ms";
 }
 
-function fmt_speed(speed) {
-    if (!(speed > 0)) {
+function speed_status(config) {
+    const check_failed = config.checked && config.check_time >= 999;
+    const speed_failed = config.speed_test_attempted &&
+        !config.speed_test_passed;
+    if (check_failed || speed_failed) {
+        return "failed";
+    }
+    if (!config.speed_test_attempted || !(config.speed > 0)) {
+        return "na";
+    }
+    return "ok";
+}
+
+function fmt_speed(config) {
+    const state = speed_status(config);
+    if (state === "failed") {
+        return "failed";
+    }
+    if (state === "na") {
         return "N/A";
     }
     const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
-    let value = speed;
+    let value = config.speed;
     let index = 0;
     while (value >= 1024 && index < units.length - 1) {
         value /= 1024;
         index++;
     }
-    const digits = value >= 100 ? 0 : (value >= 10 ? 1 : 2);
-    return value.toFixed(digits) + " " + units[index];
+    return value.toFixed(2) + " " + units[index];
 }
 
 function sort_value(config) {
     if (S.sort_key === "speed") {
-        return config.speed > 0 ? config.speed : -1;
+        const state = speed_status(config);
+        if (state === "ok") {
+            return config.speed;
+        }
+        return state === "na" ? 0 : -1;
     }
     if (S.sort_key === "name") {
         return config.name.toLowerCase();
@@ -5244,7 +5454,8 @@ function row_html(config) {
     const selected = S.selected.has(config.key);
     const pinned = config.never_remove;
     const time = fmt_time(config);
-    const speed = fmt_speed(config.speed);
+    const speed = fmt_speed(config);
+    const speed_state = speed_status(config);
     const classes = [
         active ? "active" : "",
         selected ? "selected" : ""
@@ -5260,7 +5471,7 @@ function row_html(config) {
         '<td class="num">' + config.score.toFixed(2) + "</td>" +
         '<td class="num' + (config.checked ? "" : " muted") + '">' +
         time + "</td>" +
-        '<td class="num' + (config.speed > 0 ? "" : " muted") + '">' +
+        '<td class="num' + (speed_state === "na" ? " muted" : "") + '">' +
         speed + "</td>" +
         '<td class="act-col"><div class="act-cell"><div class="acts">' +
         btn("copy", "copy", "copy share link") +
@@ -5487,7 +5698,8 @@ async function show_settings() {
         'style="margin-top:12px">' + swatch("flamingo", "#a8d8ff", "#ffe0ec") +
         swatch("penguin", "#d96a0b", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
-        swatch("panda", "#555555", "#efefef") + "</div></section>" +
+        swatch("panda", "#555555", "#efefef") +
+        swatch("raven", "#9dccdf", "#000000") + "</div></section>" +
         '<section class="card"><div class="card-head">' +
         "<h2>local configs</h2>" + '<div class="card-tools">' +
         btn("local-clear", "trash", "clear all local configs") +
