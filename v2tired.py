@@ -423,7 +423,8 @@ def ensure_fonts() -> None:
 
 LOG: logging.Logger = logging.getLogger(APP_NAME)
 XRAY_LOG: logging.Logger = logging.getLogger(APP_NAME + ".xray")
-LEVELS: dict = {
+LOG_LEVEL: str = "info"
+LOG_LEVELS: dict = {
     "error": logging.ERROR,
     "warning": logging.WARNING,
     "info": logging.INFO,
@@ -456,19 +457,98 @@ class RingHandler(logging.Handler):
 RING: RingHandler = RingHandler()
 
 
-def setup_logging(level_name: str) -> None:
-    """install console and ring handlers (once) and set the level."""
+class FileLineHandler(logging.Handler):
+    """append log lines to a file, keeping at most max_lines of them."""
+
+    def __init__(self, path: str, max_lines: int) -> None:
+        super().__init__()
+        self.path: str = path
+        self.max_lines: int = max_lines
+        self.batch: int = max(1, max_lines // 10)
+        self.stream: Any = None
+        self.count: int = 0
+        self._trim(self.max_lines)
+        atexit.register(self.close)
+
+    def _trim(self, keep: int) -> None:
+        """keep only the newest keep lines of the file."""
+        try:
+            with open(
+                self.path, "r", encoding="utf-8", errors="replace"
+            ) as handle:
+                lines = handle.readlines()
+        except OSError:
+            lines = []
+        if len(lines) > keep:
+            lines = lines[-keep:] if keep > 0 else []
+            with open(
+                self.path, "w", encoding="utf-8", errors="replace"
+            ) as handle:
+                handle.writelines(lines)
+        self.count = len(lines)
+        self.stream = open(
+            self.path, "a", encoding="utf-8", errors="replace"
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.stream is None:
+            return
+        try:
+            if self.count >= self.max_lines:
+                self.stream.close()
+                self.stream = None
+                self._trim(self.max_lines - self.batch)
+            self.stream.write(self.format(record) + "\n")
+            self.stream.flush()
+            self.count += 1
+        except OSError:
+            self.handleError(record)
+
+    def close(self) -> None:
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        super().close()
+
+
+def setup_logging(
+    level_name: str, log_file: str, log_lines: int
+) -> None:
+    """install console, ring and file handlers (once) and set the level."""
+    global LOG_LEVEL
     if not LOG.handlers:
         formatter = logging.Formatter(
-            "%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"
+            "%(asctime)s  %(levelname)-7s %(message)s",
+            "%Y-%m-%d  %H:%M:%S",
         )
+        formatter.converter = time.gmtime  # timestamps in UTC
         console = logging.StreamHandler(sys.stderr)
         console.setFormatter(formatter)
         RING.setFormatter(formatter)
         LOG.addHandler(console)
         LOG.addHandler(RING)
+        try:
+            file_handler = FileLineHandler(log_file, log_lines)
+        except OSError as error:
+            print(
+                f"{APP_NAME}: cannot open log file {log_file}: {error}"
+            )
+        else:
+            file_handler.setFormatter(formatter)
+            LOG.addHandler(file_handler)
         LOG.propagate = False
-    LOG.setLevel(LEVELS[level_name])
+    LOG_LEVEL = level_name
+    LOG.setLevel(LOG_LEVELS[level_name])
+
+
+XRAY_TIMESTAMP_RE: re.Pattern = re.compile(
+    r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s*"
+)
+
+
+def strip_xray_timestamp(line: str) -> str:
+    """remove xray's own timestamp, our formatter adds one."""
+    return XRAY_TIMESTAMP_RE.sub("", line, count=1)
 
 
 # step 3: config.toml
@@ -531,7 +611,6 @@ ROUTING_LIST_NAMES: tuple = (
 DEFAULT_CONFIG_TEXT: str = "\n".join(
     [
         "[general]",
-        'log_level = "info"  # error, warning, info, debug',
         'user_agent = "%s"' % DEFAULT_USER_AGENT,
         "verify_tls = true",
         "timeout_sec = 10.0",
@@ -562,8 +641,8 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "",
         "[configs]",
         "refresh_interval_min = 60  # minutes",
-        "recheck_active_config_interval_min = 2  # minutes",
-        "max_checks_per_refresh = 1000",
+        "recheck_active_config_interval_min = 1  # minutes",
+        "max_checks_per_refresh = 300",
         "n_recorded_checks = 24",
         "max_consecutive_fails = 3",
         'check_url = { url = "https://www.youtube.com/generate_204", '
@@ -601,7 +680,6 @@ class Source:
 
 @dataclass
 class Settings:
-    log_level: str
     user_agent: str
     verify_tls: bool
     timeout_sec: float
@@ -631,8 +709,7 @@ class Settings:
 
 KNOWN_KEYS: dict = {
     "general": {
-        "log_level", "user_agent", "verify_tls", "timeout_sec",
-        "max_redirects",
+        "user_agent", "verify_tls", "timeout_sec", "max_redirects",
     },
     "control_panel": {"listen_addr", "password"},
     "socks": {
@@ -663,8 +740,8 @@ OPTIONAL_KEYS: dict = {
         "blocked_ips": [],
     },
     "configs": {
-        "recheck_active_config_interval_min": 2,
-        "max_checks_per_refresh": 1000,
+        "recheck_active_config_interval_min": 1,
+        "max_checks_per_refresh": 300,
         "n_recorded_checks": 24,
         "max_consecutive_fails": 3,
     },
@@ -681,6 +758,7 @@ OUTDATED_KEY_ADVICE: dict = {
         "minutes"
     ),
     "score_decay_rate": "removed (score decay no longer exists), delete it",
+    "log_level": "moved to the command line, use -l/--log-level",
 }
 _MISSING: object = object()
 
@@ -802,13 +880,9 @@ def parse_settings_text(text: str) -> Settings:
     socks, configs = data["socks"], data["configs"]
 
     # general
-    log_level = read_value(general, "general", "log_level", "str")
     user_agent = read_value(
         general, "general", "user_agent", "str"
     )
-    if log_level not in LEVELS:
-        raise ConfigError("[general] 'log_level' must be one of: "
-                          + ", ".join(LEVELS))
     verify_tls = read_value(general, "general", "verify_tls", "bool")
     timeout = read_value(general, "general", "timeout_sec", "float")
     redirects = read_value(general, "general", "max_redirects", "int")
@@ -909,7 +983,6 @@ def parse_settings_text(text: str) -> Settings:
             )
 
     return Settings(
-        log_level=log_level,
         user_agent=user_agent,
         verify_tls=verify_tls,
         timeout_sec=timeout,
@@ -1571,7 +1644,7 @@ def build_main_config(
     outbounds.append(direct_outbound())
     outbounds.append({"tag": "block", "protocol": "blackhole", "settings": {}})
     config: dict = {
-        "log": {"loglevel": xray_log_level(cfg.log_level)},
+        "log": {"loglevel": xray_log_level(LOG_LEVEL)},
         "inbounds": [
             {
                 "tag": "socks-in",
@@ -1659,10 +1732,12 @@ class XrayProcess:
         if stream is None:
             return
         for raw in iter(stream.readline, b""):
-            line = raw.decode("utf-8", "replace").rstrip()
+            line = strip_xray_timestamp(
+                raw.decode("utf-8", "replace").rstrip()
+            )
             self.output.append(line)
             if not self.quiet:
-                XRAY_LOG.info("%s", line)
+                XRAY_LOG.info("[xray] %s", line)
             else:
                 LOG.debug("xray(%s): %s", self.label, line)
 
@@ -3557,7 +3632,6 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
                 config.recent_checks.clear()
         prune_failed_configs(new)
         bump_rev()
-    setup_logging(new.log_level)
     notes: list = []
 
     # new password: everybody except the saving browser must log in again
@@ -3571,11 +3645,11 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     socks_changed = (
         new.socks_host, new.socks_port, new.socks_username,
         new.socks_password, new.direct_domains, new.direct_ips,
-        new.blocked_domains, new.blocked_ips, new.log_level,
+        new.blocked_domains, new.blocked_ips,
     ) != (
         old.socks_host, old.socks_port, old.socks_username,
         old.socks_password, old.direct_domains, old.direct_ips,
-        old.blocked_domains, old.blocked_ips, old.log_level,
+        old.blocked_domains, old.blocked_ips,
     )
     if socks_changed and not restart_main_xray():
         notes.append("xray could not restart, check the logs")
@@ -3825,6 +3899,17 @@ def warn_about_exposure(cfg: Settings) -> None:
         )
 
 
+def positive_int(text: str) -> int:
+    """argparse type for integers of at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer: {text}")
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
 def build_argument_parser() -> argparse.ArgumentParser:
     """build the command-line parser, including the generated help page."""
     parser = argparse.ArgumentParser(
@@ -3850,6 +3935,29 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="use FILE instead of the default config.toml",
     )
     parser.add_argument(
+        "-l",
+        "--log-level",
+        metavar="LEVEL",
+        choices=list(LOG_LEVELS),
+        default="info",
+        help="log verbosity: one of error, warning, info, debug (default: info)",
+    )
+    parser.add_argument(
+        "-L",
+        "--log-file",
+        metavar="FILE",
+        default="./log.txt",
+        help="write logs to FILE (default: ./log.txt)",
+    )
+    parser.add_argument(
+        "-m",
+        "--log-lines",
+        metavar="N",
+        type=positive_int,
+        default=2048,
+        help="keep at most N lines in the log file (default: 2048)",
+    )
+    parser.add_argument(
         "--update-xray",
         action="store_true",
         help="force download and install the latest Xray release before starting",
@@ -3863,7 +3971,11 @@ def main(argv: list[str] | None = None) -> int:
     CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
     check_environment()  # step 0
     settings = load_settings_file()  # step 3
-    setup_logging(settings.log_level)
+    setup_logging(
+        args.log_level,
+        os.path.abspath(os.path.expanduser(args.log_file)),
+        args.log_lines,
+    )
     ensure_xray(force=args.update_xray)  # step 1
     ensure_fonts()
     load_state()
@@ -4245,7 +4357,7 @@ const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
     query: "", search_open: false, view: "table", limit: 100,
     seen_alert: null, offset_s: 0, polling: false, menu_anchor: null,
-    log_after: 0, log_timer: null, offline: false,
+    log_after: 0, log_timer: null, log_selecting: false, offline: false,
     local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
     table_html: null
 };
@@ -4700,8 +4812,9 @@ function show_login() {
 
 // logs
 function log_line_html(line) {
-    const match = /^(\d{2}:\d{2}:\d{2}\s+)(WARNING|ERROR)(\s+.*)$/.exec(
-        line);
+    const match =
+        /^(\d{4}-\d{2}-\d{2}  \d{2}:\d{2}:\d{2}\s+)(WARNING|ERROR)(\s+.*)$/
+            .exec(line);
     if (!match) {
         return esc(line);
     }
@@ -4709,7 +4822,23 @@ function log_line_html(line) {
     return '<span class="log-' + level + '">' + esc(line) + "</span>";
 }
 
+function logs_are_selected() {
+    const pre = $("#logs");
+    if (!pre) {
+        return false;
+    }
+    if (S.log_selecting) {
+        return true;
+    }
+    const selection = window.getSelection();
+    return Boolean(selection && !selection.isCollapsed &&
+        pre.contains(selection.anchorNode));
+}
+
 async function load_logs() {
+    if (logs_are_selected()) {
+        return;
+    }
     try {
         const data = await api("logs?after=" + S.log_after);
         const pre = $("#logs");
@@ -4737,10 +4866,18 @@ async function load_logs() {
 
 function show_logs() {
     S.log_after = 0;
+    S.log_selecting = false;
     open_overlay(
         '<div class="sheet tall"><div class="sheet-head"><h2>logs</h2>' +
         btn("close-overlay", "x", "close") + '</div>' +
         '<pre class="logs" id="logs"></pre></div>');
+    const pre = $("#logs");
+    pre.addEventListener("pointerdown", () => {
+        S.log_selecting = true;
+        window.addEventListener("pointerup", () => {
+            S.log_selecting = false;
+        }, {once: true});
+    });
     load_logs();
     S.log_timer = setInterval(load_logs, 1000);
 }

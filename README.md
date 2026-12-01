@@ -38,6 +38,12 @@ and point your applications at the SOCKS proxy `127.0.0.1:10505`.
 Command line options:
 
 - `-c FILE`, `--config FILE`: use FILE instead of the default `config.toml`.
+- `-l LEVEL`, `--log-level LEVEL`: log verbosity, one of `error`, `warning`,
+  `info`, `debug`. Default: `info`.
+- `-L FILE`, `--log-file FILE`: also write the logs to FILE. Default:
+  `./log.txt`.
+- `-m N`, `--log-lines N`: keep at most N lines in the log file, the oldest
+  lines are dropped. Default: `2048`.
 - `--update-xray`: force download and install the latest Xray release before
   starting.
 
@@ -121,8 +127,6 @@ Keys marked "required" must be present. All others have the default shown.
 
 ### [general]
 
-- `log_level` (required): `"error"`, `"warning"`, `"info"` or `"debug"`.
-  Default file: `"info"`.
 - `verify_tls` (required): verify TLS certificates of checks, speed tests and
   source downloads. Default file: `true`.
 - `timeout_sec` (required): overall time limit in seconds for one request
