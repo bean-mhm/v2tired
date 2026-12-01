@@ -375,17 +375,15 @@ def ensure_xray(force: bool = False) -> None:
         # the 'latest/download' redirect needs no api call (no rate limit)
         archive = http_get_bytes(XRAY_DOWNLOAD_BASE + asset, 300.0)
 
-        # verify the sha256 digest when the release publishes one
-        try:
-            digest_text = http_get_bytes(
-                XRAY_DOWNLOAD_BASE + asset + ".dgst", 30.0
-            ).decode("utf-8", "replace")
-        except OSError:
-            digest_text = ""
+        # verify the sha256 digest published with the release; an archive
+        # that cannot be verified is never installed
+        digest_text = http_get_bytes(
+            XRAY_DOWNLOAD_BASE + asset + ".dgst", 30.0
+        ).decode("utf-8", "replace")
         match = re.search(r"SHA2-256=\s*([0-9a-fA-F]{64})", digest_text)
-        if match and match.group(1).lower() != hashlib.sha256(
-            archive
-        ).hexdigest():
+        if match is None:
+            raise RuntimeError("the release has no sha256 digest")
+        if match.group(1).lower() != hashlib.sha256(archive).hexdigest():
             raise RuntimeError("sha256 digest mismatch")
 
         # extract only the files we need, never trusting archive paths
@@ -923,7 +921,7 @@ def read_string_list(table: dict, key: str) -> list:
         try:
             converter(item)
         except ValueError as error:
-            raise ConfigError(f"[socks] '{key}': {error}")
+            raise ConfigError(f"[socks] '{key}': {error}") from error
     return list(value)
 
 
@@ -940,7 +938,7 @@ def parse_listen_addr(text: str, where: str) -> tuple:
         try:
             ipaddress.ip_address(host)
         except ValueError:
-            raise ConfigError(f"{where} host must be an ip address")
+            raise ConfigError(f"{where} host must be an ip address") from None
     return host, port
 
 
@@ -1052,7 +1050,7 @@ def parse_settings_text(text: str) -> Settings:
     try:
         data = toml_loads(text)
     except ValueError as error:
-        raise ConfigError(f"badly formatted toml: {error}")
+        raise ConfigError(f"badly formatted toml: {error}") from error
 
     # sections and unknown keys
     for section, keys in KNOWN_KEYS.items():
@@ -1219,12 +1217,24 @@ def parse_settings_text(text: str) -> Settings:
     )
 
 
+FILE_WRITE_LOCK: threading.Lock = threading.Lock()
+
+
 def write_text_atomic(path: str, text: str) -> None:
-    """write a file so readers never see a half-written version."""
+    """write a file so readers never see a half-written version.
+
+    the file is private (0600) from the first byte, because config.toml,
+    state.toml and local-configs.txt hold passwords and share links.
+    """
     temp_path = path + ".part"
-    with open(temp_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-    os.replace(temp_path, path)
+    with FILE_WRITE_LOCK:  # writers must not share the temp file
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(temp_path, 0o600)  # also fixes a stale temp file
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
 
 
 def load_settings_file() -> Settings:
@@ -1304,6 +1314,11 @@ settings: Settings = None  # type: ignore[assignment]
 alerts: list = []  # recent (id, kind, text) shown as toasts
 alert_counter: int = 0
 network_outage_reported: bool = False
+active_link: str = ""
+
+# changes on every program start; the control panel uses it to notice a
+# restart, because the alert ids above start over from 1
+BOOT_ID: str = secrets.token_hex(4)
 
 
 def bump_rev() -> None:
@@ -1412,7 +1427,7 @@ def split_url_link(link: str) -> tuple:
     try:
         parts = urllib.parse.urlsplit(link)
     except ValueError as error:
-        raise ShareLinkError(str(error))
+        raise ShareLinkError(str(error)) from error
     userinfo, at, hostport = parts.netloc.rpartition("@")
     if not at or not userinfo:
         raise ShareLinkError("missing credentials")
@@ -1492,7 +1507,7 @@ def build_stream_settings(params: dict, default_security: str) -> dict:
             try:
                 xhttp["extra"] = json.loads(params["extra"])
             except ValueError:
-                raise ShareLinkError("bad xhttp 'extra' json")
+                raise ShareLinkError("bad xhttp 'extra' json") from None
         stream["xhttpSettings"] = xhttp
 
     # security settings (allowInsecure was removed from xray)
@@ -1563,7 +1578,7 @@ def parse_vmess(rest: str) -> ParsedLink:
     try:
         data = json.loads(b64_decode_text(rest.split("#")[0]))
     except ValueError as error:
-        raise ShareLinkError(f"bad vmess payload: {error}")
+        raise ShareLinkError(f"bad vmess payload: {error}") from error
     if not isinstance(data, dict):
         raise ShareLinkError("bad vmess payload")
     host, port = split_host_port(
@@ -1623,7 +1638,7 @@ def parse_shadowsocks(rest: str) -> ParsedLink:
         else:
             userinfo, _, hostport = b64_decode_text(main).rpartition("@")
     except ValueError:
-        raise ShareLinkError("bad shadowsocks payload")
+        raise ShareLinkError("bad shadowsocks payload") from None
     method, sep, password = userinfo.partition(":")
     method = method.strip().lower()
     if not sep or method not in SS_METHODS:
@@ -1667,7 +1682,7 @@ def parse_share_link(link: str) -> ParsedLink:
         KeyError, TypeError, ValueError, IndexError, AttributeError,
         binascii.Error,
     ) as error:
-        raise ShareLinkError(f"malformed link: {error}")
+        raise ShareLinkError(f"malformed link: {error}") from error
     raise ShareLinkError(f"unsupported scheme '{scheme}'")
 
 
@@ -1755,7 +1770,7 @@ def convert_ip_line(line: str) -> str | None:
     try:
         ipaddress.ip_network(text, strict=False)
     except ValueError:
-        raise ValueError(f"invalid ip or cidr: {line.strip()}")
+        raise ValueError(f"invalid ip or cidr: {line.strip()}") from None
     return text
 
 
@@ -1993,10 +2008,12 @@ class XrayProcess:
             level, message = parse_xray_log_line(line)
 
             # ignore annoying xray messages that are not useful to the user
-            if "infra/conf/serial: Reading config:" in message \
-                or "common/errors: The feature" in message:
+            if (
+                "infra/conf/serial: Reading config:" in message
+                or "common/errors: The feature" in message
+            ):
                 continue
-            
+
             if not self.quiet:
                 XRAY_LOG.log(level, "[xray] %s", message)
             else:
@@ -2020,11 +2037,13 @@ class XrayProcess:
         with LIVE_LOCK:
             LIVE_PROCESSES.add(self)
         try:
-            assert self.process.stdin is not None
-            self.process.stdin.write(json.dumps(self.config).encode("utf-8"))
-            self.process.stdin.close()
+            stdin = self.process.stdin
+            if stdin is None:
+                raise OSError("xray has no stdin")
+            stdin.write(json.dumps(self.config).encode("utf-8"))
+            stdin.close()
         except OSError:
-            pass
+            pass  # xray exits without a config, start() reports that
         threading.Thread(target=self.read_output, daemon=True).start()
 
         # wait until the socks port accepts connections or xray dies
@@ -2198,7 +2217,7 @@ def socks5_connect(
             except OSError:
                 name = host.encode("idna")
                 if len(name) > 255:
-                    raise FetchError("host name too long")
+                    raise FetchError("host name too long") from None
                 address = b"\x03" + bytes([len(name)]) + name
         sock.sendall(b"\x05\x01\x00" + address + struct.pack("!H", port))
 
@@ -2288,7 +2307,7 @@ def fetch(
         try:
             port = parts.port or (443 if use_tls else 80)
         except ValueError:
-            raise FetchError("bad port in url")
+            raise FetchError("bad port in url") from None
         target = (parts.path or "/") + (
             "?" + parts.query if parts.query else ""
         )
@@ -2343,7 +2362,7 @@ def fetch(
         except FetchError:
             raise
         except (OSError, http.client.HTTPException, ValueError) as error:
-            raise FetchError(f"{type(error).__name__}: {error}")
+            raise FetchError(f"{type(error).__name__}: {error}") from error
         finally:
             connection.close()
     raise FetchError("too many redirects")
@@ -2609,19 +2628,27 @@ def dump_state_locked() -> str:
     return "\n".join(lines) + "\n"
 
 
+FLUSH_LOCK: threading.Lock = threading.Lock()
+
+
 def flush_state(force: bool = False) -> None:
     """write state.toml if anything changed since the last write."""
     global state_dirty
-    with STATE_LOCK:
-        if not (state_dirty or force):
-            return
-        state_dirty = False
-        text = dump_state_locked()
-    try:
-        write_text_atomic(STATE_PATH, text)
-        os.chmod(STATE_PATH, 0o600)
-    except OSError as error:
-        LOG.error("cannot write %s: %s", STATE_PATH, error)
+
+    # the snapshot is taken inside FLUSH_LOCK, so an older snapshot can
+    # never overwrite a newer one (lock order: FLUSH_LOCK, STATE_LOCK)
+    with FLUSH_LOCK:
+        with STATE_LOCK:
+            if not (state_dirty or force):
+                return
+            state_dirty = False
+            text = dump_state_locked()
+        try:
+            write_text_atomic(STATE_PATH, text)
+        except OSError as error:
+            LOG.error("cannot write %s: %s", STATE_PATH, error)
+            with STATE_LOCK:
+                state_dirty = True  # try again on the next save tick
 
 
 def saver_loop() -> None:
@@ -2775,8 +2802,9 @@ def load_state() -> None:
                     BlockedConfig(config.name, config.share_link, config.key)
                 )
         link = str(data.get("active_link", ""))
-        if link and make_config(link) is not None:
-            active_key = make_config(link).key  # type: ignore[union-attr]
+        restored = make_config(link) if link else None
+        if restored is not None:
+            active_key = restored.key
             active_link = link
             active_name = str(data.get("active_name", ""))
         advance_all_check_windows(settings)
@@ -2792,10 +2820,15 @@ def load_state() -> None:
 
 # the main xray process (serves the exposed socks proxy)
 
-active_link: str = ""
 main_xray: XrayProcess | None = None
+# lock order: MAIN_XRAY_LOCK may be held while taking STATE_LOCK, never the
+# other way around
 MAIN_XRAY_LOCK: threading.RLock = threading.RLock()
 crash_count: int = 0
+
+# key of the config that xray was last announced as serving (guarded by
+# MAIN_XRAY_LOCK); restarts of the same config stay silent
+announced_key: str | None = None
 
 
 def stop_main_xray() -> None:
@@ -2813,13 +2846,13 @@ def main_xray_running() -> bool:
 
 def restart_main_xray(from_monitor: bool = False) -> bool:
     """(re)start xray for the active config; false if it failed."""
-    global main_xray, crash_count
+    global main_xray, crash_count, announced_key
     with MAIN_XRAY_LOCK:
         stop_main_xray()
         if not from_monitor:
             crash_count = 0
         with STATE_LOCK:
-            link, name = active_link, active_name
+            link, name, key = active_link, active_name, active_key
             cfg = settings
             lists = {
                 "direct_domains": list(cfg.direct_domains),
@@ -2850,12 +2883,13 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
             )
             return False
         main_xray = process
-        LOG.info(
-            "xray is serving socks on %s:%d via '%s'",
-            cfg.socks_host,
-            cfg.socks_port,
-            name,
-        )
+
+        # announce only a new config: restarts for changed settings or
+        # after a crash serve the same config and stay silent
+        if key != announced_key:
+            announced_key = key
+            LOG.info("now active: '%s'", name)
+            push_alert("info", f"now active: {name}")
         return True
 
 
@@ -2905,11 +2939,13 @@ def activate_config(key: str) -> bool:
 
 def deactivate_config() -> None:
     """clear the active config and stop xray."""
-    global active_key, active_name, active_link
+    global active_key, active_name, active_link, announced_key
     with STATE_LOCK:
         active_key, active_name, active_link = None, "", ""
         bump_rev()
     stop_main_xray()
+    with MAIN_XRAY_LOCK:
+        announced_key = None
 
 
 def remove_config(key: str, block: bool) -> bool:
@@ -3462,9 +3498,6 @@ def finish_refresh(cfg: Settings, all_failed: bool = False) -> None:
         )
         total = len(configs)
     LOG.info("refresh finished: %d configs, %d working", total, working)
-    if switched and best is not None:
-        LOG.info("now active: '%s'", best.name)
-        push_alert("info", f"now active: {best.name}")
 
 
 def run_refresh() -> None:
@@ -3598,16 +3631,7 @@ def recheck_active() -> None:
                 started = activate_config(best.key)
             except KeyError:
                 started = False
-            if started:
-                LOG.info(
-                    "now active (as a stopgap during refresh): '%s'",
-                    best.name
-                )
-                push_alert(
-                    "info",
-                    f"now active (as a stopgap during refresh): {best.name}"
-                )
-            else:
+            if not started:
                 deactivate_config()
                 LOG.warning(
                     "could not activate the best-scoring config '%s' "
@@ -3634,8 +3658,6 @@ def recheck_active() -> None:
                 except KeyError:
                     started = False
                 if started:
-                    LOG.info("now active: '%s'", best.name)
-                    push_alert("info", f"now active: {best.name}")
                     return
                 deactivate_config()
                 LOG.warning(
@@ -3692,10 +3714,6 @@ def recheck_active() -> None:
             if started:
                 with STATE_LOCK:
                     prune_failed_configs(cfg)
-                LOG.info("now active: '%s'", best.name)
-                push_alert(
-                    "info", f"active config failed, switched to {best.name}"
-                )
                 return
             deactivate_config()
             LOG.warning("could not activate replacement config '%s'", best.name)
@@ -3757,7 +3775,8 @@ def scheduler_loop() -> None:
 # control panel http server and api (step 5 and 8)
 
 SESSION_COOKIE: str = "v2tired_session"
-sessions: set = set()
+MAX_SESSIONS: int = 64
+sessions: dict = {}  # login token -> login time, oldest first
 SESSIONS_LOCK: threading.Lock = threading.Lock()
 panel_server: http.server.ThreadingHTTPServer | None = None
 
@@ -3803,6 +3822,8 @@ def socks_share_link(cfg: Settings) -> str:
 
 def status_payload() -> dict:
     """small, frequently polled summary of the program state."""
+    # read before taking STATE_LOCK: the lock order is MAIN_XRAY_LOCK first
+    xray_running = main_xray_running()
     with STATE_LOCK:
         cfg = settings
         if advance_all_check_windows(cfg):
@@ -3828,11 +3849,12 @@ def status_payload() -> dict:
             "max_consecutive_fails": cfg.max_consecutive_fails,
             "active_key": active_key,
             "active_name": active_name,
-            "xray_running": main_xray_running(),
+            "xray_running": xray_running,
             "socks_addr": f"{cfg.socks_host}:{cfg.socks_port}",
             "socks_link": socks_share_link(cfg),
             "count": len(configs),
             "alerts": list(alerts),
+            "boot_id": BOOT_ID,
         }
 
 
@@ -3877,7 +3899,7 @@ def api_activate(body: dict) -> dict:
     try:
         started = activate_config(str(body.get("key", "")))
     except KeyError:
-        raise ApiError("config not found", 404)
+        raise ApiError("config not found", 404) from None
     return {"ok": started}
 
 
@@ -3992,7 +4014,7 @@ def api_local_add(body: dict) -> dict:
     try:
         added = local_add(links)
     except OSError as error:
-        raise ApiError(f"cannot write local-configs.txt: {error}")
+        raise ApiError(f"cannot write local-configs.txt: {error}") from error
     add_links(links)
     return {"ok": True, "found": len(links), "added": added}
 
@@ -4001,7 +4023,7 @@ def api_local_remove(body: dict) -> dict:
     try:
         removed = local_remove(str(body.get("key", "")))
     except OSError as error:
-        raise ApiError(f"cannot write local-configs.txt: {error}")
+        raise ApiError(f"cannot write local-configs.txt: {error}") from error
     if not removed:
         raise ApiError("config not found in local-configs.txt", 404)
     return {"ok": True}
@@ -4011,7 +4033,7 @@ def api_local_clear(_body: dict) -> dict:
     try:
         local_clear()
     except OSError as error:
-        raise ApiError(f"cannot write local-configs.txt: {error}")
+        raise ApiError(f"cannot write local-configs.txt: {error}") from error
     return {"ok": True}
 
 
@@ -4019,7 +4041,7 @@ def api_local_activate(body: dict) -> dict:
     try:
         return {"ok": activate_local(str(body.get("key", "")))}
     except KeyError:
-        raise ApiError("config not found", 404)
+        raise ApiError("config not found", 404) from None
 
 
 def api_local_from_configs(body: dict) -> dict:
@@ -4034,7 +4056,7 @@ def api_local_from_configs(body: dict) -> dict:
     try:
         added = local_add(links)
     except OSError as error:
-        raise ApiError(f"cannot write local-configs.txt: {error}")
+        raise ApiError(f"cannot write local-configs.txt: {error}") from error
     return {"ok": True, "added": added, "total": len(links)}
 
 
@@ -4090,7 +4112,7 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
         with SESSIONS_LOCK:
             sessions.clear()
             if current_token and new.panel_password:
-                sessions.add(current_token)
+                sessions[current_token] = time.monotonic()
 
     # proxy settings changed: restart xray
     proxy_changed = (
@@ -4127,18 +4149,20 @@ def api_settings_config(body: dict, token: str) -> dict:
     try:
         new = parse_settings_text(text)
     except ConfigError as error:
-        raise ApiError(str(error))
+        raise ApiError(str(error)) from error
     new_server = None
     old = settings
     if (new.panel_host, new.panel_port) != (old.panel_host, old.panel_port):
         try:
             new_server = make_panel_server(new)
         except OSError as error:
-            raise ApiError(f"cannot listen on the new panel address: {error}")
+            raise ApiError(
+                f"cannot listen on the new panel address: {error}"
+            ) from error
     try:
         write_text_atomic(CONFIG_PATH, text)
     except OSError as error:
-        raise ApiError(f"cannot write config.toml: {error}")
+        raise ApiError(f"cannot write config.toml: {error}") from error
     note = apply_settings(new, new_server, token)
     return {"ok": True, "note": note}
 
@@ -4261,12 +4285,21 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, handler(query))
         except ApiError as error:
             self.send_json(error.status, {"error": str(error)})
+        except Exception:
+            LOG.exception("api error on %s", parsed.path)
+            self.send_json(500, {"error": "internal error"})
 
     def do_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 4 * 1024 * 1024:
-            self.send_json(413, {"error": "request too large"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 4 * 1024 * 1024:
+            # the unread body would corrupt the next keep-alive request
+            self.close_connection = True
+            status = 400 if length < 0 else 413
+            self.send_json(status, {"error": "bad or oversized request"})
             return
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -4309,7 +4342,9 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             return
         token = secrets.token_urlsafe(32)
         with SESSIONS_LOCK:
-            sessions.add(token)
+            sessions[token] = time.monotonic()
+            while len(sessions) > MAX_SESSIONS:  # drop the oldest login
+                del sessions[next(iter(sessions))]
         cookie = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
         self.send_json(200, {"ok": True}, cookie)
 
@@ -4356,7 +4391,7 @@ def positive_int(text: str) -> int:
     try:
         value = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"invalid integer: {text}")
+        raise argparse.ArgumentTypeError(f"invalid integer: {text}") from None
     if value < 1:
         raise argparse.ArgumentTypeError("must be >= 1")
     return value
@@ -4755,6 +4790,8 @@ INDEX_HEAD: str = r"""<!doctype html>
       font: 12.5px/1.5 var(--mono); white-space: pre; }
     pre.logs .log-warning { color: chocolate; font-weight: 700; }
     pre.logs .log-error { color: crimson; font-weight: 700; }
+    [data-palette="raven"] pre.logs .log-warning { color: darkorange; }
+    [data-palette="raven"] pre.logs .log-error { color: indianred; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; }
 
     /* settings */
@@ -4868,7 +4905,8 @@ const LOCAL_START_LIMIT = 3;
 const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
     query: "", search_open: false, view: "table", limit: 100,
-    seen_alert: null, offset_s: 0, polling: false, menu_anchor: null,
+    seen_alert: null, boot_id: null, offset_s: 0, polling: false,
+    menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
     table_html: null, selected: new Set(), selecting: false
@@ -4954,7 +4992,13 @@ function toast(text, options) {
     setTimeout(() => box.remove(), opts.action ? 12000 : 5000);
 }
 
-function handle_alerts(alerts) {
+function handle_alerts(alerts, boot_id) {
+    // a new boot id means v2tired restarted and its alert ids start over,
+    // so whatever it queued since is new to this page
+    if (S.boot_id !== null && boot_id !== S.boot_id) {
+        S.seen_alert = 0;
+    }
+    S.boot_id = boot_id;
     const newest = alerts.length ? alerts[alerts.length - 1].id : 0;
     if (S.seen_alert === null) {
         S.seen_alert = newest;
@@ -5681,7 +5725,7 @@ async function poll() {
         S.offset_s = status.now - Date.now() / 1000;
         S.status = status;
         S.offline = false;
-        handle_alerts(status.alerts);
+        handle_alerts(status.alerts, status.boot_id);
         if (status.rev !== S.rev) {
             const data = await api("configs");
             S.configs = data.configs;
