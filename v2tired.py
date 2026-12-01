@@ -743,6 +743,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         'user_agent = "%s"' % DEFAULT_USER_AGENT,
         "verify_tls = true",
         "timeout_sec = 10.0",
+        "source_timeout_sec = 60.0",
         "max_redirects = 10",
         "",
         "[control_panel]",
@@ -827,6 +828,7 @@ class Settings:
     user_agent: str
     verify_tls: bool
     timeout_sec: float
+    source_timeout_sec: float
     max_redirects: int
     panel_host: str
     panel_port: int
@@ -854,7 +856,8 @@ class Settings:
 
 KNOWN_KEYS: dict = {
     "general": {
-        "user_agent", "verify_tls", "timeout_sec", "max_redirects",
+        "user_agent", "verify_tls", "timeout_sec",
+        "source_timeout_sec", "max_redirects",
     },
     "control_panel": {"listen_addr", "password"},
     "socks": {
@@ -882,7 +885,10 @@ KNOWN_KEYS: dict = {
     },
 }
 OPTIONAL_KEYS: dict = {
-    "general": {"user_agent": DEFAULT_USER_AGENT},
+    "general": {
+        "user_agent": DEFAULT_USER_AGENT,
+        "source_timeout_sec": 60.0,
+    },
     "control_panel": {"password": ""},
     "socks": {
         "username": "",
@@ -1128,9 +1134,16 @@ def parse_settings_text(text: str) -> Settings:
     )
     verify_tls = read_value(general, "general", "verify_tls", "bool")
     timeout = read_value(general, "general", "timeout_sec", "float")
+    source_timeout = read_value(
+        general, "general", "source_timeout_sec", "float"
+    )
     redirects = read_value(general, "general", "max_redirects", "int")
     if timeout <= 0:
         raise ConfigError("[general] 'timeout_sec' must be positive")
+    if source_timeout <= 0:
+        raise ConfigError(
+            "[general] 'source_timeout_sec' must be positive"
+        )
     if redirects < 0:
         raise ConfigError("[general] 'max_redirects' must be >= 0")
 
@@ -1235,6 +1248,7 @@ def parse_settings_text(text: str) -> Settings:
         user_agent=user_agent,
         verify_tls=verify_tls,
         timeout_sec=timeout,
+        source_timeout_sec=source_timeout,
         max_redirects=redirects,
         panel_host=panel_host,
         panel_port=panel_port,
@@ -3156,7 +3170,7 @@ def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
         url,
         via,
         None,
-        cfg.timeout_sec,
+        cfg.source_timeout_sec,
         cfg.max_redirects,
         cfg.verify_tls,
         SOURCE_MAX_BYTES,

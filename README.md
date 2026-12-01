@@ -142,8 +142,13 @@ Keys marked "required" must be present. All others have the default shown.
 
 - `verify_tls` (required): verify TLS certificates of checks, speed tests and
   source downloads. Default file: `true`.
-- `timeout_sec` (required): overall time limit in seconds for one request
-  (connecting, redirects and the whole download). Default file: `10.0`.
+- `timeout_sec` (required): overall time limit in seconds for config checks
+  and speed tests (connecting, redirects and the whole download).
+  Default file: `10.0`.
+- `source_timeout_sec`: overall time limit in seconds for downloading URL
+  sources, including redirects and the whole body. This is separate from
+  `timeout_sec` because subscription files can be much larger than checks.
+  Default: `30.0`.
 - `max_redirects` (required): how many HTTP redirects to follow.
   Default file: `10`.
 
