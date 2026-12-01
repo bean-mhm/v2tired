@@ -15,10 +15,11 @@ A built-in web control panel works on desktop and mobile. From it you can
 browse and manage configs, edit settings and routing rules (direct and blocked
 domains and IPs), keep a list of local configs, and view logs.
 
-> IMPORTANT NOTICE: if you want to route this device's traffic through v2tired,
-> make sure v2tired is excluded and not routed through itself! for example, use
-> direct connections for 'python', 'python3', 'py', and 'xray'. on Android, tell
-> your VPN to bypass the Termux app.
+> [!WARNING]
+> If you want to route this device's traffic through v2tired, make sure v2tired
+> is excluded and not routed through itself! for example, use direct connections
+> for 'python', 'python3', 'py', and 'xray'. on Android, tell your VPN to bypass
+> the Termux app.
 
 ## Requirements and quick start
 
