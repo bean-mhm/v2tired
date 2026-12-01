@@ -41,7 +41,7 @@ and point your applications at the SOCKS proxy `127.0.0.1:10505`.
 Command line options:
 
 - `-c FILE`, `--config FILE`: use FILE instead of the default `config.toml`.
-- `-l LEVEL`, `--log-level LEVEL`: log verbosity, one of `error`, `warning`,
+- `-l LEVEL`, `--log-level LEVEL`: log verbosity, one of `error`, `warn`,
   `info`, `debug`. Default: `info`.
 - `-L FILE`, `--log-file FILE`: also write the logs to FILE. Default:
   `./log.txt`. Use `none` (in any letter case) to disable file logging.

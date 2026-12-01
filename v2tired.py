@@ -476,6 +476,7 @@ LOG_LEVEL: str = "info"
 LOG_LEVELS: dict = {
     "error": logging.ERROR,
     "warning": logging.WARNING,
+    "warn": logging.WARNING,
     "info": logging.INFO,
     "debug": logging.DEBUG,
 }
@@ -560,17 +561,36 @@ class FileLineHandler(logging.Handler):
         super().close()
 
 
+class LocalLogFormatter(logging.Formatter):
+    """format log levels compactly and timestamps in the local time zone."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        formatted_record = copy.copy(record)
+        if formatted_record.levelname == "WARNING":
+            formatted_record.levelname = "WARN"
+        return super().format(formatted_record)
+
+    def formatTime(
+        self, record: logging.LogRecord, datefmt: str | None = None
+    ) -> str:
+        local_time = time.localtime(record.created)
+        timestamp = time.strftime(
+            datefmt or "%Y-%m-%d  %H:%M:%S %z", local_time
+        )
+        offset = time.strftime("%z", local_time)
+        return f"{timestamp} {offset}"
+
+
 def setup_logging(
     level_name: str, log_file: str | None, log_lines: int
 ) -> None:
     """install console and ring handlers, plus an optional file handler."""
     global LOG_LEVEL
     if not LOG.handlers:
-        formatter = logging.Formatter(
-            "%(asctime)s  %(levelname)-7s %(message)s",
-            "%Y-%m-%d  %H:%M:%S",
+        formatter = LocalLogFormatter(
+            "%(asctime)s  %(levelname)-5s %(message)s",
+            "%Y-%m-%d %H:%M:%S",
         )
-        formatter.converter = time.gmtime  # timestamps in UTC
         console = logging.StreamHandler(sys.stderr)
         console.setFormatter(formatter)
         RING.setFormatter(formatter)
@@ -600,6 +620,24 @@ XRAY_TIMESTAMP_RE: re.Pattern = re.compile(
 def strip_xray_timestamp(line: str) -> str:
     """remove xray's own timestamp, our formatter adds one."""
     return XRAY_TIMESTAMP_RE.sub("", line, count=1)
+
+
+XRAY_LEVEL_PREFIX_RE: re.Pattern = re.compile(
+    r"^\[(Info|Warning|Error)\]\s*"
+)
+XRAY_LOG_LEVELS: dict = {
+    "Info": logging.INFO,
+    "Warning": logging.WARNING,
+    "Error": logging.ERROR,
+}
+
+
+def parse_xray_log_line(line: str) -> tuple:
+    """return an xray log's severity and message without its level prefix."""
+    match = XRAY_LEVEL_PREFIX_RE.match(line)
+    if match is None:
+        return logging.DEBUG, line
+    return XRAY_LOG_LEVELS[match.group(1)], line[match.end():]
 
 
 # step 3: config.toml
@@ -1954,10 +1992,17 @@ class XrayProcess:
                 raw.decode("utf-8", "replace").rstrip()
             )
             self.output.append(line)
+            level, message = parse_xray_log_line(line)
+
+            # ignore annoying xray messages that are not useful to the user
+            if "infra/conf/serial: Reading config:" in message \
+                or "common/errors: The feature" in message:
+                continue
+            
             if not self.quiet:
-                XRAY_LOG.info("[xray] %s", line)
+                XRAY_LOG.log(level, "[xray] %s", message)
             else:
-                LOG.debug("xray(%s): %s", self.label, line)
+                LOG.log(logging.DEBUG, "[xray (%s)] %s", self.label, message)
 
     def start(
         self, host: str, port: int, timeout_s: float, settle_s: float = 0.0
@@ -3389,8 +3434,20 @@ def finish_refresh(cfg: Settings, all_failed: bool = False) -> None:
         bump_rev()
     switched = False
     if wanted and best is not None:
-        activate_config(best.key)
-        switched = True
+        try:
+            switched = activate_config(best.key)
+        except KeyError:
+            switched = False
+        if not switched:
+            with STATE_LOCK:
+                still_selected = active_key == best.key
+            if still_selected:
+                deactivate_config()
+            LOG.warning(
+                "could not activate the highest-scoring config '%s' "
+                "after refresh",
+                best.name,
+            )
     if not switched:
         with STATE_LOCK:
             orphan = active_key is not None and find_config(active_key) is None
@@ -3407,6 +3464,9 @@ def finish_refresh(cfg: Settings, all_failed: bool = False) -> None:
         )
         total = len(configs)
     LOG.info("refresh finished: %d configs, %d working", total, working)
+    if switched and best is not None:
+        LOG.info("now active: '%s'", best.name)
+        push_alert("info", f"now active: {best.name}")
 
 
 def run_refresh() -> None:
@@ -4334,7 +4394,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         metavar="LEVEL",
         choices=list(LOG_LEVELS),
         default="info",
-        help="log verbosity: one of error, warning, info, debug (default: info)",
+        help="log verbosity: one of error, warn, info, debug (default: info)",
     )
     parser.add_argument(
         "-L",
@@ -5286,13 +5346,15 @@ function show_login() {
 
 // logs
 function log_line_html(line) {
-    const match =
-        /^(\d{4}-\d{2}-\d{2}  \d{2}:\d{2}:\d{2}\s+)(WARNING|ERROR)(\s+.*)$/
-            .exec(line);
+    const match = new RegExp(
+        "^(\\d{4}-\\d{2}-\\d{2} " +
+        "\\d{2}:\\d{2}:\\d{2} [+-]\\d{4}  )" +
+        "(WARN|ERROR)(\\s+.*)$"
+    ).exec(line);
     if (!match) {
         return esc(line);
     }
-    const level = match[2] === "WARNING" ? "warning" : "error";
+    const level = match[2] === "WARN" ? "warning" : "error";
     return '<span class="log-' + level + '">' + esc(line) + "</span>";
 }
 
