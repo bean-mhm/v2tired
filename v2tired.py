@@ -3151,10 +3151,12 @@ def recheck_active() -> None:
                 started = False
             if started:
                 LOG.info(
-                    "now active (selected as a stopgap during refresh): '%s'", best.name
+                    "now active (as a stopgap during refresh): '%s'",
+                    best.name
                 )
                 push_alert(
-                    "info", f"now active: {best.name}"
+                    "info",
+                    f"now active (as a stopgap during refresh): {best.name}"
                 )
             else:
                 deactivate_config()
