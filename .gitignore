@@ -1,3 +1,4 @@
 /xray-bin/**
 /state.toml
+/config.toml
 /*.zip
