@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -349,17 +350,49 @@ def xray_version_line() -> str:
     return lines[0] if lines else ""
 
 
-def http_get_bytes(url: str, timeout_s: float = 60.0) -> bytes:
-    """plain https download used for the xray release (always verified)."""
+def download_headers() -> dict:
+    """request headers for the plain downloads (xray release, fonts)."""
     user_agent = (
         settings.user_agent if settings is not None
         else DEFAULT_USER_AGENT
     )
-    request = urllib.request.Request(
-        url, headers={"User-Agent": user_agent}
-    )
+    return {"User-Agent": user_agent}
+
+
+def http_get_bytes(url: str, timeout_s: float = 60.0) -> bytes:
+    """plain https download used for the xray release (always verified)."""
+    request = urllib.request.Request(url, headers=download_headers())
     with urllib.request.urlopen(request, timeout=timeout_s) as response:
         return response.read()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """make urllib report a redirect instead of following it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def resolve_xray_release(asset: str) -> tuple:
+    """return (version tag, direct download url) of the latest release.
+
+    the 'latest/download' url redirects to the versioned one, which also
+    pins the archive and its digest to the same release.
+    """
+    request = urllib.request.Request(
+        XRAY_DOWNLOAD_BASE + asset,
+        headers=download_headers(),
+        method="HEAD",
+    )
+    location = ""
+    try:
+        urllib.request.build_opener(NoRedirect).open(request, timeout=30.0)
+    except urllib.error.HTTPError as error:
+        location = error.headers.get("Location", "")
+    match = re.search(r"/releases/download/([^/]+)/", location)
+    if match is None:
+        raise RuntimeError("could not find out the latest xray version")
+    return match.group(1), location
 
 
 def ensure_xray(force: bool = False) -> None:
@@ -370,16 +403,25 @@ def ensure_xray(force: bool = False) -> None:
         return
 
     asset = xray_asset_name()
-    print(f"{APP_NAME}: downloading xray ({asset}) ...")
+    system = "android" if is_android() else "linux"
+    direct_url = ""
     try:
         # the 'latest/download' redirect needs no api call (no rate limit)
-        archive = http_get_bytes(XRAY_DOWNLOAD_BASE + asset, 300.0)
+        tag, direct_url = resolve_xray_release(asset)
+        print(
+            f"{APP_NAME}: downloading xray {tag} for {system}/"
+            f"{platform.machine()} ({asset}) ..."
+        )
+        print(f"  direct link: {direct_url}")
+        if version_line:
+            print(f"  replacing the installed {version_line}")
+        archive = http_get_bytes(direct_url, 300.0)
 
         # verify the sha256 digest published with the release; an archive
         # that cannot be verified is never installed
-        digest_text = http_get_bytes(
-            XRAY_DOWNLOAD_BASE + asset + ".dgst", 30.0
-        ).decode("utf-8", "replace")
+        digest_text = http_get_bytes(direct_url + ".dgst", 30.0).decode(
+            "utf-8", "replace"
+        )
         match = re.search(r"SHA2-256=\s*([0-9a-fA-F]{64})", digest_text)
         if match is None:
             raise RuntimeError("the release has no sha256 digest")
@@ -401,10 +443,12 @@ def ensure_xray(force: bool = False) -> None:
         os.chmod(XRAY_PATH, 0o755)
     except Exception as error:  # network, parsing or filesystem problems
         print(f"{APP_NAME}: could not download xray: {error}")
+        link = direct_url or "https://github.com/XTLS/Xray-core/releases"
         print(
-            "  download the zip for your system manually from\n"
-            "  https://github.com/XTLS/Xray-core/releases and extract the\n"
-            f"  'xray' binary and the .dat files into {XRAY_DIR}"
+            f"  download the zip for your system manually from\n"
+            f"  {link}\n"
+            f"  and extract the 'xray' binary and the .dat files into\n"
+            f"  {XRAY_DIR}"
         )
         sys.exit(1)
 
