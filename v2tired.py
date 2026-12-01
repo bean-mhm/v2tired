@@ -5111,8 +5111,8 @@ function selection_menu_items() {
         {action: "copy-selected", icon: "copy",
             label: "copy selected share links"},
         {action: all_pinned ? "unpin-selected" : "pin-selected",
-            icon: all_pinned ? "pin_on" : "pin",
-            label: all_pinned ? "unpin" : "pin"},
+            icon: all_pinned ? "pin_on" : "pin selected",
+            label: all_pinned ? "unpin selected" : "pin selected"},
         {action: "remove-selected", icon: "trash", label: "remove selected"},
         {action: "block-selected", icon: "block", label: "block selected"}
     ];
@@ -5509,7 +5509,7 @@ function row_html(config) {
         btn("activate", active ? "toggle_on" : "toggle_off",
             active ? "active" : "set as active", active ? "on" : "") +
         btn("pin", pinned ? "pin_on" : "pin",
-            pinned ? "unpin from top" : "pin to top",
+            pinned ? "unpin" : "pin",
         pinned ? "on" : "") +
         btn("remove", "trash", "remove") +
         btn("block", "block", "block: remove & never add") +
