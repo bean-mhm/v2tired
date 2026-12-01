@@ -3151,10 +3151,10 @@ def recheck_active() -> None:
                 started = False
             if started:
                 LOG.info(
-                    "selected active config '%s' during refresh", best.name
+                    "now active (selected as a stopgap during refresh): '%s'", best.name
                 )
                 push_alert(
-                    "info", f"selected active config: {best.name}"
+                    "info", f"now active: {best.name}"
                 )
             else:
                 deactivate_config()
@@ -3183,8 +3183,8 @@ def recheck_active() -> None:
                 except KeyError:
                     started = False
                 if started:
-                    LOG.info("selected active config '%s'", best.name)
-                    push_alert("info", f"selected active config: {best.name}")
+                    LOG.info("now active: '%s'", best.name)
+                    push_alert("info", f"now active: {best.name}")
                     return
                 deactivate_config()
                 LOG.warning(
