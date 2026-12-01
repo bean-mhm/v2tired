@@ -3634,7 +3634,7 @@ def recheck_active() -> None:
             if started:
                 with STATE_LOCK:
                     prune_failed_configs(cfg)
-                LOG.info("switched the active config to '%s'", best.name)
+                LOG.info("now active: '%s'", best.name)
                 push_alert(
                     "info", f"active config failed, switched to {best.name}"
                 )
