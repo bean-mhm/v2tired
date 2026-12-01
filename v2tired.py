@@ -4591,7 +4591,7 @@ INDEX_HEAD: str = r"""<!doctype html>
     tr.active.selected td { background: var(--pop); }
     td.muted > span { opacity: 0.65; }
     th.act-col, td.act-col { position: sticky; right: 0; z-index: 1;
-      box-shadow: inset 2px 0 0 var(--shadow-ink); }
+      box-shadow: inset 2px 0 0 var(--ink); }
     td.act-col { background: var(--card); }
     col.w-name { width: auto; }
     col.w-select { width: 42px; }
