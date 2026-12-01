@@ -1,3 +1,5 @@
+**I disclose if any of my projects are vibe-coded, and this is one of them.**
+
 # v2tired
 
 v2tired is a single-file Python tool for Linux and Termux that keeps a SOCKS
