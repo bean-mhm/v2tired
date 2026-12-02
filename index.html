@@ -1,0 +1,2885 @@
+<!doctype html>
+<html lang="en" data-palette="flamingo">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>v2tired</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <style>
+    @font-face {
+      font-family: "Lato"; font-weight: 400; font-style: normal;
+      font-display: swap; src: url("/fonts/Lato/Lato-Regular.ttf");
+    }
+    @font-face {
+      font-family: "Lato"; font-weight: 700; font-style: normal;
+      font-display: swap; src: url("/fonts/Lato/Lato-Bold.ttf");
+    }
+    @font-face {
+      font-family: "Space Mono"; font-weight: 400; font-style: normal;
+      font-display: swap;
+      src: url("/fonts/SpaceMono/SpaceMono-Regular.ttf");
+    }
+    @font-face {
+      font-family: "Space Mono"; font-weight: 700; font-style: normal;
+      font-display: swap; src: url("/fonts/SpaceMono/SpaceMono-Bold.ttf");
+    }
+    :root {
+      --sans: "Lato", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --mono: "Space Mono", ui-monospace, Menlo, Consolas, monospace;
+      /* flamingo: light blue (primary) and light pink */
+      --paper: #ffe0ec; --card: #fff6fa; --ink: #2a2140; --pop: #a8d8ff;
+      --on-pop: #2a2140; --tint: #ffc6dc; --pop2: #1d5ea8; --mute: #7a6a8a;
+      --veil: rgba(42, 33, 64, 0.55); --focus: #1d5ea8;
+      --shadow-ink: var(--ink);
+      --bd: 3px; --shadow: 3px 3px 0 var(--shadow-ink);
+    }
+    [data-palette="penguin"] {
+      --paper: #e6edf3; --card: #f8fafc; --ink: #10151c; --pop: #d96a0b;
+      --on-pop: #ffffff; --tint: #cbd6e0; --pop2: #a85d00; --mute: #5a6775;
+      --veil: rgba(16, 21, 28, 0.55); --focus: #d96a0b;
+    }
+    [data-palette="chicken"] {
+      --paper: #ffeecb; --card: #fffaf0; --ink: #2b1240; --pop: #ff6a3d;
+      --on-pop: #fffaf0; --tint: #ffd9a0; --pop2: #b02e0c; --mute: #75607f;
+      --veil: rgba(43, 18, 64, 0.55); --focus: #ff6a3d;
+    }
+    [data-palette="panda"] {
+      --paper: #efefef; --card: #ffffff; --ink: #141414; --pop: #555555;
+      --on-pop: #ffffff; --tint: #d6d6d6; --pop2: #333333; --mute: #707070;
+      --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
+    }
+    [data-palette="raven"] {
+      --paper: #000000; --card: #10141d; --ink: #e2e8f0; --pop: #2646eb;
+      --on-pop: #ffffff; --tint: #14213b; --pop2: #5b82ff; --mute: #9aa8bb;
+      --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
+      --shadow-ink: #303030;
+    }
+    * { box-sizing: border-box; border-radius: 0; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0; background: var(--paper); color: var(--ink);
+      font: 15px/1.4 var(--sans);
+    }
+    [hidden] { display: none !important; }
+    h1, h2 { margin: 0; font-weight: 700; }
+    h1 { font-size: 22px; }
+    h2 { font-size: 16px; }
+    ::selection { background: var(--pop); color: var(--on-pop); }
+
+    /* buttons */
+    .btn {
+      font: inherit; font-weight: 700; color: var(--ink);
+      background: var(--card); border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow); padding: 4px 12px; min-height: 40px;
+      display: inline-flex; align-items: center; justify-content: center;
+      gap: 8px; cursor: pointer; user-select: none;
+      -webkit-user-select: none; -webkit-touch-callout: none;
+      touch-action: manipulation;
+    }
+    .btn:hover { background: var(--tint); transform: translate(-1px, -1px);
+      box-shadow: 4px 4px 0 var(--shadow-ink); }
+    .btn:active { background: var(--pop); color: var(--on-pop);
+      transform: translate(3px, 3px); box-shadow: 0 0 0 var(--shadow-ink); }
+    .btn:focus-visible, summary:focus-visible, .logo:focus-visible {
+      outline: 3px solid var(--pop2); outline-offset: 2px; }
+    .btn.icon { padding: 0; width: 40px; }
+    .btn.on { background: var(--pop); color: var(--on-pop); }
+    .btn.wide { width: 100%; }
+    .ic { width: 20px; height: 20px; fill: none; stroke: currentColor;
+      stroke-width: 2.4; stroke-linecap: square; stroke-linejoin: miter;
+      flex: none; }
+
+    /* toolbar */
+    #bar {
+      position: sticky; top: 0; z-index: 20; display: flex;
+      align-items: center; justify-content: space-between;
+      padding: 10px 16px; background: var(--pop); color: var(--on-pop);
+      border-bottom: var(--bd) solid var(--ink);
+    }
+    .logo {
+      font: inherit; font-family: var(--sans); font-size: 26px;
+      font-weight: 700; letter-spacing: -1px; color: inherit;
+      background: none; border: 0; padding: 0; cursor: pointer;
+      user-select: none; -webkit-user-select: none;
+    }
+    .logo:hover { text-decoration: underline; text-decoration-thickness: 3px; }
+    .logo:active { transform: translateY(2px); }
+    .bar-actions { display: flex; gap: 12px; }
+    #searchbar {
+      display: flex; gap: 12px; padding: 12px 16px; background: var(--tint);
+      border-bottom: var(--bd) solid var(--ink);
+    }
+    input[type=text], input[type=password] {
+      font: inherit; flex: 1; min-width: 0; padding: 8px 10px;
+      background: var(--card); color: var(--ink);
+      border: var(--bd) solid var(--ink);
+    }
+    input:focus, textarea:focus { outline: none; }
+    input[type=text]:focus, input[type=password]:focus,
+    textarea.mono:focus { border-color: var(--focus); }
+    #strip {
+      display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 10px 16px;
+      font-weight: 700; border-bottom: var(--bd) solid var(--ink);
+      background: var(--card);
+    }
+    #strip .grow { flex: 1; }
+    .strip-link {
+      font: inherit; font-weight: 700; color: inherit; background: none;
+      border: 0; padding: 0; cursor: pointer; text-align: left;
+      text-decoration: underline dotted; text-underline-offset: 3px;
+      -webkit-touch-callout: none; user-select: none;
+      -webkit-user-select: none;
+    }
+    .strip-link:hover { background: var(--tint); }
+    .strip-link:active { background: var(--pop); color: var(--on-pop); }
+    #progress { height: 6px; background: var(--ink); }
+    #progress i { display: block; height: 100%; background: var(--pop); }
+    main { max-width: 1040px; margin: 0 auto; padding: 18px 16px 80px; }
+
+    /* config table */
+    .table-wrap { background: var(--card); border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow); overflow-x: auto; }
+    table { width: 100%; border-collapse: separate; border-spacing: 0;
+      table-layout: fixed; }
+    th {
+      text-align: left; padding: 10px 12px; background: var(--ink);
+      color: var(--paper); cursor: pointer; user-select: none;
+      white-space: nowrap;
+    }
+    th.plain { cursor: default; }
+    th .ic { width: 12px; height: 12px; margin-left: 6px; fill: currentColor;
+      stroke: none; }
+    td { padding: 8px 12px; border-bottom: 2px solid var(--ink);
+      vertical-align: middle; }
+    td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .name-cell { display: flex; align-items: flex-start; gap: 7px;
+      min-width: 0; }
+    .name-cell .clamp { flex: 1; min-width: 0; }
+    .pinned-mark { display: inline-flex; flex: 0 0 auto;
+      color: currentColor; }
+    .pinned-mark .ic { width: 16px; height: 16px; }
+    .clamp { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box;
+      -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    tr.active td { background: var(--pop); color: var(--on-pop); }
+    tr.selected td { background: var(--tint); }
+    tr.active.selected td { background: var(--pop); }
+    td.muted > span { opacity: 0.65; }
+    th.act-col, td.act-col { position: sticky; right: 0; z-index: 1;
+      box-shadow: inset 2px 0 0 var(--ink); }
+    td.act-col { background: var(--card); }
+    col.w-name { width: auto; }
+    col.w-select { width: 42px; }
+    col.w-score { width: 84px; } col.w-time { width: 104px; }
+    col.w-speed { width: 112px; } col.w-act { width: 282px; }
+    col.w-lact { width: 170px; }
+    .narrow-only { display: none; }
+    .acts { display: inline-flex; gap: 8px; justify-content: flex-end; }
+    .act-cell { display: flex; gap: 8px; justify-content: flex-end; }
+    .select-col { width: 42px; text-align: center; }
+    .nb-check {
+      appearance: none; -webkit-appearance: none;
+      display: inline-grid; place-content: center;
+      width: 22px; height: 22px; margin: 0; padding: 0;
+      background: var(--card); color: var(--on-pop);
+      border: var(--bd) solid var(--ink);
+      box-shadow: 2px 2px 0 var(--shadow-ink);
+      cursor: pointer; vertical-align: middle;
+    }
+    .nb-check::after {
+      content: ""; width: 6px; height: 11px;
+      border: solid currentColor; border-width: 0 3px 3px 0;
+      transform: rotate(45deg) scale(0); opacity: 0;
+    }
+    .nb-check:checked { background: var(--pop); color: var(--on-pop); }
+    .nb-check:checked::after {
+      transform: rotate(45deg); opacity: 1; margin-top: -2px;
+    }
+    .nb-check:indeterminate { background: var(--tint); color: var(--ink); }
+    .nb-check:indeterminate::after {
+      width: 11px; height: 3px; border: 0; background: currentColor;
+      transform: none; opacity: 1; margin: 0;
+    }
+    .nb-check:hover { transform: translate(-1px, -1px);
+      box-shadow: 3px 3px 0 var(--shadow-ink); }
+    .nb-check:active { transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--shadow-ink); }
+    .nb-check:focus-visible {
+      outline: 3px solid var(--pop2); outline-offset: 2px;
+    }
+    th .nb-check { box-shadow: 2px 2px 0 var(--pop2); }
+    th .nb-check:hover { box-shadow: 3px 3px 0 var(--pop2); }
+    th .nb-check:active { box-shadow: 0 0 0 var(--pop2); }
+    .selection-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin-bottom: 12px; padding: 8px 10px; background: var(--card);
+      border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
+    }
+    .selection-bar .grow { flex: 1; }
+    .acts .btn, .row-more { min-height: 34px; width: 34px; padding: 0;
+      border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
+    .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--shadow-ink); }
+    .empty { padding: 28px 16px; text-align: center; font-weight: 700; }
+    .more { margin-top: 18px; display: flex; justify-content: center; }
+
+    /* menus, tooltips, toasts, dialogs */
+    .menu {
+      position: fixed; z-index: 60; background: var(--card);
+      border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
+      min-width: 230px; max-width: calc(100vw - 16px);
+    }
+    .menu button {
+      display: flex; width: 100%; align-items: center; gap: 10px;
+      padding: 11px 12px; font: inherit; font-weight: 700; color: var(--ink);
+      background: none; border: 0; border-bottom: 2px solid var(--ink);
+      text-align: left; cursor: pointer;
+    }
+    .menu button:last-child { border-bottom: 0; }
+    .menu button:hover { background: var(--pop); color: var(--on-pop); }
+    .menu button:active { background: var(--ink); color: var(--paper); }
+    #tip {
+      position: fixed; z-index: 100; pointer-events: none; font-size: 13px;
+      font-weight: 700; padding: 4px 8px; background: var(--ink);
+      color: var(--paper); max-width: 260px;
+    }
+    #toasts { position: fixed; z-index: 90; left: 0; right: 0; bottom: 16px;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      pointer-events: none; padding: 0 12px; }
+    .toast {
+      pointer-events: auto; display: flex; align-items: center; gap: 12px;
+      background: var(--card); border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow); padding: 8px 8px 8px 14px; font-weight: 700;
+      max-width: 560px;
+    }
+    .toast.bad { background: var(--pop); color: var(--on-pop); }
+    .toast .btn { color: var(--ink); }
+    .overlay { position: fixed; inset: 0; z-index: 70; background: var(--veil);
+      display: flex; align-items: center; justify-content: center;
+      padding: 14px; }
+    .sheet { background: var(--card); border: var(--bd) solid var(--ink);
+      box-shadow: 5px 5px 0 var(--shadow-ink); width: 100%; max-width: 760px;
+      max-height: 100%; display: flex; flex-direction: column; }
+    .sheet-head { display: flex; align-items: center; gap: 12px;
+      justify-content: space-between; padding: 10px 12px;
+      border-bottom: var(--bd) solid var(--ink); background: var(--pop);
+      color: var(--on-pop); }
+    .sheet-head .btn { color: var(--ink); }
+    .sheet-body { padding: 14px; overflow: auto; display: flex;
+      flex-direction: column; gap: 14px; }
+    .sheet.tall { height: 100%; max-width: 1000px; }
+    pre.logs { margin: 0; padding: 12px; overflow: auto; flex: 1;
+      font: 12.5px/1.5 var(--mono); white-space: pre; }
+    pre.logs .log-warning { color: chocolate; font-weight: 700; }
+    pre.logs .log-error { color: crimson; font-weight: 700; }
+    [data-palette="raven"] pre.logs .log-warning { color: darkorange; }
+    [data-palette="raven"] pre.logs .log-error { color: indianred; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+
+    /* settings */
+    .page-head { display: flex; align-items: center; gap: 14px;
+      margin-bottom: 18px; }
+    .card { background: var(--card); border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow); padding: 14px; margin: 0 0 22px; }
+    .card-head { display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .card-tools { display: flex; gap: 10px; }
+    .hint { color: var(--mute); font-size: 13px; margin: 0 0 10px; }
+    .error { margin-top: 12px; padding: 10px 12px; background: var(--pop);
+      color: var(--on-pop); border: var(--bd) solid var(--ink);
+      font-weight: 700; overflow-wrap: anywhere; }
+    .swatches { display: flex; gap: 12px; flex-wrap: wrap; }
+    .swatch { gap: 10px; }
+    .swatch i { width: 18px; height: 22px; border: 2px solid var(--ink);
+      display: inline-block; }
+    .swatch i + i { margin-left: -10px; }
+    summary { cursor: pointer; font-weight: 700; padding: 2px 0; }
+    .blocked-row { display: flex; align-items: center; gap: 12px;
+      justify-content: space-between; padding: 8px 0;
+      border-bottom: 2px solid var(--ink); }
+    .blocked-row span { overflow-wrap: anywhere; min-width: 0; }
+    .local-search { margin-bottom: 12px; display: flex; gap: 12px; }
+    input[type=text].bad, input[type=text].bad:focus {
+      border-color: var(--pop); }
+    textarea.mono, .editor textarea, .editor pre {
+      font: 13px/1.5 var(--mono); tab-size: 2; letter-spacing: 0;
+      padding: 10px; margin: 0; white-space: pre; border: 0;
+    }
+    textarea.mono { width: 100%; min-height: 150px; resize: vertical;
+      background: var(--card); color: var(--ink);
+      border: var(--bd) solid var(--ink); white-space: pre; }
+    .editor { position: relative; border: var(--bd) solid var(--ink);
+      background: var(--card); height: 360px; overflow: hidden; }
+    .editor:focus-within { border-color: var(--focus); }
+    .editor pre, .editor textarea { position: absolute; inset: 0;
+      width: 100%; height: 100%; overflow: auto; }
+    .editor pre { pointer-events: none; overflow: hidden; color: var(--ink); }
+    .editor textarea { background: transparent; color: transparent;
+      caret-color: var(--ink); resize: none; }
+    .tk-c { color: var(--mute); }
+    .tk-s { color: var(--pop2); }
+    .tk-n { color: var(--pop2); font-weight: 700; }
+    .tk-k { font-weight: 700; }
+    .tk-h { background: var(--pop); color: var(--on-pop); font-weight: 700; }
+
+    /* markdown (README.md page) */
+    .md { overflow-wrap: anywhere; }
+    .md > :first-child { margin-top: 0; }
+    .md > :last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+      margin: 1.5em 0 0.6em; line-height: 1.25; scroll-margin-top: 76px; }
+    .md h1 { font-size: 26px; padding-bottom: 6px;
+      border-bottom: var(--bd) solid var(--ink); }
+    .md h2 { font-size: 21px; padding-bottom: 4px;
+      border-bottom: 2px solid var(--ink); }
+    .md h3 { font-size: 18px; } .md h4 { font-size: 16px; }
+    .md h5, .md h6 { font-size: 14px; }
+    .md p, .md ul, .md ol, .md pre, .md blockquote, .md .table-wrap,
+    .md .md-alert { margin: 0 0 14px; }
+    .md ul, .md ol { padding-left: 26px; }
+    .md li > ul, .md li > ol { margin: 4px 0 0; }
+    .md li + li { margin-top: 4px; }
+    .md li.task { list-style: none; margin-left: -26px; }
+    .md li.task .nb-check { width: 20px; height: 20px; margin-right: 8px;
+      pointer-events: none; }
+    .md a { color: var(--pop2); font-weight: 700;
+      text-underline-offset: 3px; }
+    .md a:hover { background: var(--tint); }
+    .md code { font: 0.9em var(--mono); background: var(--tint);
+      padding: 1px 5px; }
+    .md pre { background: var(--paper); border: 2px solid var(--ink);
+      padding: 12px; overflow-x: auto; }
+    .md pre code { font: 13px/1.5 var(--mono); background: none; padding: 0;
+      overflow-wrap: normal; white-space: pre; }
+    .md blockquote { padding: 4px 14px; border-left: 6px solid var(--pop);
+      background: var(--paper); }
+    .md blockquote > :first-child, .md .md-alert > :nth-child(2) {
+      margin-top: 0; }
+    .md blockquote > :last-child, .md .md-alert > :last-child {
+      margin-bottom: 0; }
+    .md .md-alert { padding: 8px 14px; border: 2px solid var(--ink);
+      border-left: 8px solid var(--alert, var(--pop2));
+      background: var(--paper); }
+    .md .md-alert-title { margin: 0 0 6px; font-weight: 700;
+      text-transform: uppercase; font-size: 13px; letter-spacing: 0.5px;
+      color: var(--alert, var(--pop2)); }
+    .md .md-warning { --alert: chocolate; }
+    .md .md-caution { --alert: crimson; }
+    [data-palette="raven"] .md .md-warning { --alert: darkorange; }
+    [data-palette="raven"] .md .md-caution { --alert: indianred; }
+    .md hr { border: 0; border-top: var(--bd) solid var(--ink);
+      margin: 22px 0; }
+    .md img { max-width: 100%; height: auto; }
+    .md table { table-layout: auto; width: max-content; min-width: 100%; }
+    .md th { cursor: default; white-space: normal; }
+    .md tbody tr:last-child td { border-bottom: 0; }
+
+    /* narrow screens */
+    @media (max-width: 760px) {
+      .acts { display: none; }
+      col.w-name { width: 150px; }
+      col.w-act { width: 56px; } col.w-score { width: 70px; }
+      col.w-lact { width: 56px; } .narrow-only { display: inline-flex; }
+      col.w-time { width: 90px; } col.w-speed { width: 96px; }
+      td, th { padding: 8px; }
+      table.main-table { min-width: 462px; }
+      table.main-table.selecting { min-width: 504px; }
+    }
+    @media (max-width: 560px) {
+      .wide-only { display: none !important; }
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none; } }
+  </style>
+</head>
+<body>
+<script>
+
+"use strict";
+
+// inline icons (square caps, no rounded corners)
+const ICONS = {
+    copy: '<rect x="8" y="8" width="13" height="13"/><path d="M4 16V4h12"/>',
+    toggle_off: '<rect x="2" y="7" width="20" height="10"/>' +
+        '<rect x="5" y="10" width="5" height="4" fill="currentColor"/>',
+    toggle_on: '<rect x="2" y="7" width="20" height="10"/>' +
+        '<rect x="14" y="10" width="5" height="4" fill="currentColor"/>',
+    pin: '<path d="M8 3h8l-1 7 4 4H5l4-4z"/><path d="M12 14v7"/>',
+    pin_on: '<path d="M8 3h8l-1 7 4 4H5l4-4z" fill="currentColor"/>' +
+        '<path d="M12 14v7"/>',
+    trash: '<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
+    block: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
+    search: '<circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/>',
+    dots: '<rect x="10" y="3" width="4" height="4" fill="currentColor"/>' +
+        '<rect x="10" y="10" width="4" height="4" fill="currentColor"/>' +
+        '<rect x="10" y="17" width="4" height="4" fill="currentColor"/>',
+    refresh: '<path d="M20 12a8 8 0 1 1-3-6.2M20 4v5h-5"/>',
+    sweep: '<path d="M20 12a8 8 0 1 1-3-6.2M20 4v5h-5"/>' +
+        '<path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
+    bolt: '<path d="M13 2L5 14h6l-1 8 8-12h-6z"/>',
+    sliders: '<path d="M4 7h16M4 17h16"/>' +
+        '<rect x="14" y="4" width="4" height="6" fill="currentColor"/>' +
+        '<rect x="6" y="14" width="4" height="6" fill="currentColor"/>',
+    save: '<path d="M4 4h13l3 3v13H4z"/><path d="M8 4v6h8V4M8 20v-6h8v6"/>',
+    x: '<path d="M5 5l14 14M19 5L5 19"/>',
+    terminal: '<rect x="3" y="4" width="18" height="16"/>' +
+        '<path d="M7 9l3 3-3 3M12 16h5"/>',
+    undo: '<path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/>',
+    power: '<path d="M12 3v9M6.5 7a8 8 0 1 0 11 0"/>',
+    back: '<path d="M15 5l-7 7 7 7"/>',
+    up: '<path d="M6 15l6-7 6 7z"/>',
+    down: '<path d="M6 9l6 7 6-7z"/>',
+    check: '<path d="M4 12l5 5 11-11"/>',
+    select: '<rect x="3" y="3" width="18" height="18"/>' +
+        '<path d="M7 12l3 3 7-8"/>',
+    plus: '<path d="M12 4v16M4 12h16"/>',
+    doc: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'
+};
+
+const LOCAL_START_LIMIT = 3;
+
+const S = {
+    rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
+    query: "", regex: false, regex_hit: null, regex_seq: 0,
+    regex_timer: null, search_open: false, view: "table", limit: 100,
+    seen_alert: null, boot_id: null, offset_s: 0, polling: false,
+    menu_anchor: null,
+    log_after: 0, log_timer: null, log_selecting: false, offline: false,
+    log_session: 0, log_loading: false,
+    local: {
+        rows: [], query: "", regex: false, regex_hit: null,
+        regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT,
+        selected: new Set(), selecting: false
+    },
+    table_html: null, selected: new Set(), selecting: false
+};
+
+const $ = (selector) => document.querySelector(selector);
+
+// the two lists with a selection mode: the configs of the home page and the
+// local configs of the settings. both keep their selection in state.selected
+// and state.selecting, and share the selection code below. buttons and menu
+// items carry data-scope to say which list they belong to.
+const SCOPES = {
+    main: {
+        name: "main", state: S, items: () => S.configs,
+        rows: () => visible_configs(), render: () => render_table(),
+        check_api: "check", remove_api: "remove", remove_note: "",
+        reload: () => {}
+    },
+    local: {
+        name: "local", state: S.local, items: () => S.local.rows,
+        rows: () => visible_local(), render: () => render_local(),
+        check_api: "local/check", remove_api: "local/remove",
+        remove_note: " from local-configs.txt", reload: () => load_local()
+    }
+};
+
+function scope_of(element) {
+    return SCOPES[element.dataset.scope] || SCOPES.main;
+}
+
+function esc(text) {
+    const map = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+        "'": "&#39;"};
+    return String(text).replace(/[&<>"']/g, (ch) => map[ch]);
+}
+
+function icon(name) {
+    return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">' +
+        ICONS[name] + "</svg>";
+}
+
+function btn(action, icon_name, tip, cls, attrs) {
+    return '<button class="btn ' + (cls || "") + '" data-action="' + action +
+        '" data-tip="' + esc(tip) + '" aria-label="' + esc(tip) + '" ' +
+        (attrs || "") + ">" + icon(icon_name) + "</button>";
+}
+
+// api helper: json in, json out, login screen on 401
+const API_GET_TIMEOUT_MS = 15000;
+
+async function api(path, body) {
+    const options = body === undefined ? {} : {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body)
+    };
+
+    // a stalled read must not block the polling loops that wait for it
+    let timer = null;
+    if (body === undefined) {
+        const abort = new AbortController();
+        options.signal = abort.signal;
+        timer = setTimeout(() => abort.abort(), API_GET_TIMEOUT_MS);
+    }
+    try {
+        const response = await fetch("/api/" + path, options);
+        if (response.status === 401) {
+            show_login();
+            throw new Error("auth");
+        }
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || "request failed");
+        }
+        return data;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function act(path, body, done_text) {
+    try {
+        const data = await api(path, body);
+        if (done_text) {
+            toast(done_text);
+        }
+        poll();
+        return data;
+    } catch (error) {
+        if (error.message !== "auth") {
+            toast(error.message, {bad: true});
+        }
+        return null;
+    }
+}
+
+// toasts
+function toast(text, options) {
+    const opts = options || {};
+    const box = document.createElement("div");
+    box.className = "toast" + (opts.bad ? " bad" : "");
+    box.innerHTML = "<span>" + esc(text) + "</span>";
+    if (opts.action) {
+        const action = document.createElement("button");
+        action.className = "btn";
+        action.textContent = opts.label;
+        action.onclick = () => {
+            box.remove();
+            opts.action();
+        };
+        box.appendChild(action);
+    }
+    const close = document.createElement("button");
+    close.className = "btn icon";
+    close.innerHTML = icon("x");
+    close.setAttribute("data-tip", "dismiss");
+    close.onclick = () => box.remove();
+    box.appendChild(close);
+    $("#toasts").appendChild(box);
+    setTimeout(() => box.remove(), opts.action ? 12000 : 5000);
+}
+
+function handle_alerts(alerts, boot_id) {
+    // a new boot id means v2tired restarted and its alert ids start over,
+    // so whatever it queued since is new to this page
+    if (S.boot_id !== null && boot_id !== S.boot_id) {
+        S.seen_alert = 0;
+    }
+    S.boot_id = boot_id;
+    const newest = alerts.length ? alerts[alerts.length - 1].id : 0;
+    if (S.seen_alert === null) {
+        S.seen_alert = newest;
+        return;
+    }
+    for (const item of alerts) {
+        if (item.id <= S.seen_alert) {
+            continue;
+        }
+        if (item.kind === "xray_failed") {
+            toast(item.text, {bad: true, action: show_logs,
+                label: "show logs"});
+        } else if (item.kind === "info") {
+            toast(item.text);
+        } else {
+            toast(item.text, {bad: true});
+        }
+    }
+    S.seen_alert = newest;
+}
+
+// clipboard (the async api needs https, so keep a fallback)
+async function copy_text(text) {
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (error) {
+        // fall through to the legacy path
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+        ok = document.execCommand("copy");
+    } catch (error) {
+        ok = false;
+    }
+    area.remove();
+    return ok;
+}
+
+// tooltips: hover on desktop, press and hold on touch screens
+let press_timer = null;
+let long_pressed = false;
+
+function show_tip(target) {
+    const tip = $("#tip");
+    tip.textContent = target.dataset.tip;
+    tip.hidden = false;
+    const box = target.getBoundingClientRect();
+    const width = tip.offsetWidth;
+    let left = box.left + box.width / 2 - width / 2;
+    left = Math.max(6, Math.min(left, window.innerWidth - width - 6));
+    let top = box.top - tip.offsetHeight - 8;
+    if (top < 6) {
+        top = box.bottom + 8;
+    }
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+}
+
+function hide_tip() {
+    $("#tip").hidden = true;
+}
+
+document.addEventListener("pointerover", (event) => {
+    const target = event.target.closest("[data-tip]");
+    if (target && event.pointerType === "mouse") {
+        show_tip(target);
+    }
+});
+document.addEventListener("pointerout", (event) => {
+    if (event.pointerType === "mouse") {
+        hide_tip();
+    }
+});
+document.addEventListener("touchstart", (event) => {
+    const target = event.target.closest("[data-tip]");
+    if (!target) {
+        return;
+    }
+    long_pressed = false;
+    clearTimeout(press_timer);
+    press_timer = setTimeout(() => {
+        long_pressed = true;
+        show_tip(target);
+    }, 450);
+}, {passive: true});
+function end_press() {
+    clearTimeout(press_timer);
+    if (long_pressed) {
+        setTimeout(hide_tip, 1400);
+    }
+}
+document.addEventListener("touchend", end_press);
+document.addEventListener("touchcancel", () => {
+    clearTimeout(press_timer);
+    hide_tip();
+});
+document.addEventListener("touchmove", () => clearTimeout(press_timer),
+    {passive: true});
+document.addEventListener("contextmenu", (event) => {
+    if (event.target.closest("[data-tip]")) {
+        event.preventDefault();
+    }
+});
+
+// popup menus (icon and text items)
+function close_menu() {
+    const menu = $("#menu");
+    if (menu) {
+        menu.remove();
+    }
+    S.menu_anchor = null;
+}
+
+function open_menu(anchor, items) {
+    close_menu();
+    const menu = document.createElement("div");
+    menu.className = "menu";
+    menu.id = "menu";
+    menu.innerHTML = items.map((item) => {
+        return '<button data-action="' + item.action + '" data-key="' +
+            esc(item.key || "") + '" data-name="' + esc(item.name || "") +
+            '" data-label="' + esc(item.id || "") + '" data-scope="' +
+            esc(item.scope || "") + '">' +
+            icon(item.icon) + "<span>" + esc(item.label) + "</span></button>";
+    }).join("");
+    document.body.appendChild(menu);
+    const box = anchor.getBoundingClientRect();
+    let left = box.right - menu.offsetWidth;
+    const limit = window.innerWidth - menu.offsetWidth - 8;
+    left = Math.max(8, Math.min(left, limit));
+    let top = box.bottom + 8;
+    if (top + menu.offsetHeight > window.innerHeight - 8) {
+        top = Math.max(8, box.top - menu.offsetHeight - 8);
+    }
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    S.menu_anchor = anchor;
+}
+
+function fmt_clock(total) {
+    const pad = (value) => String(value).padStart(2, "0");
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    return (hours > 0 ? pad(hours) + ":" : "") + pad(minutes) + ":" +
+        pad(seconds);
+}
+
+function refresh_label() {
+    const status = S.status;
+    if (!status) {
+        return "refresh";
+    }
+    if (status.refreshing) {
+        const progress = status.total ?
+            " " + status.done + "/" + status.total : "";
+        return "refreshing: " + status.phase + progress;
+    }
+    if (!status.last_refresh_ts) {
+        return "refresh";
+    }
+    const now = Date.now() / 1000 + S.offset_s;
+    const ago = Math.floor((now - status.last_refresh_ts) / 60);
+    const left = Math.max(0, Math.round(status.next_refresh_ts - now));
+    return "refresh (" + ago + " m ago, next: " + fmt_clock(left) + ")";
+}
+
+function main_menu_items() {
+    const items = [];
+    if (window.matchMedia("(max-width: 560px)").matches) {
+        items.push({action: "toggle-search", icon: "search",
+            label: "search"});
+    }
+    items.push({action: "refresh", icon: "refresh", id: "refresh",
+        label: refresh_label()});
+    items.push({action: "clear-refresh", icon: "sweep",
+        label: "clear and refresh"});
+    items.push({action: "clear-failing", icon: "trash",
+        label: "clear failing configs"});
+    items.push({action: "select-configs", icon: "select",
+        label: S.selecting ? "cancel selection" : "select configs"});
+    items.push({action: "make-local-working", icon: "check",
+        label: "make working configs local"});
+    items.push({action: "make-local-all", icon: "save",
+        label: "make all configs local"});
+    const on = S.status && S.status.auto_select;
+    items.push({action: "auto-select", icon: "bolt",
+        label: "auto select highest score: " + (on ? "on" : "off")});
+    items.push({action: "show-logs", icon: "terminal",
+        label: "show logs"});
+    items.push({action: "show-readme", icon: "doc",
+        label: "show README.md"});
+    items.push({action: "settings", icon: "sliders", label: "settings"});
+    items.push({action: "quit", icon: "power", label: "shutdown"});
+    return items;
+}
+
+function selection_menu_items(scope) {
+    const items = [
+        {action: "check-selected", icon: "check", label: "check selected"},
+        {action: "check-speed-selected", icon: "bolt",
+            label: "check + speed test selected"},
+        {action: "copy-selected", icon: "copy",
+            label: "copy selected share links"}
+    ];
+
+    // pinning and blocking belong to the config list, not to the file
+    const main = scope === SCOPES.main;
+    const selected = selected_items(scope);
+    const all_pinned = selected.length > 0 &&
+        selected.every((item) => item.pinned);
+    if (main) {
+        items.push({action: all_pinned ? "unpin-selected" : "pin-selected",
+            icon: all_pinned ? "pin_on" : "pin",
+            label: all_pinned ? "unpin selected" : "pin selected"});
+    }
+    items.push({action: "remove-selected", icon: "trash",
+        label: "remove selected"});
+    if (main) {
+        items.push({action: "block-selected", icon: "block",
+            label: "block selected"});
+    }
+    return items.map((item) => Object.assign(item, {scope: scope.name}));
+}
+
+function row_menu_items(key) {
+    const config = S.configs.find((item) => item.key === key);
+    const pinned = config && config.pinned;
+    const narrow = window.matchMedia("(max-width: 760px)").matches;
+    const checks = [
+        {action: "check", icon: "check", key: key, label: "check"},
+        {action: "check-speed", icon: "bolt", key: key,
+            label: "check + speed test"}
+    ];
+    if (!narrow) {
+        return checks;
+    }
+    return [
+        {action: "copy", icon: "copy", key: key, label: "copy share link"},
+        {action: "activate", icon: "toggle_on", key: key,
+            label: "set as active"},
+        {action: "pin", icon: pinned ? "pin_on" : "pin", key: key,
+            label: pinned ? "unpin" : "pin"}
+    ].concat(checks, [
+        {action: "remove", icon: "trash", key: key, label: "remove"},
+        {action: "block", icon: "block", key: key,
+            label: "block (remove & never add)"}
+    ]);
+}
+
+function local_menu_items(key) {
+    return [
+        {action: "local-copy", icon: "copy", key: key,
+            label: "copy share link"},
+        {action: "local-activate", icon: "toggle_on", key: key,
+            label: "set as active"},
+        {action: "local-remove", icon: "trash", key: key, label: "remove"}
+    ];
+}
+
+// modal helpers
+function close_overlay() {
+    const overlay = $("#overlay");
+    if (overlay) {
+        overlay.remove();
+    }
+    if (S.log_timer) {
+        clearInterval(S.log_timer);
+        S.log_timer = null;
+    }
+}
+
+function open_overlay(html) {
+    close_overlay();
+    const overlay = document.createElement("div");
+    overlay.className = "overlay";
+    overlay.id = "overlay";
+    overlay.innerHTML = html;
+    document.body.appendChild(overlay);
+    return overlay;
+}
+
+function confirm_box(text, yes_label, on_yes) {
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:420px">' +
+        '<div class="sheet-head"><h2>please confirm</h2></div>' +
+        '<div class="sheet-body"><div>' + esc(text) + "</div>" +
+        '<div class="row"><button class="btn" id="confirm-yes">' +
+        esc(yes_label) + '</button><button class="btn" ' +
+        'data-action="close-overlay">cancel</button></div></div></div>');
+    overlay.querySelector("#confirm-yes").onclick = () => {
+        close_overlay();
+        on_yes();
+    };
+}
+
+function input_box(title, label, initial, ok_label, on_ok) {
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:420px">' +
+        '<div class="sheet-head"><h2>' + esc(title) + "</h2></div>" +
+        '<div class="sheet-body"><div>' + esc(label) + "</div>" +
+        '<input type="text" id="input-value" inputmode="decimal" ' +
+        'autocomplete="off" value="' + esc(initial) + '">' +
+        '<div class="row"><button class="btn" id="input-ok">' +
+        esc(ok_label) + '</button><button class="btn" ' +
+        'data-action="close-overlay">cancel</button></div></div></div>');
+    const input = overlay.querySelector("#input-value");
+    const submit = () => {
+        const value = input.value.trim();
+        if (value === "" || !Number.isFinite(Number(value))) {
+            toast("enter a number", {bad: true});
+            return;
+        }
+        close_overlay();
+        on_ok(Number(value));
+    };
+    overlay.querySelector("#input-ok").onclick = submit;
+    input.onkeydown = (event) => {
+        if (event.key === "Enter") {
+            submit();
+        }
+    };
+    input.focus();
+    input.select();
+}
+
+function show_refresh_dialog() {
+    const status = S.status;
+    const progress = status.total ?
+        " (" + status.done + "/" + status.total + ")" : "";
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:460px">' +
+        '<div class="sheet-head"><h2>refresh is running</h2></div>' +
+        '<div class="sheet-body"><div>' + esc(status.phase) + progress +
+        ". cancel it, or let it continue?</div>" +
+        '<div class="row"><button class="btn" id="cancel-refresh">' +
+        'cancel refresh</button><button class="btn" ' +
+        'data-action="close-overlay">let it continue</button></div>' +
+        "</div></div>");
+    overlay.querySelector("#cancel-refresh").onclick = async () => {
+        close_overlay();
+        const data = await act("cancel_refresh", {});
+        if (data) {
+            toast(data.ok ? "cancelling the refresh" :
+                "the refresh had already finished");
+        }
+    };
+}
+
+function show_login() {
+    if ($("#login")) {
+        return;
+    }
+    const overlay = open_overlay(
+        '<div class="sheet" id="login" style="max-width:380px">' +
+        '<div class="sheet-head"><h2>v2tired</h2></div>' +
+        '<div class="sheet-body"><div>enter the control panel password</div>' +
+        '<input type="password" id="login-pass" ' +
+        'autocomplete="current-password">' +
+        '<div id="login-error" class="error" hidden></div>' +
+        '<button class="btn" id="login-go">log in</button></div></div>');
+    const input = overlay.querySelector("#login-pass");
+    const submit = async () => {
+        try {
+            const response = await fetch("/api/login", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({password: input.value})
+            });
+            if (response.ok) {
+                close_overlay();
+                S.rev = -1;
+                poll();
+                return;
+            }
+            const error = $("#login-error");
+            error.textContent = "wrong password";
+            error.hidden = false;
+        } catch (error) {
+            toast("cannot reach the server", {bad: true});
+        }
+    };
+    overlay.querySelector("#login-go").onclick = submit;
+    input.onkeydown = (event) => {
+        if (event.key === "Enter") {
+            submit();
+        }
+    };
+    input.focus();
+}
+
+// logs
+function log_line_html(line) {
+    const match = new RegExp(
+        "^(\\d{4}-\\d{2}-\\d{2}  " +
+        "\\d{2}:\\d{2}:\\d{2} [+-]\\d{4}  )" +
+        "(WARN|ERROR)(\\s+.*)$"
+    ).exec(line);
+    if (!match) {
+        return esc(line);
+    }
+    const level = match[2] === "WARN" ? "warning" : "error";
+    return '<span class="log-' + level + '">' + esc(line) + "</span>";
+}
+
+function logs_are_selected() {
+    const pre = $("#logs");
+    if (!pre) {
+        return false;
+    }
+    if (S.log_selecting) {
+        return true;
+    }
+    const selection = window.getSelection();
+    return Boolean(selection && !selection.isCollapsed &&
+        pre.contains(selection.anchorNode));
+}
+
+async function load_logs() {
+    // one request at a time: on a slow connection overlapping requests ask
+    // for the same lines and each one would append them again
+    if (S.log_loading || logs_are_selected()) {
+        return;
+    }
+    const session = S.log_session;
+    S.log_loading = true;
+    try {
+        const data = await api("logs?after=" + S.log_after);
+        const pre = $("#logs");
+
+        // drop an answer meant for a logs window that was closed or reopened
+        if (!pre || session !== S.log_session) {
+            return;
+        }
+        if (data.last < S.log_after) {
+            // v2tired restarted and numbers its log lines from 1 again
+            pre.textContent = "";
+            S.log_after = 0;
+            return;
+        }
+        if (data.lines.length) {
+            const stick = pre.scrollHeight - pre.scrollTop -
+                pre.clientHeight < 40;
+            pre.innerHTML += data.lines.map(log_line_html).join("\n") +
+                "\n";
+            if (pre.textContent.length > 400000) {
+                pre.innerHTML = pre.textContent.slice(-300000)
+                    .split("\n").map(log_line_html).join("\n");
+            }
+            if (stick) {
+                pre.scrollTop = pre.scrollHeight;
+            }
+        }
+        S.log_after = data.last;
+    } catch (error) {
+        // the login screen handles auth errors
+    } finally {
+        // a window that was reopened meanwhile owns the flag now
+        if (session === S.log_session) {
+            S.log_loading = false;
+        }
+    }
+}
+
+function show_logs() {
+    S.log_session += 1;
+    S.log_loading = false;
+    S.log_after = 0;
+    S.log_selecting = false;
+    const overlay = open_overlay(
+        '<div class="sheet tall"><div class="sheet-head"><h2>logs</h2>' +
+        btn("close-overlay", "x", "close") + '</div>' +
+        '<pre class="logs" id="logs"></pre></div>');
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            close_overlay();
+        }
+    });
+    const pre = $("#logs");
+    pre.addEventListener("pointerdown", () => {
+        S.log_selecting = true;
+        window.addEventListener("pointerup", () => {
+            S.log_selecting = false;
+        }, {once: true});
+    });
+    load_logs();
+    S.log_timer = setInterval(load_logs, 1000);
+}
+
+// config table
+function fmt_time(config) {
+    if (!config.checked) {
+        return "N/A";
+    }
+    if (config.check_time >= 999) {
+        return "failed";
+    }
+    return Math.round(config.check_time * 1000) + " ms";
+}
+
+function speed_status(config) {
+    const check_failed = config.checked && config.check_time >= 999;
+    const speed_failed = config.speed_test_attempted &&
+        !config.speed_test_passed;
+    if (check_failed || speed_failed) {
+        return "failed";
+    }
+    if (!config.speed_test_attempted || !(config.speed > 0)) {
+        return "na";
+    }
+    return "ok";
+}
+
+function fmt_speed(config) {
+    const state = speed_status(config);
+    if (state === "failed") {
+        return "failed";
+    }
+    if (state === "na") {
+        return "N/A";
+    }
+    const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+    let value = config.speed;
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+        value /= 1024;
+        index++;
+    }
+    return value.toFixed(2) + " " + units[index];
+}
+
+function sort_value(config) {
+    if (S.sort_key === "speed") {
+        const state = speed_status(config);
+        if (state === "ok") {
+            return config.speed;
+        }
+        return state === "na" ? 0 : -1;
+    }
+    if (S.sort_key === "name") {
+        return config.name.toLowerCase();
+    }
+    if (S.sort_key === "time") {
+        return config.checked ? config.check_time : 1e9;
+    }
+    return config.score;
+}
+
+// builds the search test for a config row (name or share link). plain
+// mode is a case-insensitive substring search. regex mode is evaluated by
+// the server (api_search) with the same engine as the filters in
+// config.toml, and the rows it returned are shown. state is S or S.local.
+function make_matcher(state) {
+    const text = state.regex ? state.query : state.query.trim();
+    if (!text) {
+        return {test: () => true, error: ""};
+    }
+    if (state.regex) {
+        const hit = state.regex_hit;
+        if (!hit) {
+            return {test: () => true, error: ""};  // first answer pending
+        }
+        // while a newer answer is on its way, keep showing the last one
+        return {
+            test: (item) => !hit.error && hit.keys.has(item.key),
+            error: hit.error
+        };
+    }
+    const lowered = text.toLowerCase();
+    return {
+        test: (item) => item.name.toLowerCase().includes(lowered) ||
+            item.share_link.toLowerCase().includes(lowered),
+        error: ""
+    };
+}
+
+// asks the server which rows match the regex of state (S or S.local)
+async function run_regex(state, scope) {
+    const seq = ++state.regex_seq;
+    if (!state.regex || !state.query) {
+        state.regex_hit = null;
+        return;
+    }
+    const query = state.query;
+    let data = null;
+    try {
+        data = await api("search", {pattern: query, scope: scope});
+    } catch (error) {
+        return;
+    }
+    if (seq !== state.regex_seq) {
+        return;  // a newer search replaced this one
+    }
+    state.regex_hit = {
+        query: query, error: data.error || "", keys: new Set(data.keys || [])
+    };
+    if (scope === "local") {
+        render_local();
+    } else {
+        render_table();
+    }
+}
+
+// waits for a pause in typing before asking the server
+function schedule_regex(state, scope) {
+    clearTimeout(state.regex_timer);
+    state.regex_timer = setTimeout(() => run_regex(state, scope), 150);
+}
+
+function set_regex_button(button, enabled) {
+    button.classList.toggle("on", enabled);
+    button.setAttribute("aria-pressed", enabled ? "true" : "false");
+}
+
+function regex_button_html(action, enabled) {
+    return '<button class="btn icon' + (enabled ? " on" : "") +
+        '" data-action="' + action + '" data-tip="regex search" ' +
+        'aria-label="regex search" aria-pressed="' + enabled + '">.*' +
+        "</button>";
+}
+
+function visible_configs() {
+    const matcher = make_matcher(S);
+    const search_box = $("#search");
+    if (search_box) {
+        search_box.classList.toggle("bad", !!matcher.error);
+        search_box.title = matcher.error;
+    }
+    let rows = S.configs.filter(matcher.test);
+    const direction = S.sort_dir;
+    const active_key = S.status && S.status.active_key;
+    return rows.map((item, index) => [item, index]).sort((a, b) => {
+        const left_active = a[0].key === active_key;
+        const right_active = b[0].key === active_key;
+        if (left_active !== right_active) {
+            return left_active ? -1 : 1;
+        }
+
+        // selected configs stay on top until they get unselected
+        const left_selected = S.selected.has(a[0].key);
+        const right_selected = S.selected.has(b[0].key);
+        if (left_selected !== right_selected) {
+            return left_selected ? -1 : 1;
+        }
+        if (a[0].pinned !== b[0].pinned) {
+            return a[0].pinned ? -1 : 1;
+        }
+        const left = sort_value(a[0]);
+        const right = sort_value(b[0]);
+        if (left < right) {
+            return -direction;
+        }
+        if (left > right) {
+            return direction;
+        }
+        return a[1] - b[1];
+    }).map((pair) => pair[0]);
+}
+
+function selected_items(scope) {
+    return scope.items().filter((item) => scope.state.selected.has(item.key));
+}
+
+function selected_keys(scope) {
+    return Array.from(scope.state.selected);
+}
+
+// selects or unselects keys, and leaves the selection mode when none is left
+function set_selected(state, keys, on) {
+    keys.forEach((key) => {
+        if (on) {
+            state.selected.add(key);
+        } else {
+            state.selected.delete(key);
+        }
+    });
+    if (!state.selected.size) {
+        state.selecting = false;
+    }
+}
+
+// forgets selected keys that are gone from items (after a reload)
+function prune_selection(state, items) {
+    const had_selected = state.selected.size > 0;
+    const keys = new Set(items.map((item) => item.key));
+    state.selected = new Set(
+        Array.from(state.selected).filter((key) => keys.has(key))
+    );
+    if (had_selected && !state.selected.size) {
+        state.selecting = false;
+    }
+}
+
+function selection_bar_html(scope, rows) {
+    const state = scope.state;
+    const count = state.selected.size;
+    if (!state.selecting || !count) {
+        return "";
+    }
+    const all_shown = rows.length > 0 &&
+        rows.every((item) => state.selected.has(item.key));
+    const attrs = 'data-scope="' + scope.name + '"';
+    return '<div class="selection-bar"><span><b>' + count +
+        "</b> selected</span>" +
+        '<span class="grow"></span>' +
+        btn("selection-menu", "dots", "selected actions", "", attrs) +
+        '<button class="btn" data-action="select-visible" ' + attrs + ">" +
+        (all_shown ? "unselect all matching" : "select all matching") +
+        "</button>" +
+        btn("clear-selection", "x", "clear selection", "icon", attrs) +
+        "</div>";
+}
+
+// the checkbox cell of a row and the select-all cell of the table head
+function select_cell_html(scope, key) {
+    return '<td class="select-col"><input type="checkbox" ' +
+        'class="nb-check" data-action="select-row" data-scope="' +
+        scope.name + '" data-key="' + esc(key) + '" ' +
+        (scope.state.selected.has(key) ? "checked " : "") +
+        'aria-label="select config"></td>';
+}
+
+function select_head_html(scope, rows) {
+    const all_selected = rows.length > 0 &&
+        rows.every((item) => scope.state.selected.has(item.key));
+    return '<th class="plain select-col"><input type="checkbox" ' +
+        'class="nb-check" data-action="select-visible" data-scope="' +
+        scope.name + '" ' + (all_selected ? "checked " : "") +
+        'aria-label="select all shown"></th>';
+}
+
+// the select-all checkbox shows a dash when only some rows are selected
+function mark_partial_selection(scope, container, rows) {
+    const box = container.querySelector("input[data-action=select-visible]");
+    if (box) {
+        const picked = rows.filter((item) =>
+            scope.state.selected.has(item.key)).length;
+        box.indeterminate = picked > 0 && picked < rows.length;
+    }
+}
+
+function row_html(config) {
+    const active = S.status && config.key === S.status.active_key;
+    const selected = S.selected.has(config.key);
+    const pinned = config.pinned;
+    const time = fmt_time(config);
+    const speed = fmt_speed(config);
+    const speed_state = speed_status(config);
+    const classes = [
+        active ? "active" : "",
+        selected ? "selected" : ""
+    ].filter(Boolean).join(" ");
+    return '<tr data-key="' + esc(config.key) + '"' +
+        (classes ? ' class="' + classes + '"' : "") + ">" +
+        (S.selecting ? select_cell_html(SCOPES.main, config.key) : "") +
+        "<td>" +
+        '<div class="name-cell">' +
+        (pinned ? '<span class="pinned-mark" aria-label="pinned">' +
+            icon("pin") + "</span>" : "") +
+        '<div class="clamp">' + esc(config.name) +
+        "</div></div></td>" +
+        '<td class="num">' + config.score.toFixed(2) + "</td>" +
+        '<td class="num' + (config.checked ? "" : " muted") + '">' +
+        '<span>' + time + "</span></td>" +
+        '<td class="num' + (speed_state === "na" ? " muted" : "") + '">' +
+        '<span>' + speed + "</span></td>" +
+        '<td class="act-col"><div class="act-cell"><div class="acts">' +
+        btn("copy", "copy", "copy share link") +
+        btn("activate", active ? "toggle_on" : "toggle_off",
+            active ? "active" : "set as active", active ? "on" : "") +
+        btn("pin", pinned ? "pin_on" : "pin",
+            pinned ? "unpin" : "pin",
+        pinned ? "on" : "") +
+        btn("remove", "trash", "remove") +
+        btn("block", "block", "block: remove & never add") +
+        "</div>" + btn("row-menu", "dots", "more actions", "row-more") +
+        "</div></td></tr>";
+}
+
+function head_html(key, label, cls) {
+    const arrow = S.sort_key === key ?
+        icon(S.sort_dir < 0 ? "down" : "up") : "";
+    return '<th class="' + (cls || "") + '" data-action="sort" ' +
+        'data-name="' + key + '">' + label + arrow + "</th>";
+}
+
+function render_table() {
+    if (S.view !== "table") {
+        return;
+    }
+    const rows = visible_configs();
+    const shown = rows.slice(0, S.limit);
+    let html = selection_bar_html(SCOPES.main, rows);
+    if (!rows.length) {
+        html += '<div class="empty">' + (S.configs.length ?
+            (make_matcher(S).error || "no configs match your search") :
+            "no configs yet. add share links to your sources, then refresh") +
+            "</div>";
+    } else {
+        html += '<div class="table-wrap"><table class="main-table' +
+            (S.selecting ? " selecting" : "") + '">' +
+            "<colgroup>" +
+            (S.selecting ? '<col class="w-select">' : "") +
+            '<col class="w-name"><col class="w-score">' +
+            '<col class="w-time"><col class="w-speed">' +
+            '<col class="w-act"></colgroup>' +
+            "<thead><tr>" +
+            (S.selecting ? select_head_html(SCOPES.main, rows) : "") +
+            head_html("name", "name") + head_html("score", "score") +
+            head_html("time", "check time") + head_html("speed", "speed") +
+            '<th class="plain act-col"></th></tr></thead><tbody>' +
+            shown.map(row_html).join("") + "</tbody></table></div>";
+        if (rows.length > shown.length) {
+            html += '<div class="more"><button class="btn" ' +
+                'data-action="more">show more (' +
+                (rows.length - shown.length) + " left)</button></div>";
+        }
+    }
+    // keep the horizontal scroll position and skip identical renders
+    const previous = $("#view .table-wrap");
+    if (previous && html === S.table_html) {
+        return;
+    }
+    const scroll_left = previous ? previous.scrollLeft : 0;
+    $("#view").innerHTML = html;
+    S.table_html = html;
+    mark_partial_selection(SCOPES.main, $("#view"), rows);
+    const wrap = $("#view .table-wrap");
+    if (wrap && scroll_left) {
+        wrap.scrollLeft = scroll_left;
+    }
+}
+
+function render_strip() {
+    const status = S.status;
+    if (!status) {
+        return;
+    }
+    const name = status.active_name || "none";
+    let right = status.count + " configs";
+    if (status.refreshing) {
+        right = status.phase + (status.total ?
+            " " + status.done + "/" + status.total : "");
+    }
+    const down = status.active_name && !status.xray_running;
+    const percent = status.refreshing && status.total ?
+        Math.round(100 * status.done / status.total) : 0;
+    $("#strip").innerHTML = '<span>active: ' + esc(name) +
+        (down ? " (xray stopped)" : "") + "</span>" +
+        '<button class="strip-link" data-action="copy-socks" ' +
+        'data-tip="copy socks share link">socks: ' +
+        esc(status.socks_addr) + '</button><span class="grow"></span><span>' +
+        esc(right) + "</span>";
+    $("#progress").style.display = status.refreshing ? "block" : "none";
+    $("#progress i").style.width = percent + "%";
+    const item = document.querySelector('#menu [data-label="refresh"] span');
+    if (item) {
+        item.textContent = refresh_label();
+    }
+}
+
+// polling
+async function poll() {
+    if (S.polling) {
+        return;
+    }
+    S.polling = true;
+    try {
+        const status = await api("status");
+        S.offset_s = status.now - Date.now() / 1000;
+        S.status = status;
+        S.offline = false;
+        handle_alerts(status.alerts, status.boot_id);
+        if (status.rev !== S.rev) {
+            const data = await api("configs");
+            S.configs = data.configs;
+            S.rev = data.rev;
+            prune_selection(S, S.configs);
+            render_table();
+            if (S.regex && S.query) {
+                run_regex(S, "configs");  // new configs may match
+            }
+        }
+        render_strip();
+    } catch (error) {
+        if (error.message !== "auth" && !S.offline) {
+            S.offline = true;
+            toast("connection lost, retrying", {bad: true});
+        }
+    } finally {
+        S.polling = false;
+    }
+}
+
+// toml syntax highlighting for the settings editor
+const TOML_TOKENS = new RegExp(
+    '("(?:[^"\\\\\\n]|\\\\.)*"?|\'[^\'\\n]*\'?)' +   // 1 string
+    "|(#.*)" +                                        // 2 comment
+    "|(^[ \\t]*\\[\\[?[^\\]\\n]*\\]?\\]?)" +          // 3 section header
+    "|(^[ \\t]*[A-Za-z0-9_.-]+(?=[ \\t]*=))" +        // 4 key
+    "|(\\b(?:true|false)\\b|-?\\b\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b)",
+    "gm");
+
+function highlight_toml(text) {
+    let out = "";
+    let last = 0;
+    TOML_TOKENS.lastIndex = 0;
+    let match;
+    while ((match = TOML_TOKENS.exec(text)) !== null) {
+        if (match[0] === "") {
+            TOML_TOKENS.lastIndex++;
+            continue;
+        }
+        const classes = [null, "tk-s", "tk-c", "tk-h", "tk-k", "tk-n"];
+        let which = 1;
+        while (match[which] === undefined) {
+            which++;
+        }
+        out += esc(text.slice(last, match.index));
+        out += '<span class="' + classes[which] + '">' + esc(match[0]) +
+            "</span>";
+        last = match.index + match[0].length;
+    }
+    return out + esc(text.slice(last)) + "\n ";
+}
+
+function setup_editor() {
+    const area = $("#cfg-text");
+    const pre = $("#cfg-hl");
+    const sync = () => {
+        pre.scrollTop = area.scrollTop;
+        pre.scrollLeft = area.scrollLeft;
+    };
+    area.addEventListener("input", () => {
+        pre.innerHTML = highlight_toml(area.value);
+        sync();
+    });
+    area.addEventListener("scroll", sync);
+    pre.innerHTML = highlight_toml(area.value);
+}
+
+// settings page
+function blocked_html(blocked) {
+    if (!blocked.length) {
+        return '<p class="hint">no blocked configs</p>';
+    }
+    return blocked.map((item) =>
+        '<div class="blocked-row"><span>' + esc(item.name) + "</span>" +
+        btn("unblock", "undo", "unblock", "", 'data-key="' +
+            esc(item.key) + '"') + "</div>").join("") +
+        '<p><button class="btn" data-action="unblock-all">' +
+        icon("undo") + "unblock all</button></p>";
+}
+
+async function show_settings() {
+    let data;
+    try {
+        data = await api("settings");
+    } catch (error) {
+        return;
+    }
+    S.view = "settings";
+    S.table_html = null;
+    location.hash = "settings";
+    window.scrollTo(0, 0);
+    const palette = document.documentElement.dataset.palette;
+    const swatch = (name, main, paper) =>
+        '<button class="btn swatch' + (palette === name ? " on" : "") +
+        '" data-action="palette" data-name="' + name + '"><i style="' +
+        'background:' + main + '"></i><i style="background:' + paper +
+        '"></i>' + name + "</button>";
+    let html = '<div class="page-head">' +
+        btn("back", "back", "back to configs") + "<h1>settings</h1></div>" +
+        '<section class="card"><h2>palette</h2><div class="row" ' +
+        'style="margin-top:12px">' + swatch("flamingo", "#a8d8ff", "#ffe0ec") +
+        swatch("penguin", "#d96a0b", "#e6edf3") +
+        swatch("chicken", "#ff6a3d", "#ffeecb") +
+        swatch("panda", "#555555", "#efefef") +
+        swatch("raven", "#2646eb", "#000000") + "</div></section>" +
+        '<section class="card"><div class="card-head">' +
+        "<h2>local configs</h2>" + '<div class="card-tools">' +
+        btn("select-configs", "select", "select configs", "",
+            'id="local-select" data-scope="local" aria-pressed="false"') +
+        btn("local-add", "plus", "add share links") +
+        btn("local-search", "search", "search local configs") +
+        "</div></div>" + '<p class="hint">always included in every ' +
+        "refresh. stored in local-configs.txt</p>" +
+        '<div class="local-search" id="local-search" hidden>' +
+        '<input type="text" id="local-query" autocomplete="off" ' +
+        'placeholder="search by name or share link">' +
+        regex_button_html("local-toggle-regex", false) + "</div>" +
+        '<div id="local-box"></div></section>' +
+        '<section class="card"><div class="card-head"><h2>' +
+        esc(data.config_name) + "</h2>" +
+        btn("save-config", "save", "save " + data.config_name) + "</div>" +
+        '<p class="hint">routing rules are under [socks]. changes apply ' +
+        'immediately. invalid files are not saved.</p>' +
+        '<div class="editor"><pre id="cfg-hl" ' +
+        'aria-hidden="true"></pre><textarea id="cfg-text" ' +
+        'spellcheck="false" wrap="off" autocapitalize="off" ' +
+        'autocomplete="off"></textarea></div>' +
+        '<div id="cfg-error" class="error" hidden></div></section>' +
+        "<div style=\"height:22px\"></div>";
+    html += '<details class="card"><summary>blocked configs (' +
+        data.blocked.length + ")</summary><div style=" +
+        '"margin-top:12px" id="blocked-box">' + blocked_html(data.blocked) +
+        "</div></details>";
+    html += (
+        '<p class="hint" style="text-align:center;font-size:11px;' +
+        'margin:12px 0">v2tired v' + esc(data.version) + '</p>'
+    );
+    S.local.query = "";  // the search box above was just rebuilt, empty
+    S.local.regex = false;
+    S.local.regex_hit = null;
+    S.local.regex_seq++;  // ignore answers that are still on their way
+    S.local.selected = new Set();
+    S.local.selecting = false;
+    $("#view").innerHTML = html;
+    $("#cfg-text").value = data.config_toml;
+    setup_editor();
+    $("#local-query").addEventListener("input", (event) => {
+        S.local.query = event.target.value;
+        S.local.limit = LOCAL_START_LIMIT;
+        render_local();
+        if (S.local.regex) {
+            schedule_regex(S.local, "local");
+        }
+    });
+    load_local();
+}
+
+// local configs (local-configs.txt)
+async function load_local() {
+    try {
+        const data = await api("local");
+        S.local.rows = data.configs;
+    } catch (error) {
+        return;
+    }
+    prune_selection(S.local, S.local.rows);
+    render_local();
+    if (S.local.regex && S.local.query) {
+        run_regex(S.local, "local");
+    }
+}
+
+function local_row_html(item) {
+    const active = S.status && item.key === S.status.active_key;
+    const selected = S.local.selected.has(item.key);
+    const classes = [
+        active ? "active" : "",
+        selected ? "selected" : ""
+    ].filter(Boolean).join(" ");
+    return '<tr data-key="' + esc(item.key) + '"' +
+        (classes ? ' class="' + classes + '"' : "") + ">" +
+        (S.local.selecting ? select_cell_html(SCOPES.local, item.key) : "") +
+        "<td>" +
+        '<div class="clamp">' + esc(item.name) + "</div></td>" +
+        '<td class="act-col"><div class="act-cell"><div class="acts">' +
+        btn("local-copy", "copy", "copy share link") +
+        btn("local-activate", active ? "toggle_on" : "toggle_off",
+            active ? "active" : "set as active", active ? "on" : "") +
+        btn("local-remove", "trash", "remove") + "</div>" +
+        btn("local-row-menu", "dots", "more actions",
+            "row-more narrow-only") + "</div></td></tr>";
+}
+
+// the local configs that match the search, selected ones first
+function visible_local() {
+    const matcher = make_matcher(S.local);
+    const query_box = $("#local-query");
+    if (query_box) {
+        query_box.classList.toggle("bad", !!matcher.error);
+        query_box.title = matcher.error;
+    }
+    const rows = S.local.rows.filter(matcher.test);
+    const picked = (item) => S.local.selected.has(item.key);
+    return rows.filter(picked).concat(
+        rows.filter((item) => !picked(item))
+    );
+}
+
+function render_local() {
+    const box = $("#local-box");
+    if (!box) {
+        return;
+    }
+
+    // the toggle button of the settings shows whether the mode is on
+    const toggle = $("#local-select");
+    const label = S.local.selecting ? "cancel selection" : "select configs";
+    toggle.classList.toggle("on", S.local.selecting);
+    toggle.setAttribute("aria-pressed", S.local.selecting ? "true" : "false");
+    toggle.dataset.tip = label;
+    toggle.setAttribute("aria-label", label);
+
+    const rows = visible_local();
+    let html = selection_bar_html(SCOPES.local, rows);
+    if (!rows.length) {
+        box.innerHTML = html + '<div class="empty">' + (S.local.rows.length ?
+            (make_matcher(S.local).error || "no matches") :
+            "no local configs") + "</div>";
+        return;
+    }
+    const shown = rows.slice(0, S.local.limit);
+    html += '<div class="table-wrap"><table><colgroup>' +
+        (S.local.selecting ? '<col class="w-select">' : "") +
+        '<col><col class="w-lact"></colgroup><thead><tr>' +
+        (S.local.selecting ? select_head_html(SCOPES.local, rows) : "") +
+        '<th class="plain">name</th><th class="plain act-col"></th>' +
+        "</tr></thead>" +
+        "<tbody>" + shown.map(local_row_html).join("") +
+        "</tbody></table></div>";
+    if (rows.length > shown.length) {
+        html += '<div class="more"><button class="btn" ' +
+            'data-action="local-more">show more (' +
+            (rows.length - shown.length) + " left)</button></div>";
+    }
+    const previous = box.querySelector(".table-wrap");
+    const scroll_left = previous ? previous.scrollLeft : 0;
+    box.innerHTML = html;
+    mark_partial_selection(SCOPES.local, box, rows);
+    const wrap = box.querySelector(".table-wrap");
+    if (wrap && scroll_left) {
+        wrap.scrollLeft = scroll_left;
+    }
+}
+
+function show_add_dialog() {
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:640px"><div class="sheet-head">' +
+        "<h2>add local configs</h2>" + btn("close-overlay", "x", "close") +
+        '</div><div class="sheet-body"><div>one share link per line</div>' +
+        '<textarea class="mono" id="add-text" spellcheck="false" ' +
+        'wrap="off" placeholder="vless://...\nvmess://..."></textarea>' +
+        '<div class="row"><button class="btn" id="add-go">' + icon("plus") +
+        'add</button><button class="btn" data-action="close-overlay">' +
+        "cancel</button></div></div></div>");
+    overlay.querySelector("#add-go").onclick = async () => {
+        try {
+            const data = await api("local/add",
+                {text: $("#add-text").value});
+            close_overlay();
+            toast("added " + data.added + " of " + data.found + " links" +
+                (data.filtered ? ", " + data.filtered +
+                " skipped by the add filters in config.toml" : ""));
+            load_local();
+            poll();
+        } catch (error) {
+            if (error.message !== "auth") {
+                toast(error.message, {bad: true});
+            }
+        }
+    };
+    overlay.querySelector("#add-text").focus();
+}
+
+async function make_local(mode) {
+    const data = await act("local/from_configs", {mode: mode});
+    if (data) {
+        toast(data.added + " of " + data.total +
+            " configs added to local configs");
+    }
+}
+
+function show_table() {
+    S.view = "table";
+    if (location.hash) {
+        history.replaceState(null, "", location.pathname);
+    }
+    render_table();
+    render_strip();
+}
+
+async function save_config() {
+    const error_box = $("#cfg-error");
+    error_box.hidden = true;
+    try {
+        const data = await api("settings/config",
+            {text: $("#cfg-text").value});
+        toast("saved, changes applied" + (data.note ? ": " + data.note : ""));
+        poll();
+    } catch (error) {
+        if (error.message !== "auth") {
+            error_box.textContent = error.message;
+            error_box.hidden = false;
+        }
+    }
+}
+
+// markdown (the README.md page). a small renderer for what readmes use:
+// headings, paragraphs, nested and task lists, tables, code blocks, quotes,
+// github alerts, rules, links, images and emphasis. raw html is never passed
+// through, it is shown as text. urls are checked before they reach an href.
+const MD_FILES = "/readme-files/";
+const MD_ALERTS = {
+    note: "Note", tip: "Tip", important: "Important",
+    warning: "Warning", caution: "Caution"
+};
+const MD_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MD_HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const MD_RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const MD_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:( +)(.*)|)$/;
+const MD_DELIM =
+    /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const MD_ESCAPABLE = /\\([!-\/:-@\[-`{-~])/g;
+const md_decoder = document.createElement("textarea");
+
+// turns html entities (&amp; and so on) into the text they stand for
+function md_decode(text) {
+    md_decoder.innerHTML = text;
+    return md_decoder.value;
+}
+
+function md_indent(line) {
+    return line.length - line.trimStart().length;
+}
+
+function md_is_delimiter(line) {
+    return line.includes("|") && MD_DELIM.test(line);
+}
+
+function md_is_fence(line) {
+    const match = MD_FENCE.exec(line);
+    return Boolean(match) && !(match[1][0] === "`" && match[2].includes("`"));
+}
+
+// true for a line that ends a paragraph or a lazy continuation line
+function md_starts_block(line) {
+    if (MD_HEADING.test(line) || MD_RULE.test(line) ||
+        /^ {0,3}>/.test(line) || md_is_fence(line)) {
+        return true;
+    }
+
+    // only a bullet or "1." with some text can interrupt a paragraph
+    const item = MD_ITEM.exec(line);
+    return Boolean(item) && Boolean(item[4]) && item[4].trim() !== "" &&
+        (!/\d/.test(item[2]) || parseInt(item[2], 10) === 1);
+}
+
+// checks a link or image address. returns null when it is not allowed.
+// relative image paths are served from the folder of README.md.
+function md_url(dest, image) {
+    const url = dest.trim().replace(MD_ESCAPABLE, "$1");
+    if (url.startsWith("#")) {
+        return image ? null : {href: url, anchor: url.slice(1)};
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url);
+    if (scheme) {
+        const name = scheme[1].toLowerCase();
+        if (name === "http" || name === "https" ||
+            (name === "mailto" && !image)) {
+            return {href: url};
+        }
+        if (image && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(url)) {
+            return {href: url};
+        }
+        return null;
+    }
+    if (url.startsWith("//")) {
+        return {href: url};
+    }
+    if (image && url) {
+        return {href: MD_FILES + url.replace(/^(?:\.?\/)+/, "")
+            .replace(/ /g, "%20")};
+    }
+    return null;
+}
+
+function md_restore(text, stash) {
+    // stashed pieces can hold other stashed pieces, so repeat
+    while (text.includes("\u0000")) {
+        text = text.replace(/\u0000(\d+)\u0000/g, (all, index) =>
+            stash[Number(index)]);
+    }
+    return text;
+}
+
+function md_ref_key(label) {
+    return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+// index of the "]" that closes the "[" at open, or -1
+function md_find_close(text, open) {
+    let depth = 0;
+    for (let i = open; i < text.length; i++) {
+        if (text[i] === "\\") {
+            i++;
+        } else if (text[i] === "[") {
+            depth++;
+        } else if (text[i] === "]") {
+            depth--;
+            if (depth === 0) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+// reads (destination "title") at text[pos]. returns null when it is not one
+function md_link_tail(text, pos) {
+    if (text[pos] !== "(") {
+        return null;
+    }
+    let i = pos + 1;
+    const skip = () => {
+        while (i < text.length && /\s/.test(text[i])) {
+            i++;
+        }
+    };
+    skip();
+    let dest = "";
+    if (text[i] === "<") {
+        const end = text.indexOf(">", i);
+        if (end < 0 || text.slice(i, end).includes("\n")) {
+            return null;
+        }
+        dest = text.slice(i + 1, end);
+        i = end + 1;
+    } else {
+        let depth = 0;
+        while (i < text.length && !/\s/.test(text[i])) {
+            if (text[i] === "(") {
+                depth++;
+            } else if (text[i] === ")") {
+                if (depth === 0) {
+                    break;
+                }
+                depth--;
+            }
+            dest += text[i];
+            i++;
+        }
+    }
+    skip();
+    let title = "";
+    if (text[i] === '"' || text[i] === "'" || text[i] === "(") {
+        const closer = text[i] === "(" ? ")" : text[i];
+        const end = text.indexOf(closer, i + 1);
+        if (end < 0) {
+            return null;
+        }
+        title = text.slice(i + 1, end);
+        i = end + 1;
+        skip();
+    }
+    if (text[i] !== ")") {
+        return null;
+    }
+    return {dest: dest, title: title, end: i + 1};
+}
+
+// html of one link or image
+function md_link_html(found, image, ctx, stash) {
+    const inner = md_inline(found.label, ctx, stash);
+    const url = md_url(found.dest, image);
+    const title = found.title ? ' title="' + esc(found.title) + '"' : "";
+    if (image) {
+        const alt = md_restore(inner, stash).replace(/<[^>]*>/g, "");
+        if (!url) {
+            return alt;
+        }
+        return '<img src="' + esc(url.href) + '" alt="' + alt + '"' +
+            title + ' loading="lazy">';
+    }
+    if (!url) {
+        return inner;  // relative links lead nowhere in the panel
+    }
+    if (url.anchor !== undefined) {
+        let slug = url.anchor;
+        try {
+            slug = decodeURIComponent(slug);
+        } catch (error) {
+            // keep the text as written
+        }
+        return '<a href="#' + esc(url.anchor) + '" data-action="md-anchor" ' +
+            'data-anchor="' + esc(slug.toLowerCase()) + '"' + title + ">" +
+            inner + "</a>";
+    }
+    return '<a href="' + esc(url.href) + '" target="_blank" ' +
+        'rel="noopener noreferrer"' + title + ">" + inner + "</a>";
+}
+
+// finds [text](url), [text][ref], [text] and the same with a leading !
+function md_links(text, ctx, keep, stash) {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+        const image = text[i] === "!" && text[i + 1] === "[";
+        if (text[i] !== "[" && !image) {
+            out += text[i];
+            i++;
+            continue;
+        }
+        const open = image ? i + 1 : i;
+        const close = md_find_close(text, open);
+        let found = null;
+        if (close > 0) {
+            const label = text.slice(open + 1, close);
+            const tail = md_link_tail(text, close + 1);
+            if (tail) {
+                found = {label: label, dest: tail.dest, title: tail.title,
+                    end: tail.end};
+            } else {
+                // reference style: [text][ref], [text][] or just [text]
+                let ref = label;
+                let end = close + 1;
+                if (text[end] === "[" && text.indexOf("]", end) > 0) {
+                    const close_ref = text.indexOf("]", end);
+                    ref = text.slice(end + 1, close_ref) || label;
+                    end = close_ref + 1;
+                }
+                const def = ctx.refs[md_ref_key(ref)];
+                if (def) {
+                    found = {label: label, dest: def.dest, title: def.title,
+                        end: end};
+                }
+            }
+        }
+        if (!found) {
+            out += text[i];
+            i++;
+            continue;
+        }
+        out += keep(md_link_html(found, image, ctx, stash));
+        i = found.end;
+    }
+    return out;
+}
+
+// where a bare url ends: trailing punctuation belongs to the sentence
+function md_url_end(url) {
+    let end = url.length;
+    while (end > 0) {
+        const head = url.slice(0, end);
+        const last = head[end - 1];
+        const opened = (head.match(/\(/g) || []).length;
+        const closed = (head.match(/\)/g) || []).length;
+        if (/[.,:;"'!?*_~]/.test(last) || (last === ")" && closed > opened)) {
+            end--;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+// inline markdown to html. stash holds finished pieces (code, links) behind
+// placeholders so that later steps cannot touch them. it is shared with the
+// calls for link texts, and only the outermost call puts the pieces back.
+function md_inline(text, ctx, stash) {
+    const outermost = !stash;
+    stash = stash || [];
+    const keep = (html) => {
+        stash.push(html);
+        return "\u0000" + (stash.length - 1) + "\u0000";
+    };
+    text = text.replace(/\u0000/g, "");
+
+    // code spans
+    const span = /(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
+    text = text.replace(span, (all, ticks, code) => {
+        let body = code.replace(/\n/g, " ");
+        if (body.startsWith(" ") && body.endsWith(" ") && body.trim()) {
+            body = body.slice(1, -1);
+        }
+        return keep("<code>" + esc(body) + "</code>");
+    });
+
+    // comments vanish, <br> stays, <https://...> becomes a link
+    text = text.replace(/<!--[\s\S]*?-->/g, "");
+    text = text.replace(/<br\s*\/?>/gi, () => keep("<br>"));
+    text = text.replace(/<((?:https?|mailto):[^\s<>]+)>/gi, (all, url) =>
+        keep('<a href="' + esc(url) + '" target="_blank" ' +
+            'rel="noopener noreferrer">' + esc(url) + "</a>"));
+    text = md_links(text, ctx, keep, stash);
+
+    // escapes, entities and hard line breaks
+    text = text.replace(MD_ESCAPABLE, (all, char) => keep(esc(char)));
+    text = text.replace(
+        /&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});/g,
+        (entity) => keep(esc(md_decode(entity))));
+    text = text.replace(/(?: {2,}|\\)\n/g, () => keep("<br>") + "\n");
+
+    // bare urls
+    text = text.replace(/(^|[\s(])((?:https?:\/\/|www\.)[^\s<]+)/g,
+        (all, lead, found) => {
+            const end = md_url_end(found);
+            const url = found.slice(0, end);
+            const href = url.startsWith("www.") ? "https://" + url : url;
+            return lead + keep('<a href="' + esc(href) + '" target="_blank" ' +
+                'rel="noopener noreferrer">' + esc(url) + "</a>") +
+                found.slice(end);
+        });
+
+    // emphasis, on the escaped text
+    text = esc(text);
+    text = text.replace(/\*\*\*(\S(?:[\s\S]*?\S)?)\*\*\*/g,
+        "<strong><em>$1</em></strong>");
+    text = text.replace(/\*\*(\S(?:[\s\S]*?\S)?)\*\*/g,
+        "<strong>$1</strong>");
+    text = text.replace(/(^|[^\w])__(\S(?:[\s\S]*?\S)?)__(?!\w)/g,
+        "$1<strong>$2</strong>");
+    text = text.replace(/\*(\S(?:[\s\S]*?\S)?)\*/g, "<em>$1</em>");
+    text = text.replace(/(^|[^\w])_(\S(?:[\s\S]*?\S)?)_(?!\w)/g,
+        "$1<em>$2</em>");
+    text = text.replace(/~~(\S(?:[\s\S]*?\S)?)~~/g, "<del>$1</del>");
+    return outermost ? md_restore(text, stash) : text;
+}
+
+// an id for a heading, like github: lower case, no punctuation, - for space
+function md_slug(html, ctx) {
+    const plain = md_decode(html.replace(/<[^>]*>/g, ""));
+    const slug = plain.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "")
+        .trim().replace(/\s/g, "-");
+    const seen = ctx.slugs[slug] || 0;
+    ctx.slugs[slug] = seen + 1;
+    return seen ? slug + "-" + seen : slug;
+}
+
+function md_heading_html(level, text, ctx) {
+    const html = md_inline(text, ctx);
+    return "<h" + level + ' id="md-' + md_slug(html, ctx) + '">' + html +
+        "</h" + level + ">";
+}
+
+function md_code_html(code, lang) {
+    // the toml highlighter of the settings editor doubles as a code theme
+    const html = lang.toLowerCase() === "toml" ?
+        highlight_toml(code).replace(/\n $/, "") : esc(code);
+    return "<pre><code>" + html + "</code></pre>";
+}
+
+function md_quote_html(inner, ctx) {
+    const alert = /^\[!(note|tip|important|warning|caution)\][ \t]*$/i
+        .exec(inner[0] || "");
+    if (!alert) {
+        return "<blockquote>" + md_blocks(inner, ctx, false) +
+            "</blockquote>";
+    }
+    const kind = alert[1].toLowerCase();
+    return '<div class="md-alert md-' + kind + '"><p class="md-alert-title">' +
+        MD_ALERTS[kind] + "</p>" + md_blocks(inner.slice(1), ctx, false) +
+        "</div>";
+}
+
+// cells of a table row. \| is a pipe inside a cell
+function md_split_row(line) {
+    let text = line.trim();
+    if (text.startsWith("|")) {
+        text = text.slice(1);
+    }
+    const cells = [];
+    let cell = "";
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === "\\" && text[i + 1] === "|") {
+            cell += "|";
+            i++;
+        } else if (text[i] === "|") {
+            cells.push(cell.trim());
+            cell = "";
+        } else {
+            cell += text[i];
+        }
+    }
+    if (cell.trim()) {
+        cells.push(cell.trim());
+    }
+    return cells;
+}
+
+function md_table(lines, start, ctx) {
+    const head = md_split_row(lines[start]);
+    const marks = md_split_row(lines[start + 1]);
+    if (head.length !== marks.length) {
+        return null;
+    }
+    const aligns = marks.map((mark) => {
+        if (mark.startsWith(":") && mark.endsWith(":")) {
+            return "center";
+        }
+        return mark.endsWith(":") ? "right" : (mark.startsWith(":") ?
+            "left" : "");
+    });
+    const cell = (tag, text, index) => "<" + tag +
+        (aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "") +
+        ">" + md_inline(text, ctx) + "</" + tag + ">";
+    const rows = [];
+    let next = start + 2;
+    while (next < lines.length && lines[next].trim() &&
+        lines[next].includes("|") && !md_starts_block(lines[next])) {
+        const cells = md_split_row(lines[next]);
+        rows.push("<tr>" + head.map((_, index) =>
+            cell("td", cells[index] || "", index)).join("") + "</tr>");
+        next++;
+    }
+    const html = '<div class="table-wrap"><table><thead><tr>' +
+        head.map((text, index) => cell("th", text, index)).join("") +
+        "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
+    return {html: html, next: next};
+}
+
+// true when a list item holds blocks that are separated by blank lines
+function md_item_is_loose(body) {
+    let fenced = false;
+    for (let i = 0; i < body.length; i++) {
+        if (md_is_fence(body[i])) {
+            fenced = !fenced;
+        }
+        if (fenced || body[i].trim()) {
+            continue;
+        }
+        let next = i + 1;
+        while (next < body.length && !body[next].trim()) {
+            next++;
+        }
+        if (next < body.length && md_indent(body[next]) === 0 &&
+            !MD_ITEM.test(body[next])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function md_item_html(body, loose, ctx) {
+    let task = "";
+    let cls = "";
+    const box = /^\[([ xX])\][ \t]+/.exec(body[0]);
+    if (box) {
+        body[0] = body[0].slice(box[0].length);
+        task = '<input type="checkbox" class="nb-check" disabled' +
+            (box[1] === " " ? "" : " checked") + ">";
+        cls = ' class="task"';
+    }
+    return "<li" + cls + ">" + task + md_blocks(body, ctx, !loose) + "</li>";
+}
+
+function md_list(lines, start, ctx) {
+    const first = MD_ITEM.exec(lines[start]);
+    const ordered = /\d/.test(first[2]);
+    const mark = ordered ? first[2].slice(-1) : first[2];
+    const same = (match) => ordered ?
+        /\d/.test(match[2]) && match[2].slice(-1) === mark :
+        match[2] === mark;
+    const bodies = [];
+    let loose = false;
+    let i = start;
+    while (i < lines.length && !MD_RULE.test(lines[i])) {
+        const match = MD_ITEM.exec(lines[i]);
+        if (!match || !same(match)) {
+            break;
+        }
+
+        // the text after the marker starts the item, later lines are part
+        // of it while they are indented to that column
+        const pad = match[3] ? match[3].length : 1;
+        const gap = pad > 4 ? 1 : pad;
+        const width = match[1].length + match[2].length + gap;
+        const body = [" ".repeat(pad - gap) + (match[4] || "")];
+        i++;
+        while (i < lines.length) {
+            const line = lines[i];
+            if (!line.trim()) {
+                let next = i;
+                while (next < lines.length && !lines[next].trim()) {
+                    next++;
+                }
+                if (next < lines.length && md_indent(lines[next]) >= width) {
+                    for (; i < next; i++) {
+                        body.push("");
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (md_indent(line) >= width) {
+                body.push(line.slice(width));
+            } else if (body[body.length - 1].trim() &&
+                !md_starts_block(line) && !MD_ITEM.test(line)) {
+                body.push(line.trimStart());  // lazy continuation
+            } else {
+                break;
+            }
+            i++;
+        }
+        loose = loose || md_item_is_loose(body);
+        bodies.push(body);
+
+        // blank lines between two items make the list loose
+        let next = i;
+        while (next < lines.length && !lines[next].trim()) {
+            next++;
+        }
+        const sibling = next < lines.length && MD_ITEM.exec(lines[next]);
+        if (next > i && sibling && same(sibling) &&
+            !MD_RULE.test(lines[next])) {
+            loose = true;
+            i = next;
+        }
+    }
+    const items = bodies.map((body) => md_item_html(body, loose, ctx));
+    const number = parseInt(first[2], 10);
+    const open = !ordered ? "<ul>" : (number === 1 ? "<ol>" :
+        '<ol start="' + number + '">');
+    return {html: open + items.join("") + (ordered ? "</ol>" : "</ul>"),
+        next: i};
+}
+
+// block level markdown (lines of one container) to html. tight drops the
+// <p> around paragraphs, for the items of a list without blank lines
+function md_blocks(lines, ctx, tight) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) {
+            i++;
+            continue;
+        }
+
+        // html comments are dropped
+        if (/^ {0,3}<!--/.test(line)) {
+            while (i < lines.length && !lines[i].includes("-->")) {
+                i++;
+            }
+            i++;
+            continue;
+        }
+
+        // fenced code
+        if (md_is_fence(line)) {
+            const fence = MD_FENCE.exec(line);
+            const indent = md_indent(line);
+            const closer = new RegExp("^ {0,3}" + fence[1][0] + "{" +
+                fence[1].length + ",}[ \\t]*$");
+            const lang = fence[2].trim().split(/\s+/)[0];
+            const strip = new RegExp("^ {0," + indent + "}");
+            const code = [];
+            i++;
+            while (i < lines.length && !closer.test(lines[i])) {
+                code.push(lines[i].replace(strip, ""));
+                i++;
+            }
+            i++;
+            out.push(md_code_html(code.join("\n"), lang));
+            continue;
+        }
+
+        const heading = MD_HEADING.exec(line);
+        if (heading) {
+            out.push(md_heading_html(heading[1].length, heading[2] || "",
+                ctx));
+            i++;
+            continue;
+        }
+        if (MD_RULE.test(line)) {
+            out.push("<hr>");
+            i++;
+            continue;
+        }
+
+        // quotes, with lazy continuation lines
+        if (/^ {0,3}>/.test(line)) {
+            const inner = [];
+            while (i < lines.length) {
+                const next = lines[i];
+                if (/^ {0,3}>/.test(next)) {
+                    inner.push(next.replace(/^ {0,3}> ?/, ""));
+                } else if (next.trim() && inner.length &&
+                    inner[inner.length - 1].trim() &&
+                    !md_starts_block(next)) {
+                    inner.push(next);
+                } else {
+                    break;
+                }
+                i++;
+            }
+            out.push(md_quote_html(inner, ctx));
+            continue;
+        }
+
+        if (MD_ITEM.test(line)) {
+            const list = md_list(lines, i, ctx);
+            out.push(list.html);
+            i = list.next;
+            continue;
+        }
+        if (line.includes("|") && i + 1 < lines.length &&
+            md_is_delimiter(lines[i + 1])) {
+            const table = md_table(lines, i, ctx);
+            if (table) {
+                out.push(table.html);
+                i = table.next;
+                continue;
+            }
+        }
+
+        // indented code
+        if (/^ {4}/.test(line)) {
+            const code = [];
+            while (i < lines.length &&
+                (/^ {4}/.test(lines[i]) || !lines[i].trim())) {
+                code.push(lines[i].slice(4));
+                i++;
+            }
+            while (code.length && !code[code.length - 1].trim()) {
+                code.pop();
+            }
+            out.push(md_code_html(code.join("\n"), ""));
+            continue;
+        }
+
+        // a paragraph, or a heading when underlined (setext)
+        const para = [line];
+        let level = 0;
+        i++;
+        while (i < lines.length && lines[i].trim()) {
+            const next = lines[i];
+            const underline = /^ {0,3}(=+|-+)[ \t]*$/.exec(next);
+            if (underline) {
+                level = underline[1][0] === "=" ? 1 : 2;
+                i++;
+                break;
+            }
+            if (md_starts_block(next) || (next.includes("|") &&
+                i + 1 < lines.length && md_is_delimiter(lines[i + 1]))) {
+                break;
+            }
+            para.push(next);
+            i++;
+        }
+        const text = para.map((item) => item.trimStart()).join("\n")
+            .trimEnd();
+        if (level) {
+            out.push(md_heading_html(level, text, ctx));
+        } else {
+            out.push(tight ? md_inline(text, ctx) :
+                "<p>" + md_inline(text, ctx) + "</p>");
+        }
+    }
+    return out.join("\n");
+}
+
+// markdown text to html
+function md_render(text) {
+    const ctx = {refs: {}, slugs: {}};
+    const lines = [];
+    let fenced = false;
+    const definition = new RegExp(
+        "^ {0,3}\\[([^\\]]+)\\]:[ \\t]*(<[^>]*>|\\S+)" +
+        "(?:[ \\t]+(\"[^\"]*\"|'[^']*'|\\([^)]*\\)))?[ \\t]*$");
+    text.replace(/\r\n?/g, "\n").split("\n").forEach((raw) => {
+        // tabs in the indent count as 4 spaces
+        const line = raw.replace(/^[ \t]+/, (space) =>
+            space.replace(/\t/g, "    "));
+        if (md_is_fence(line)) {
+            fenced = !fenced;
+        }
+        const match = fenced ? null : definition.exec(line);
+        if (!match) {
+            lines.push(line);
+            return;
+        }
+        const dest = match[2].replace(/^<|>$/g, "");
+        const title = (match[3] || "").slice(1, -1);
+        ctx.refs[md_ref_key(match[1])] = {dest: dest, title: title};
+    });
+    return md_blocks(lines, ctx, false);
+}
+
+async function show_readme() {
+    let data;
+    try {
+        data = await api("readme");
+    } catch (error) {
+        if (error.message !== "auth") {
+            toast(error.message, {bad: true});
+        }
+        if (location.hash === "#readme" && S.view !== "readme") {
+            history.replaceState(null, "", location.pathname);
+        }
+        return;
+    }
+    let body;
+    try {
+        body = md_render(data.text);
+    } catch (error) {
+        body = "<pre>" + esc(data.text) + "</pre>";  // show it unformatted
+    }
+    S.view = "readme";
+    S.table_html = null;
+    location.hash = "readme";
+    window.scrollTo(0, 0);
+    $("#view").innerHTML = '<div class="page-head">' +
+        btn("back", "back", "back to configs") + "<h1>" + esc(data.name) +
+        '</h1></div><article class="card md">' + body + "</article>";
+}
+
+// click handling through data-action attributes
+function row_key(element) {
+    if (element.dataset.key) {
+        return element.dataset.key;
+    }
+    const row = element.closest("tr");
+    return row ? row.dataset.key : "";
+}
+
+const ACTIONS = {
+    "home": () => {
+        close_overlay();
+        show_table();
+        window.scrollTo(0, 0);
+    },
+    "copy-socks": async () => {
+        const link = S.status && S.status.socks_link;
+        if (link && await copy_text(link)) {
+            toast("socks share link copied: " + link);
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "check": (el) => act("check", {key: row_key(el), speed: false},
+        "checking..."),
+    "check-speed": (el) => act("check", {key: row_key(el), speed: true},
+        "checking and speed testing..."),
+    "make-local-working": () => make_local("working"),
+    "make-local-all": () => make_local("all"),
+    "local-copy": async (el) => {
+        const item = S.local.rows.find((row) => row.key === row_key(el));
+        if (item && await copy_text(item.share_link)) {
+            toast("share link copied");
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "local-activate": async (el) => {
+        await act("local/activate", {key: row_key(el)});
+        render_local();
+    },
+    "local-remove": async (el) => {
+        await act("local/remove", {key: row_key(el)});
+        load_local();
+    },
+    "local-add": show_add_dialog,
+    "local-search": () => {
+        const box = $("#local-search");
+        box.hidden = !box.hidden;
+        if (!box.hidden) {
+            $("#local-query").focus();
+        }
+    },
+    "local-row-menu": (el) => open_menu(el, local_menu_items(row_key(el))),
+    "local-more": () => {
+        S.local.limit += 200;
+        render_local();
+    },
+    "toggle-regex": (el) => {
+        S.regex = !S.regex;
+        S.regex_hit = null;
+        set_regex_button(el, S.regex);
+        S.limit = 100;
+        render_table();
+        run_regex(S, "configs");
+    },
+    "local-toggle-regex": (el) => {
+        S.local.regex = !S.local.regex;
+        S.local.regex_hit = null;
+        set_regex_button(el, S.local.regex);
+        S.local.limit = LOCAL_START_LIMIT;
+        render_local();
+        run_regex(S.local, "local");
+    },
+    "toggle-search": () => {
+        S.search_open = !S.search_open;
+        $("#searchbar").hidden = !S.search_open;
+        if (S.search_open) {
+            $("#search").focus();
+        }
+    },
+    "clear-search": () => {
+        $("#search").value = "";
+        S.query = "";
+        run_regex(S, "configs");  // drops the old answer
+        S.search_open = false;
+        $("#searchbar").hidden = true;
+        render_table();
+    },
+    "main-menu": (el) => open_menu(el, main_menu_items()),
+    "row-menu": (el) => open_menu(el, row_menu_items(row_key(el))),
+    "copy": async (el) => {
+        const config = S.configs.find((item) => item.key === row_key(el));
+        if (config && await copy_text(config.share_link)) {
+            toast("share link copied");
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "select-row": (el) => {
+        const scope = scope_of(el);
+        set_selected(scope.state, [row_key(el)], el.checked);
+        scope.render();
+    },
+    "select-visible": (el) => {
+        const scope = scope_of(el);
+        const rows = scope.rows();
+        const all_selected = rows.length > 0 &&
+            rows.every((item) => scope.state.selected.has(item.key));
+        const select = el.tagName === "INPUT" ? el.checked : !all_selected;
+        set_selected(scope.state, rows.map((item) => item.key), select);
+        scope.render();
+    },
+    "clear-selection": (el) => {
+        const scope = scope_of(el);
+        scope.state.selected.clear();
+        scope.state.selecting = false;
+        scope.render();
+    },
+    "select-configs": (el) => {
+        const scope = scope_of(el);
+        scope.state.selecting = !scope.state.selecting;
+        scope.state.selected.clear();
+        scope.render();
+    },
+    "selection-menu": (el) => {
+        const scope = scope_of(el);
+        open_menu(el, selection_menu_items(scope));
+    },
+    "check-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
+        if (keys.length) {
+            act(scope.check_api, {keys: keys, speed: false},
+                "checking " + keys.length + " selected configs...");
+        }
+    },
+    "check-speed-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
+        if (keys.length) {
+            act(scope.check_api, {keys: keys, speed: true},
+                "checking and speed testing " + keys.length + " configs...");
+        }
+    },
+    "copy-selected": async (el) => {
+        const links = selected_items(scope_of(el)).map(
+            (item) => item.share_link);
+        if (links.length && await copy_text(links.join("\n"))) {
+            toast("copied " + links.length + " share links");
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "pin-selected": async () => {
+        const keys = selected_keys(SCOPES.main);
+        if (!keys.length) {
+            return;
+        }
+        await act("pin", {keys: keys, pinned: true},
+            "pinned " + keys.length + " configs");
+    },
+    "unpin-selected": async () => {
+        const keys = selected_keys(SCOPES.main);
+        if (!keys.length) {
+            return;
+        }
+        await act("pin", {keys: keys, pinned: false},
+            "unpinned " + keys.length + " configs");
+    },
+    "remove-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
+        if (!keys.length) {
+            return;
+        }
+        confirm_box("remove " + keys.length + " selected configs" +
+            scope.remove_note + "?", "remove",
+            async () => {
+                const data = await act(scope.remove_api, {keys: keys});
+                if (data) {
+                    scope.state.selected.clear();
+                    scope.state.selecting = false;
+                    toast("removed " + data.count + " configs");
+                    scope.reload();
+                }
+            });
+    },
+    "block-selected": () => {
+        const keys = selected_keys(SCOPES.main);
+        if (!keys.length) {
+            return;
+        }
+        confirm_box("remove and block " + keys.length +
+            " selected configs from future refreshes?", "block",
+            async () => {
+                const data = await act("block", {keys: keys});
+                if (data) {
+                    S.selected.clear();
+                    S.selecting = false;
+                    toast("blocked " + data.count + " configs");
+                }
+            });
+    },
+    "activate": (el) => act("activate", {key: row_key(el)}),
+    "pin": (el) => act("pin", {key: row_key(el)}),
+    "remove": (el) => act("remove", {key: row_key(el)}, "removed"),
+    "block": (el) => act("block", {key: row_key(el)}, "blocked"),
+    "sort": (el) => {
+        const key = el.dataset.name;
+        if (S.sort_key === key) {
+            S.sort_dir = -S.sort_dir;
+        } else {
+            S.sort_key = key;
+            S.sort_dir = key === "name" ? 1 : (key === "time" ? 1 : -1);
+        }
+        render_table();
+    },
+    "more": () => {
+        S.limit += 200;
+        render_table();
+    },
+    "refresh": async () => {
+        if (S.status && S.status.refreshing) {
+            show_refresh_dialog();
+            return;
+        }
+        const data = await act("refresh", {});
+        if (data && !data.ok) {
+            toast("a refresh is already running");
+        }
+    },
+    "clear-failing": () => {
+        const limit = S.status && S.status.max_consecutive_fails || 0;
+        const active_key = S.status && S.status.active_key;
+        const count = limit ? S.configs.filter((item) =>
+            item.consecutive_fails >= limit &&
+            item.key !== active_key).length : 0;
+        if (!count) {
+            toast(limit ? "no configs at the failure limit" :
+                "consecutive-failure removal is disabled");
+            return;
+        }
+        confirm_box("remove " + count + " configs with " + limit +
+            " consecutive failed windows? the active config stays.",
+            "remove", async () => {
+                const data = await act("clear_failing", {});
+                if (data) {
+                    toast("removed " + data.removed + " failing configs");
+                }
+            });
+    },
+    "clear-refresh": () => confirm_box(
+        "remove all configs and refresh from the sources?",
+        "clear and refresh",
+        () => act("clear_refresh", {}, "cleared, refreshing")),
+    "auto-select": () => act("auto_select",
+        {value: !(S.status && S.status.auto_select)}),
+    "settings": show_settings,
+    "back": show_table,
+    "quit": () => confirm_box("shut down v2tired and the proxy?",
+        "shutdown",
+        async () => {
+            await act("quit", {});
+            document.body.innerHTML = "<main><h1>v2tired is shut down</h1>" +
+                "</main>";
+        }),
+    "palette": (el) => {
+        document.documentElement.dataset.palette = el.dataset.name;
+        try {
+            localStorage.setItem("v2tired_palette", el.dataset.name);
+        } catch (error) {
+            // storage may be unavailable
+        }
+        document.querySelectorAll("[data-action=palette]").forEach((item) =>
+            item.classList.toggle("on", item === el));
+    },
+    "save-config": save_config,
+    "unblock": async (el) => {
+        await act("unblock", {key: el.dataset.key});
+        show_settings();
+    },
+    "unblock-all": async () => {
+        await act("unblock", {all: true});
+        show_settings();
+    },
+    "show-logs": show_logs,
+    "show-readme": show_readme,
+    "md-anchor": (el, event) => {
+        // scroll inside the page: the url hash names the page itself
+        event.preventDefault();
+        const target = document.getElementById("md-" + el.dataset.anchor);
+        if (target) {
+            target.scrollIntoView();
+        }
+    },
+    "close-overlay": close_overlay
+};
+
+document.addEventListener("click", (event) => {
+    if (long_pressed) {
+        long_pressed = false;
+        event.preventDefault();
+        return;
+    }
+    const target = event.target.closest("[data-action]");
+    const had_menu = !!$("#menu");
+    const anchor = S.menu_anchor;
+    close_menu();
+    hide_tip();
+    if (!target) {
+        return;
+    }
+    const action = target.dataset.action;
+    if (had_menu && target === anchor) {
+        return;
+    }
+    if (ACTIONS[action]) {
+        ACTIONS[action](target, event);
+    }
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+        close_menu();
+        if (!$("#login")) {
+            close_overlay();
+        }
+    }
+});
+
+// shows the page that the url hash names (settings, readme or the table)
+function route() {
+    const page = location.hash.slice(1) || "table";
+    if (page === S.view) {
+        return;
+    }
+    if (page === "settings") {
+        show_settings();
+    } else if (page === "readme") {
+        show_readme();
+    } else {
+        show_table();
+    }
+}
+window.addEventListener("hashchange", route);
+
+// startup
+function build_shell() {
+    document.body.innerHTML =
+        '<header id="bar"><button class="logo" data-action="home" ' +
+        'data-tip="home">v2tired</button>' +
+        '<div class="bar-actions">' +
+        btn("toggle-search", "search", "search", "icon wide-only") +
+        btn("main-menu", "dots", "menu", "icon") + "</div></header>" +
+        '<div id="progress" style="display:none"><i style="width:0"></i>' +
+        "</div>" +
+        '<div id="searchbar" hidden><input type="text" id="search" ' +
+        'placeholder="search by name or share link" autocomplete="off">' +
+        regex_button_html("toggle-regex", false) +
+        btn("clear-search", "x", "clear search", "icon") + "</div>" +
+        '<div id="strip"></div><main id="view"></main>' +
+        '<div id="toasts"></div><div id="tip" hidden></div>';
+    $("#search").addEventListener("input", (event) => {
+        S.query = event.target.value;
+        S.limit = 100;
+        render_table();
+        if (S.regex) {
+            schedule_regex(S, "configs");
+        }
+    });
+}
+
+function start() {
+    try {
+        let saved = localStorage.getItem("v2tired_palette");
+        if (saved === "sunrise") {
+            saved = "chicken";
+        }
+        if (saved) {
+            document.documentElement.dataset.palette = saved;
+        }
+    } catch (error) {
+        // storage may be unavailable
+    }
+    build_shell();
+    poll().then(route);
+    setInterval(poll, 1500);
+    setInterval(() => {
+        if (S.status) {
+            render_strip();
+        }
+    }, 1000);
+}
+
+start();
+</script>
+</body>
+</html>

@@ -2,8 +2,9 @@
 
 # v2tired
 
-v2tired is a single-file Python tool for Linux and Termux that keeps a SOCKS
-proxy running through the best working V2Ray config it can find.
+v2tired is a Python tool for Linux and Termux that keeps a SOCKS proxy
+running through the best working V2Ray config it can find. The control panel
+page is served from the separate `index.html` file next to the script.
 
 It gathers share links (`vless`, `vmess`, `trojan`, `ss`) from local files and
 URLs, checks each one through a temporary Xray process, and scores them on
@@ -52,6 +53,7 @@ Command line options:
 
 Files next to the script:
 
+- `index.html`: the control panel page (required next to the script).
 - `config.toml`: your settings (described below).
 - `state.toml`: configs, scores, window history, blocked configs and the active
   config. Managed automatically, saved a few seconds after every change.
@@ -91,10 +93,12 @@ when a refresh finishes). It has these phases:
    and when "auto select" is on the proxy switches to the best config whose
    latest check passed.
 
-If every sampled config fails its check, v2tired assumes the problem is your
-connection and not the configs: the previous check times, window histories and
-speed-test results are restored, so a connection-wide outage does not trigger
-config removal or switch the active config.
+A refresh is a **crisis** when every sampled config fails its checks. v2tired
+assumes the problem is the connection rather than all configs: it restores
+the previous check times, window histories and speed-test results, so a
+connection-wide outage does not trigger config removal or switch the active
+config. A crisis caused by a recheck-triggered refresh also enables crisis
+mode, described below.
 
 On Linux and Termux/Android, v2tired also watches the network interfaces
 without requiring extra permissions. If every non-loopback interface is down
@@ -103,8 +107,8 @@ logged as a warning and shown as a panel toast.
 
 ### Recheck of the active config
 
-Every `recheck_active_config_interval_min` minutes (skipped while a refresh is
-running):
+Every `recheck_interval_min` minutes (skipped while a refresh is running).
+Set it to `0` to disable periodic rechecks:
 
 - With an active config: it is checked again. If it passes, nothing else
   happens. If it fails, the highest-scoring other config whose latest check
@@ -112,9 +116,17 @@ running):
   refresh starts.
 - Without an active config: the highest-scoring config is checked. If it
   passes, it becomes active. Otherwise a refresh starts.
-- If a refresh is already running, the steps above are skipped. Instead, if no
-  config is active, we select the one with the highest score so far.
+- If a refresh is already running, the normal recheck steps above are skipped.
+  Instead, if no config is active, we select the one with the highest score
+  so far.
 
+When a recheck-triggered refresh becomes a crisis, v2tired enters crisis mode
+for `crisis_timeout_min` minutes. During that time, rechecks only check
+`crisis_check_urls` directly, without Xray or the SOCKS proxy. If every URL
+passes, crisis mode ends and a refresh starts unless one is already running.
+A failed crisis check leaves crisis mode active until another recheck succeeds
+or the timeout expires, when v2tired logs that crisis mode timed out. The
+regular `refresh_interval_min` timer continues normally during crisis mode.
 Both timers (refresh and recheck) use a clock that is not affected by changes
 of the system time and keeps counting while the device sleeps
 (`CLOCK_BOOTTIME`, or the monotonic clock where it is not available). This
@@ -180,8 +192,14 @@ Keys marked "required" must be present. All others have the default shown.
 
 - `refresh_interval_min` (required): minutes between refreshes, counted from
   the end of the previous refresh. Default file: `60`.
-- `recheck_active_config_interval_min`: minutes between rechecks of the active
-  config. Default: `2.0`.
+- `recheck_interval_min`: minutes between rechecks of the active config.
+  `0` disables periodic rechecks. Default: `1`.
+- `crisis_timeout_min`: minutes before crisis mode ends automatically.
+  Default: `10`.
+- `crisis_check_urls`: a non-empty list of `{ url, status_code?, md5? }`
+  tables, checked directly during crisis mode. The same response rules as
+  `check_urls` apply. Default: `https://www.google.com/generate_204` with
+  `status_code = 204`.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
   per refresh. `0` means no limit. Default: `1000`.
 - `n_recorded_windows`: how many of the latest `refresh_interval_min`-minute
@@ -323,8 +341,9 @@ tcp_fast_open = true
   `false`.
 
 Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
-renamed to `refresh_interval_min` and `recheck_active_config_interval_min` and
-now count minutes. Rename `n_recorded_checks_for_bonus` to `n_recorded_checks`, then
+renamed to `refresh_interval_min` and `recheck_interval_min` and now count
+minutes. `recheck_active_config_interval_min` was renamed to
+`recheck_interval_min`. Rename `n_recorded_checks_for_bonus` to `n_recorded_checks`, then
 rename `n_recorded_checks` to `n_recorded_windows`. Rename `top_configs_to_speed_test` to
 `top_configs_to_speed_test_after_refresh`; its default is now `0`. Rename
 `check_url` to `check_urls` and `speed_test_url` to `speed_test_urls`, and wrap
@@ -415,11 +434,11 @@ repeatedly failing active config is replaced, it can be removed. Set
 `max_consecutive_fails = 0` to disable this removal rule; this is also required
 when `n_recorded_windows = 0`.
 
-If a full refresh sample fails every check, v2tired restores the previous
-check times, window histories and speed-test results because it assumes the
-connection may be down. That refresh behaves as if its check phase never ran:
-it does not advance the consecutive-failure streak or switch the active
-config.
+A refresh that fails every sampled check is a **crisis**. v2tired restores the
+previous check times, window histories and speed-test results because it
+assumes the connection may be down. That refresh behaves as if its check phase
+never ran: it does not advance the consecutive-failure streak or switch the
+active config.
 
 ### How scores are used
 
