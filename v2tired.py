@@ -4735,14 +4735,15 @@ def main(argv: list[str] | None = None) -> int:
 
 # the control panel web page (one self-contained document)
 
-FAVICON_SVG: str = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64">
+FAVICON_SVG: str = """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64">
   <g id="Layer_1" data-name="Layer 1">
     <rect x="0" y="0" width="64" height="64" fill="#000000"/>
     <circle cx="32" cy="32" r="32" fill="#ffffff"/>
-    <circle cx="18" cy="22" r="6" fill="#000000"/>
-    <circle cx="46" cy="22" r="6" fill="#000000"/>
-    <circle cx="32" cy="50" r="6" fill="#000000"/>
-    <polygon points="18,22 46,22 32,50" fill="none" stroke="#000000" stroke-width="3" stroke-miterlimit="10"/>
+    <circle cx="18" cy="21" r="6" fill="#000000"/>
+    <circle cx="46" cy="21" r="6" fill="#000000"/>
+    <circle cx="32" cy="49" r="6" fill="#000000"/>
+    <polygon points="18,21 46,21 32,49" fill="none" stroke="#000000" stroke-width="3" stroke-miterlimit="10"/>
   </g>
 </svg>"""
 
