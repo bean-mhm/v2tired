@@ -447,11 +447,13 @@ Log in with the panel password, then:
   has run, and `failed` when the latest check or speed test failed.
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
-  block all selected configs. Clearing the selection hides the checkboxes.
+  block all selected configs. Selected configs stay at the top of the list
+  (below the active config, above the pinned ones) until you unselect them.
+  Clearing the selection hides the checkboxes.
 - The main menu can start or cancel a refresh, show logs, clear everything
   and refresh, clear configs at the consecutive-failure limit, copy working
   or all configs into `local-configs.txt`, toggle "auto select highest score",
-  open the settings, or shut v2tired down.
+  show this README.md, open the settings, or shut v2tired down.
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `config.toml`
   editor (including routing rules) and the list of blocked configs. The logs
@@ -461,7 +463,14 @@ Log in with the panel password, then:
   entries first and "show more" adds 200 each time. The add button takes any
   pasted text: valid share links are added, everything else is ignored. The
   links are always saved to `local-configs.txt`, but a link that the add
-  filters reject is not added to the config list.
+  filters reject is not added to the config list. The select button next to
+  it works like "select configs" on the home page: select entries to check,
+  check and speed test, copy or remove them (pinning and blocking are only
+  for the home page), with the same "select all matching" button.
+- "show README.md" in the main menu shows this file, read from the script's
+  folder each time, with formatting. Images next to it (a relative path
+  such as `docs/panel.png`) are served from that folder, and no extra
+  download is needed.
 
 ### Search
 

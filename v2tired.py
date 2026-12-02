@@ -3186,26 +3186,28 @@ def local_add(links: list) -> int:
         return len(fresh)
 
 
-def local_remove(key: str) -> bool:
-    """drop the lines of the local file that hold the given config."""
+def local_remove(keys: set) -> int:
+    """drop the lines of the local file that hold any of the given configs.
+
+    returns how many of the given configs were found.
+    """
     with LOCAL_LOCK:
         kept: list = []
-        removed = False
+        found: set = set()
         for line in read_local_text().splitlines():
-            found = [make_config(x) for x in LINK_PATTERN.findall(line)]
-            if any(c is not None and c.key == key for c in found):
-                removed = True
+            hits = {
+                config.key
+                for config in map(make_config, LINK_PATTERN.findall(line))
+                if config is not None and config.key in keys
+            }
+            if hits:
+                found |= hits
                 continue
             kept.append(line)
-        if removed:
+        if found:
             text = "\n".join(kept) + ("\n" if kept else "")
             write_text_atomic(LOCAL_CONFIGS_PATH, text)
-        return removed
-
-
-def local_clear() -> None:
-    with LOCAL_LOCK:
-        write_text_atomic(LOCAL_CONFIGS_PATH, "")
+        return len(found)
 
 
 def activate_local(key: str) -> bool:
@@ -3962,6 +3964,18 @@ def scheduler_loop() -> None:
 
 # control panel http server and api (step 5 and 8)
 
+README_PATH: str = os.path.join(SCRIPT_DIR, "README.md")
+# images that README.md refers to by a relative path are served from here
+README_FILES_PREFIX: str = "/readme-files/"
+README_IMAGE_TYPES: dict = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+}
 SESSION_COOKIE: str = "v2tired_session"
 MAX_SESSIONS: int = 64
 sessions: dict = {}  # login token -> login time, oldest first
@@ -4244,20 +4258,34 @@ def api_local_add(body: dict) -> dict:
 
 def api_local_remove(body: dict) -> dict:
     try:
-        removed = local_remove(str(body.get("key", "")))
+        removed = local_remove(set(keys_from_body(body)))
     except OSError as error:
         raise ApiError(f"cannot write local-configs.txt: {error}") from error
     if not removed:
         raise ApiError("config not found in local-configs.txt", 404)
-    return {"ok": True}
+    return {"ok": True, "count": removed}
 
 
-def api_local_clear(_body: dict) -> dict:
-    try:
-        local_clear()
-    except OSError as error:
-        raise ApiError(f"cannot write local-configs.txt: {error}") from error
-    return {"ok": True}
+def api_local_check(body: dict) -> dict:
+    """check selected local configs, like api_check does for the list.
+
+    like activate_local, a local config that is missing from the config
+    list joins it first, so that it can be checked.
+    """
+    wanted = set(keys_from_body(body))
+    rows = [row for row in local_entries() if row["key"] in wanted]
+    if not rows:
+        raise ApiError("config not found in local-configs.txt", 404)
+    with STATE_LOCK:
+        added = False
+        for row in rows:
+            config = make_config(row["share_link"])
+            if config is not None and find_config(config.key) is None:
+                configs.append(config)
+                added = True
+        if added:
+            bump_rev()
+    return api_check(body)
 
 
 def api_local_activate(body: dict) -> dict:
@@ -4281,6 +4309,16 @@ def api_local_from_configs(body: dict) -> dict:
     except OSError as error:
         raise ApiError(f"cannot write local-configs.txt: {error}") from error
     return {"ok": True, "added": added, "total": len(links)}
+
+
+def api_readme(_query: dict) -> dict:
+    """the text of README.md next to the script, for the readme page."""
+    try:
+        with open(README_PATH, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        raise ApiError("README.md not found next to v2tired.py", 404) from None
+    return {"name": os.path.basename(README_PATH), "text": text}
 
 
 def api_settings_get(_query: dict) -> dict:
@@ -4396,6 +4434,7 @@ GET_ROUTES: dict = {
     "/api/logs": api_logs,
     "/api/settings": api_settings_get,
     "/api/local": api_local_list,
+    "/api/readme": api_readme,
 }
 POST_ROUTES: dict = {
     "/api/activate": api_activate,
@@ -4413,7 +4452,7 @@ POST_ROUTES: dict = {
     "/api/search": api_search,
     "/api/local/add": api_local_add,
     "/api/local/remove": api_local_remove,
-    "/api/local/clear": api_local_clear,
+    "/api/local/check": api_local_check,
     "/api/local/activate": api_local_activate,
     "/api/local/from_configs": api_local_from_configs,
 }
@@ -4434,6 +4473,7 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
         content_type: str,
         cookie: str = "",
         cache: str = "no-store",
+        locked_down: bool = False,
     ) -> None:
         try:
             self.send_response(status)
@@ -4444,6 +4484,12 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Frame-Options", "DENY")
             if cookie:
                 self.send_header("Set-Cookie", cookie)
+            if locked_down:
+                # a file opened on its own (e.g. an svg) must not run code
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                )
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -4469,6 +4515,23 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
         self.send_bytes(
             200, body, "font/ttf", cache="public, max-age=86400"
         )
+
+    def send_readme_file(self, relative: str) -> None:
+        """serve an image of the readme page (whitelist, no traversal)."""
+        name = urllib.parse.unquote(relative)
+        kind = README_IMAGE_TYPES.get(os.path.splitext(name)[1].lower())
+        try:
+            root = os.path.realpath(SCRIPT_DIR)
+            path = os.path.realpath(os.path.join(root, *name.split("/")))
+            inside = os.path.commonpath([root, path]) == root
+            if kind is None or not inside:
+                raise OSError("not an image of the script directory")
+            with open(path, "rb") as handle:
+                body = handle.read()
+        except (OSError, ValueError):
+            self.send_json(404, {"error": "not found"})
+            return
+        self.send_bytes(200, body, kind, locked_down=True)
 
     def session_token(self) -> str:
         for part in self.headers.get("Cookie", "").split(";"):
@@ -4500,6 +4563,12 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/fonts/"):
             self.send_font(parsed.path[len("/fonts/"):])
+            return
+        if parsed.path.startswith(README_FILES_PREFIX):
+            if not self.is_authorized():
+                self.send_json(401, {"error": "login required"})
+                return
+            self.send_readme_file(parsed.path[len(README_FILES_PREFIX):])
             return
         handler = GET_ROUTES.get(parsed.path)
         if handler is None:
@@ -5070,6 +5139,58 @@ INDEX_HEAD: str = r"""<!doctype html>
     .tk-k { font-weight: 700; }
     .tk-h { background: var(--pop); color: var(--on-pop); font-weight: 700; }
 
+    /* markdown (README.md page) */
+    .md { overflow-wrap: anywhere; }
+    .md > :first-child { margin-top: 0; }
+    .md > :last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+      margin: 1.5em 0 0.6em; line-height: 1.25; scroll-margin-top: 76px; }
+    .md h1 { font-size: 26px; padding-bottom: 6px;
+      border-bottom: var(--bd) solid var(--ink); }
+    .md h2 { font-size: 21px; padding-bottom: 4px;
+      border-bottom: 2px solid var(--ink); }
+    .md h3 { font-size: 18px; } .md h4 { font-size: 16px; }
+    .md h5, .md h6 { font-size: 14px; }
+    .md p, .md ul, .md ol, .md pre, .md blockquote, .md .table-wrap,
+    .md .md-alert { margin: 0 0 14px; }
+    .md ul, .md ol { padding-left: 26px; }
+    .md li > ul, .md li > ol { margin: 4px 0 0; }
+    .md li + li { margin-top: 4px; }
+    .md li.task { list-style: none; margin-left: -26px; }
+    .md li.task .nb-check { width: 20px; height: 20px; margin-right: 8px;
+      pointer-events: none; }
+    .md a { color: var(--pop2); font-weight: 700;
+      text-underline-offset: 3px; }
+    .md a:hover { background: var(--tint); }
+    .md code { font: 0.9em var(--mono); background: var(--tint);
+      padding: 1px 5px; }
+    .md pre { background: var(--paper); border: 2px solid var(--ink);
+      padding: 12px; overflow-x: auto; }
+    .md pre code { font: 13px/1.5 var(--mono); background: none; padding: 0;
+      overflow-wrap: normal; white-space: pre; }
+    .md blockquote { padding: 4px 14px; border-left: 6px solid var(--pop);
+      background: var(--paper); }
+    .md blockquote > :first-child, .md .md-alert > :nth-child(2) {
+      margin-top: 0; }
+    .md blockquote > :last-child, .md .md-alert > :last-child {
+      margin-bottom: 0; }
+    .md .md-alert { padding: 8px 14px; border: 2px solid var(--ink);
+      border-left: 8px solid var(--alert, var(--pop2));
+      background: var(--paper); }
+    .md .md-alert-title { margin: 0 0 6px; font-weight: 700;
+      text-transform: uppercase; font-size: 13px; letter-spacing: 0.5px;
+      color: var(--alert, var(--pop2)); }
+    .md .md-warning { --alert: chocolate; }
+    .md .md-caution { --alert: crimson; }
+    [data-palette="raven"] .md .md-warning { --alert: darkorange; }
+    [data-palette="raven"] .md .md-caution { --alert: indianred; }
+    .md hr { border: 0; border-top: var(--bd) solid var(--ink);
+      margin: 22px 0; }
+    .md img { max-width: 100%; height: auto; }
+    .md table { table-layout: auto; width: max-content; min-width: 100%; }
+    .md th { cursor: default; white-space: normal; }
+    .md tbody tr:last-child td { border-bottom: 0; }
+
     /* narrow screens */
     @media (max-width: 760px) {
       .acts { display: none; }
@@ -5129,7 +5250,8 @@ const ICONS = {
     check: '<path d="M4 12l5 5 11-11"/>',
     select: '<rect x="3" y="3" width="18" height="18"/>' +
         '<path d="M7 12l3 3 7-8"/>',
-    plus: '<path d="M12 4v16M4 12h16"/>'
+    plus: '<path d="M12 4v16M4 12h16"/>',
+    doc: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'
 };
 
 const LOCAL_START_LIMIT = 3;
@@ -5144,12 +5266,36 @@ const S = {
     log_session: 0, log_loading: false,
     local: {
         rows: [], query: "", regex: false, regex_hit: null,
-        regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT
+        regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT,
+        selected: new Set(), selecting: false
     },
     table_html: null, selected: new Set(), selecting: false
 };
 
 const $ = (selector) => document.querySelector(selector);
+
+// the two lists with a selection mode: the configs of the home page and the
+// local configs of the settings. both keep their selection in state.selected
+// and state.selecting, and share the selection code below. buttons and menu
+// items carry data-scope to say which list they belong to.
+const SCOPES = {
+    main: {
+        name: "main", state: S, items: () => S.configs,
+        rows: () => visible_configs(), render: () => render_table(),
+        check_api: "check", remove_api: "remove", remove_note: "",
+        reload: () => {}
+    },
+    local: {
+        name: "local", state: S.local, items: () => S.local.rows,
+        rows: () => visible_local(), render: () => render_local(),
+        check_api: "local/check", remove_api: "local/remove",
+        remove_note: " from local-configs.txt", reload: () => load_local()
+    }
+};
+
+function scope_of(element) {
+    return SCOPES[element.dataset.scope] || SCOPES.main;
+}
 
 function esc(text) {
     const map = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
@@ -5380,7 +5526,8 @@ function open_menu(anchor, items) {
     menu.innerHTML = items.map((item) => {
         return '<button data-action="' + item.action + '" data-key="' +
             esc(item.key || "") + '" data-name="' + esc(item.name || "") +
-            '" data-label="' + esc(item.id || "") + '">' +
+            '" data-label="' + esc(item.id || "") + '" data-scope="' +
+            esc(item.scope || "") + '">' +
             icon(item.icon) + "<span>" + esc(item.label) + "</span></button>";
     }).join("");
     document.body.appendChild(menu);
@@ -5448,27 +5595,39 @@ function main_menu_items() {
         label: "auto select highest score: " + (on ? "on" : "off")});
     items.push({action: "show-logs", icon: "terminal",
         label: "show logs"});
+    items.push({action: "show-readme", icon: "doc",
+        label: "show README.md"});
     items.push({action: "settings", icon: "sliders", label: "settings"});
     items.push({action: "quit", icon: "power", label: "shutdown"});
     return items;
 }
 
-function selection_menu_items() {
-    const selected = selected_configs();
-    const all_pinned = selected.length > 0 &&
-        selected.every((item) => item.pinned);
-    return [
+function selection_menu_items(scope) {
+    const items = [
         {action: "check-selected", icon: "check", label: "check selected"},
         {action: "check-speed-selected", icon: "bolt",
             label: "check + speed test selected"},
         {action: "copy-selected", icon: "copy",
-            label: "copy selected share links"},
-        {action: all_pinned ? "unpin-selected" : "pin-selected",
-            icon: all_pinned ? "pin_on" : "pin",
-            label: all_pinned ? "unpin selected" : "pin selected"},
-        {action: "remove-selected", icon: "trash", label: "remove selected"},
-        {action: "block-selected", icon: "block", label: "block selected"}
+            label: "copy selected share links"}
     ];
+
+    // pinning and blocking belong to the config list, not to the file
+    const main = scope === SCOPES.main;
+    const selected = selected_items(scope);
+    const all_pinned = selected.length > 0 &&
+        selected.every((item) => item.pinned);
+    if (main) {
+        items.push({action: all_pinned ? "unpin-selected" : "pin-selected",
+            icon: all_pinned ? "pin_on" : "pin",
+            label: all_pinned ? "unpin selected" : "pin selected"});
+    }
+    items.push({action: "remove-selected", icon: "trash",
+        label: "remove selected"});
+    if (main) {
+        items.push({action: "block-selected", icon: "block",
+            label: "block selected"});
+    }
+    return items.map((item) => Object.assign(item, {scope: scope.name}));
 }
 
 function row_menu_items(key) {
@@ -5883,6 +6042,13 @@ function visible_configs() {
         if (left_active !== right_active) {
             return left_active ? -1 : 1;
         }
+
+        // selected configs stay on top until they get unselected
+        const left_selected = S.selected.has(a[0].key);
+        const right_selected = S.selected.has(b[0].key);
+        if (left_selected !== right_selected) {
+            return left_selected ? -1 : 1;
+        }
         if (a[0].pinned !== b[0].pinned) {
             return a[0].pinned ? -1 : 1;
         }
@@ -5898,29 +6064,86 @@ function visible_configs() {
     }).map((pair) => pair[0]);
 }
 
-function selected_configs() {
-    return S.configs.filter((item) => S.selected.has(item.key));
+function selected_items(scope) {
+    return scope.items().filter((item) => scope.state.selected.has(item.key));
 }
 
-function selected_keys() {
-    return Array.from(S.selected);
+function selected_keys(scope) {
+    return Array.from(scope.state.selected);
 }
 
-function selection_bar_html(rows) {
-    const count = S.selected.size;
-    if (!S.selecting || !count) {
+// selects or unselects keys, and leaves the selection mode when none is left
+function set_selected(state, keys, on) {
+    keys.forEach((key) => {
+        if (on) {
+            state.selected.add(key);
+        } else {
+            state.selected.delete(key);
+        }
+    });
+    if (!state.selected.size) {
+        state.selecting = false;
+    }
+}
+
+// forgets selected keys that are gone from items (after a reload)
+function prune_selection(state, items) {
+    const had_selected = state.selected.size > 0;
+    const keys = new Set(items.map((item) => item.key));
+    state.selected = new Set(
+        Array.from(state.selected).filter((key) => keys.has(key))
+    );
+    if (had_selected && !state.selected.size) {
+        state.selecting = false;
+    }
+}
+
+function selection_bar_html(scope, rows) {
+    const state = scope.state;
+    const count = state.selected.size;
+    if (!state.selecting || !count) {
         return "";
     }
     const all_shown = rows.length > 0 &&
-        rows.every((item) => S.selected.has(item.key));
+        rows.every((item) => state.selected.has(item.key));
+    const attrs = 'data-scope="' + scope.name + '"';
     return '<div class="selection-bar"><span><b>' + count +
         "</b> selected</span>" +
         '<span class="grow"></span>' +
-        btn("selection-menu", "dots", "selected actions") +
-        '<button class="btn" data-action="select-visible">' +
+        btn("selection-menu", "dots", "selected actions", "", attrs) +
+        '<button class="btn" data-action="select-visible" ' + attrs + ">" +
         (all_shown ? "unselect all matching" : "select all matching") +
-        btn("clear-selection", "x", "clear selection", "icon") +
+        "</button>" +
+        btn("clear-selection", "x", "clear selection", "icon", attrs) +
         "</div>";
+}
+
+// the checkbox cell of a row and the select-all cell of the table head
+function select_cell_html(scope, key) {
+    return '<td class="select-col"><input type="checkbox" ' +
+        'class="nb-check" data-action="select-row" data-scope="' +
+        scope.name + '" data-key="' + esc(key) + '" ' +
+        (scope.state.selected.has(key) ? "checked " : "") +
+        'aria-label="select config"></td>';
+}
+
+function select_head_html(scope, rows) {
+    const all_selected = rows.length > 0 &&
+        rows.every((item) => scope.state.selected.has(item.key));
+    return '<th class="plain select-col"><input type="checkbox" ' +
+        'class="nb-check" data-action="select-visible" data-scope="' +
+        scope.name + '" ' + (all_selected ? "checked " : "") +
+        'aria-label="select all shown"></th>';
+}
+
+// the select-all checkbox shows a dash when only some rows are selected
+function mark_partial_selection(scope, container, rows) {
+    const box = container.querySelector("input[data-action=select-visible]");
+    if (box) {
+        const picked = rows.filter((item) =>
+            scope.state.selected.has(item.key)).length;
+        box.indeterminate = picked > 0 && picked < rows.length;
+    }
 }
 
 function row_html(config) {
@@ -5936,11 +6159,8 @@ function row_html(config) {
     ].filter(Boolean).join(" ");
     return '<tr data-key="' + esc(config.key) + '"' +
         (classes ? ' class="' + classes + '"' : "") + ">" +
-        (S.selecting ? '<td class="select-col"><input type="checkbox" ' +
-        'class="nb-check" ' +
-        'data-action="select-row" data-key="' + esc(config.key) + '" ' +
-        (selected ? "checked " : "") +
-        'aria-label="select config"></td>' : "") + "<td>" +
+        (S.selecting ? select_cell_html(SCOPES.main, config.key) : "") +
+        "<td>" +
         '<div class="name-cell">' +
         (pinned ? '<span class="pinned-mark" aria-label="pinned">' +
             icon("pin") + "</span>" : "") +
@@ -5977,11 +6197,7 @@ function render_table() {
     }
     const rows = visible_configs();
     const shown = rows.slice(0, S.limit);
-    const all_shown_selected = rows.length > 0 &&
-        rows.every((item) => S.selected.has(item.key));
-    const any_shown_selected =
-        rows.some((item) => S.selected.has(item.key));
-    let html = selection_bar_html(rows);
+    let html = selection_bar_html(SCOPES.main, rows);
     if (!rows.length) {
         html += '<div class="empty">' + (S.configs.length ?
             (make_matcher(S).error || "no configs match your search") :
@@ -5996,11 +6212,7 @@ function render_table() {
             '<col class="w-time"><col class="w-speed">' +
             '<col class="w-act"></colgroup>' +
             "<thead><tr>" +
-            (S.selecting ? '<th class="plain select-col">' +
-            '<input type="checkbox" class="nb-check" ' +
-            'data-action="select-visible" ' +
-            (all_shown_selected ? "checked " : "") +
-            'aria-label="select all shown"></th>' : "") +
+            (S.selecting ? select_head_html(SCOPES.main, rows) : "") +
             head_html("name", "name") + head_html("score", "score") +
             head_html("time", "check time") + head_html("speed", "speed") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
@@ -6019,10 +6231,7 @@ function render_table() {
     const scroll_left = previous ? previous.scrollLeft : 0;
     $("#view").innerHTML = html;
     S.table_html = html;
-    const select_all = $("#view input[data-action=select-visible]");
-    if (select_all) {
-        select_all.indeterminate = any_shown_selected && !all_shown_selected;
-    }
+    mark_partial_selection(SCOPES.main, $("#view"), rows);
     const wrap = $("#view .table-wrap");
     if (wrap && scroll_left) {
         wrap.scrollLeft = scroll_left;
@@ -6073,14 +6282,7 @@ async function poll() {
             const data = await api("configs");
             S.configs = data.configs;
             S.rev = data.rev;
-            const had_selected = S.selected.size > 0;
-            const keys = new Set(S.configs.map((item) => item.key));
-            S.selected = new Set(
-                Array.from(S.selected).filter((key) => keys.has(key))
-            );
-            if (had_selected && !S.selected.size) {
-                S.selecting = false;
-            }
+            prune_selection(S, S.configs);
             render_table();
             if (S.regex && S.query) {
                 run_regex(S, "configs");  // new configs may match
@@ -6184,7 +6386,8 @@ async function show_settings() {
         swatch("raven", "#2646eb", "#000000") + "</div></section>" +
         '<section class="card"><div class="card-head">' +
         "<h2>local configs</h2>" + '<div class="card-tools">' +
-        btn("local-clear", "trash", "clear all local configs") +
+        btn("select-configs", "select", "select configs", "",
+            'id="local-select" data-scope="local" aria-pressed="false"') +
         btn("local-add", "plus", "add share links") +
         btn("local-search", "search", "search local configs") +
         "</div></div>" + '<p class="hint">always included in every ' +
@@ -6217,6 +6420,8 @@ async function show_settings() {
     S.local.regex = false;
     S.local.regex_hit = null;
     S.local.regex_seq++;  // ignore answers that are still on their way
+    S.local.selected = new Set();
+    S.local.selecting = false;
     $("#view").innerHTML = html;
     $("#cfg-text").value = data.config_toml;
     setup_editor();
@@ -6239,6 +6444,7 @@ async function load_local() {
     } catch (error) {
         return;
     }
+    prune_selection(S.local, S.local.rows);
     render_local();
     if (S.local.regex && S.local.query) {
         run_regex(S.local, "local");
@@ -6247,8 +6453,15 @@ async function load_local() {
 
 function local_row_html(item) {
     const active = S.status && item.key === S.status.active_key;
+    const selected = S.local.selected.has(item.key);
+    const classes = [
+        active ? "active" : "",
+        selected ? "selected" : ""
+    ].filter(Boolean).join(" ");
     return '<tr data-key="' + esc(item.key) + '"' +
-        (active ? ' class="active"' : "") + "><td>" +
+        (classes ? ' class="' + classes + '"' : "") + ">" +
+        (S.local.selecting ? select_cell_html(SCOPES.local, item.key) : "") +
+        "<td>" +
         '<div class="clamp">' + esc(item.name) + "</div></td>" +
         '<td class="act-col"><div class="act-cell"><div class="acts">' +
         btn("local-copy", "copy", "copy share link") +
@@ -6259,11 +6472,8 @@ function local_row_html(item) {
             "row-more narrow-only") + "</div></td></tr>";
 }
 
-function render_local() {
-    const box = $("#local-box");
-    if (!box) {
-        return;
-    }
+// the local configs that match the search, selected ones first
+function visible_local() {
     const matcher = make_matcher(S.local);
     const query_box = $("#local-query");
     if (query_box) {
@@ -6271,15 +6481,39 @@ function render_local() {
         query_box.title = matcher.error;
     }
     const rows = S.local.rows.filter(matcher.test);
+    const picked = (item) => S.local.selected.has(item.key);
+    return rows.filter(picked).concat(
+        rows.filter((item) => !picked(item))
+    );
+}
+
+function render_local() {
+    const box = $("#local-box");
+    if (!box) {
+        return;
+    }
+
+    // the toggle button of the settings shows whether the mode is on
+    const toggle = $("#local-select");
+    const label = S.local.selecting ? "cancel selection" : "select configs";
+    toggle.classList.toggle("on", S.local.selecting);
+    toggle.setAttribute("aria-pressed", S.local.selecting ? "true" : "false");
+    toggle.dataset.tip = label;
+    toggle.setAttribute("aria-label", label);
+
+    const rows = visible_local();
+    let html = selection_bar_html(SCOPES.local, rows);
     if (!rows.length) {
-        box.innerHTML = '<div class="empty">' + (S.local.rows.length ?
-            (matcher.error || "no matches") : "no local configs") +
-            "</div>";
+        box.innerHTML = html + '<div class="empty">' + (S.local.rows.length ?
+            (make_matcher(S.local).error || "no matches") :
+            "no local configs") + "</div>";
         return;
     }
     const shown = rows.slice(0, S.local.limit);
-    let html = '<div class="table-wrap"><table><colgroup><col>' +
-        '<col class="w-lact"></colgroup><thead><tr>' +
+    html += '<div class="table-wrap"><table><colgroup>' +
+        (S.local.selecting ? '<col class="w-select">' : "") +
+        '<col><col class="w-lact"></colgroup><thead><tr>' +
+        (S.local.selecting ? select_head_html(SCOPES.local, rows) : "") +
         '<th class="plain">name</th><th class="plain act-col"></th>' +
         "</tr></thead>" +
         "<tbody>" + shown.map(local_row_html).join("") +
@@ -6292,6 +6526,7 @@ function render_local() {
     const previous = box.querySelector(".table-wrap");
     const scroll_left = previous ? previous.scrollLeft : 0;
     box.innerHTML = html;
+    mark_partial_selection(SCOPES.local, box, rows);
     const wrap = box.querySelector(".table-wrap");
     if (wrap && scroll_left) {
         wrap.scrollLeft = scroll_left;
@@ -6360,6 +6595,715 @@ async function save_config() {
     }
 }
 
+// markdown (the README.md page). a small renderer for what readmes use:
+// headings, paragraphs, nested and task lists, tables, code blocks, quotes,
+// github alerts, rules, links, images and emphasis. raw html is never passed
+// through, it is shown as text. urls are checked before they reach an href.
+const MD_FILES = "/readme-files/";
+const MD_ALERTS = {
+    note: "Note", tip: "Tip", important: "Important",
+    warning: "Warning", caution: "Caution"
+};
+const MD_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MD_HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const MD_RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const MD_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:( +)(.*)|)$/;
+const MD_DELIM =
+    /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const MD_ESCAPABLE = /\\([!-\/:-@\[-`{-~])/g;
+const md_decoder = document.createElement("textarea");
+
+// turns html entities (&amp; and so on) into the text they stand for
+function md_decode(text) {
+    md_decoder.innerHTML = text;
+    return md_decoder.value;
+}
+
+function md_indent(line) {
+    return line.length - line.trimStart().length;
+}
+
+function md_is_delimiter(line) {
+    return line.includes("|") && MD_DELIM.test(line);
+}
+
+function md_is_fence(line) {
+    const match = MD_FENCE.exec(line);
+    return Boolean(match) && !(match[1][0] === "`" && match[2].includes("`"));
+}
+
+// true for a line that ends a paragraph or a lazy continuation line
+function md_starts_block(line) {
+    if (MD_HEADING.test(line) || MD_RULE.test(line) ||
+        /^ {0,3}>/.test(line) || md_is_fence(line)) {
+        return true;
+    }
+
+    // only a bullet or "1." with some text can interrupt a paragraph
+    const item = MD_ITEM.exec(line);
+    return Boolean(item) && Boolean(item[4]) && item[4].trim() !== "" &&
+        (!/\d/.test(item[2]) || parseInt(item[2], 10) === 1);
+}
+
+// checks a link or image address. returns null when it is not allowed.
+// relative image paths are served from the folder of README.md.
+function md_url(dest, image) {
+    const url = dest.trim().replace(MD_ESCAPABLE, "$1");
+    if (url.startsWith("#")) {
+        return image ? null : {href: url, anchor: url.slice(1)};
+    }
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url);
+    if (scheme) {
+        const name = scheme[1].toLowerCase();
+        if (name === "http" || name === "https" ||
+            (name === "mailto" && !image)) {
+            return {href: url};
+        }
+        if (image && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(url)) {
+            return {href: url};
+        }
+        return null;
+    }
+    if (url.startsWith("//")) {
+        return {href: url};
+    }
+    if (image && url) {
+        return {href: MD_FILES + url.replace(/^(?:\.?\/)+/, "")
+            .replace(/ /g, "%20")};
+    }
+    return null;
+}
+
+function md_restore(text, stash) {
+    // stashed pieces can hold other stashed pieces, so repeat
+    while (text.includes("\u0000")) {
+        text = text.replace(/\u0000(\d+)\u0000/g, (all, index) =>
+            stash[Number(index)]);
+    }
+    return text;
+}
+
+function md_ref_key(label) {
+    return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+// index of the "]" that closes the "[" at open, or -1
+function md_find_close(text, open) {
+    let depth = 0;
+    for (let i = open; i < text.length; i++) {
+        if (text[i] === "\\") {
+            i++;
+        } else if (text[i] === "[") {
+            depth++;
+        } else if (text[i] === "]") {
+            depth--;
+            if (depth === 0) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+// reads (destination "title") at text[pos]. returns null when it is not one
+function md_link_tail(text, pos) {
+    if (text[pos] !== "(") {
+        return null;
+    }
+    let i = pos + 1;
+    const skip = () => {
+        while (i < text.length && /\s/.test(text[i])) {
+            i++;
+        }
+    };
+    skip();
+    let dest = "";
+    if (text[i] === "<") {
+        const end = text.indexOf(">", i);
+        if (end < 0 || text.slice(i, end).includes("\n")) {
+            return null;
+        }
+        dest = text.slice(i + 1, end);
+        i = end + 1;
+    } else {
+        let depth = 0;
+        while (i < text.length && !/\s/.test(text[i])) {
+            if (text[i] === "(") {
+                depth++;
+            } else if (text[i] === ")") {
+                if (depth === 0) {
+                    break;
+                }
+                depth--;
+            }
+            dest += text[i];
+            i++;
+        }
+    }
+    skip();
+    let title = "";
+    if (text[i] === '"' || text[i] === "'" || text[i] === "(") {
+        const closer = text[i] === "(" ? ")" : text[i];
+        const end = text.indexOf(closer, i + 1);
+        if (end < 0) {
+            return null;
+        }
+        title = text.slice(i + 1, end);
+        i = end + 1;
+        skip();
+    }
+    if (text[i] !== ")") {
+        return null;
+    }
+    return {dest: dest, title: title, end: i + 1};
+}
+
+// html of one link or image
+function md_link_html(found, image, ctx, stash) {
+    const inner = md_inline(found.label, ctx, stash);
+    const url = md_url(found.dest, image);
+    const title = found.title ? ' title="' + esc(found.title) + '"' : "";
+    if (image) {
+        const alt = md_restore(inner, stash).replace(/<[^>]*>/g, "");
+        if (!url) {
+            return alt;
+        }
+        return '<img src="' + esc(url.href) + '" alt="' + alt + '"' +
+            title + ' loading="lazy">';
+    }
+    if (!url) {
+        return inner;  // relative links lead nowhere in the panel
+    }
+    if (url.anchor !== undefined) {
+        let slug = url.anchor;
+        try {
+            slug = decodeURIComponent(slug);
+        } catch (error) {
+            // keep the text as written
+        }
+        return '<a href="#' + esc(url.anchor) + '" data-action="md-anchor" ' +
+            'data-anchor="' + esc(slug.toLowerCase()) + '"' + title + ">" +
+            inner + "</a>";
+    }
+    return '<a href="' + esc(url.href) + '" target="_blank" ' +
+        'rel="noopener noreferrer"' + title + ">" + inner + "</a>";
+}
+
+// finds [text](url), [text][ref], [text] and the same with a leading !
+function md_links(text, ctx, keep, stash) {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+        const image = text[i] === "!" && text[i + 1] === "[";
+        if (text[i] !== "[" && !image) {
+            out += text[i];
+            i++;
+            continue;
+        }
+        const open = image ? i + 1 : i;
+        const close = md_find_close(text, open);
+        let found = null;
+        if (close > 0) {
+            const label = text.slice(open + 1, close);
+            const tail = md_link_tail(text, close + 1);
+            if (tail) {
+                found = {label: label, dest: tail.dest, title: tail.title,
+                    end: tail.end};
+            } else {
+                // reference style: [text][ref], [text][] or just [text]
+                let ref = label;
+                let end = close + 1;
+                if (text[end] === "[" && text.indexOf("]", end) > 0) {
+                    const close_ref = text.indexOf("]", end);
+                    ref = text.slice(end + 1, close_ref) || label;
+                    end = close_ref + 1;
+                }
+                const def = ctx.refs[md_ref_key(ref)];
+                if (def) {
+                    found = {label: label, dest: def.dest, title: def.title,
+                        end: end};
+                }
+            }
+        }
+        if (!found) {
+            out += text[i];
+            i++;
+            continue;
+        }
+        out += keep(md_link_html(found, image, ctx, stash));
+        i = found.end;
+    }
+    return out;
+}
+
+// where a bare url ends: trailing punctuation belongs to the sentence
+function md_url_end(url) {
+    let end = url.length;
+    while (end > 0) {
+        const head = url.slice(0, end);
+        const last = head[end - 1];
+        const opened = (head.match(/\(/g) || []).length;
+        const closed = (head.match(/\)/g) || []).length;
+        if (/[.,:;"'!?*_~]/.test(last) || (last === ")" && closed > opened)) {
+            end--;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+// inline markdown to html. stash holds finished pieces (code, links) behind
+// placeholders so that later steps cannot touch them. it is shared with the
+// calls for link texts, and only the outermost call puts the pieces back.
+function md_inline(text, ctx, stash) {
+    const outermost = !stash;
+    stash = stash || [];
+    const keep = (html) => {
+        stash.push(html);
+        return "\u0000" + (stash.length - 1) + "\u0000";
+    };
+    text = text.replace(/\u0000/g, "");
+
+    // code spans
+    const span = /(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
+    text = text.replace(span, (all, ticks, code) => {
+        let body = code.replace(/\n/g, " ");
+        if (body.startsWith(" ") && body.endsWith(" ") && body.trim()) {
+            body = body.slice(1, -1);
+        }
+        return keep("<code>" + esc(body) + "</code>");
+    });
+
+    // comments vanish, <br> stays, <https://...> becomes a link
+    text = text.replace(/<!--[\s\S]*?-->/g, "");
+    text = text.replace(/<br\s*\/?>/gi, () => keep("<br>"));
+    text = text.replace(/<((?:https?|mailto):[^\s<>]+)>/gi, (all, url) =>
+        keep('<a href="' + esc(url) + '" target="_blank" ' +
+            'rel="noopener noreferrer">' + esc(url) + "</a>"));
+    text = md_links(text, ctx, keep, stash);
+
+    // escapes, entities and hard line breaks
+    text = text.replace(MD_ESCAPABLE, (all, char) => keep(esc(char)));
+    text = text.replace(
+        /&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});/g,
+        (entity) => keep(esc(md_decode(entity))));
+    text = text.replace(/(?: {2,}|\\)\n/g, () => keep("<br>") + "\n");
+
+    // bare urls
+    text = text.replace(/(^|[\s(])((?:https?:\/\/|www\.)[^\s<]+)/g,
+        (all, lead, found) => {
+            const end = md_url_end(found);
+            const url = found.slice(0, end);
+            const href = url.startsWith("www.") ? "https://" + url : url;
+            return lead + keep('<a href="' + esc(href) + '" target="_blank" ' +
+                'rel="noopener noreferrer">' + esc(url) + "</a>") +
+                found.slice(end);
+        });
+
+    // emphasis, on the escaped text
+    text = esc(text);
+    text = text.replace(/\*\*\*(\S(?:[\s\S]*?\S)?)\*\*\*/g,
+        "<strong><em>$1</em></strong>");
+    text = text.replace(/\*\*(\S(?:[\s\S]*?\S)?)\*\*/g,
+        "<strong>$1</strong>");
+    text = text.replace(/(^|[^\w])__(\S(?:[\s\S]*?\S)?)__(?!\w)/g,
+        "$1<strong>$2</strong>");
+    text = text.replace(/\*(\S(?:[\s\S]*?\S)?)\*/g, "<em>$1</em>");
+    text = text.replace(/(^|[^\w])_(\S(?:[\s\S]*?\S)?)_(?!\w)/g,
+        "$1<em>$2</em>");
+    text = text.replace(/~~(\S(?:[\s\S]*?\S)?)~~/g, "<del>$1</del>");
+    return outermost ? md_restore(text, stash) : text;
+}
+
+// an id for a heading, like github: lower case, no punctuation, - for space
+function md_slug(html, ctx) {
+    const plain = md_decode(html.replace(/<[^>]*>/g, ""));
+    const slug = plain.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "")
+        .trim().replace(/\s/g, "-");
+    const seen = ctx.slugs[slug] || 0;
+    ctx.slugs[slug] = seen + 1;
+    return seen ? slug + "-" + seen : slug;
+}
+
+function md_heading_html(level, text, ctx) {
+    const html = md_inline(text, ctx);
+    return "<h" + level + ' id="md-' + md_slug(html, ctx) + '">' + html +
+        "</h" + level + ">";
+}
+
+function md_code_html(code, lang) {
+    // the toml highlighter of the settings editor doubles as a code theme
+    const html = lang.toLowerCase() === "toml" ?
+        highlight_toml(code).replace(/\n $/, "") : esc(code);
+    return "<pre><code>" + html + "</code></pre>";
+}
+
+function md_quote_html(inner, ctx) {
+    const alert = /^\[!(note|tip|important|warning|caution)\][ \t]*$/i
+        .exec(inner[0] || "");
+    if (!alert) {
+        return "<blockquote>" + md_blocks(inner, ctx, false) +
+            "</blockquote>";
+    }
+    const kind = alert[1].toLowerCase();
+    return '<div class="md-alert md-' + kind + '"><p class="md-alert-title">' +
+        MD_ALERTS[kind] + "</p>" + md_blocks(inner.slice(1), ctx, false) +
+        "</div>";
+}
+
+// cells of a table row. \| is a pipe inside a cell
+function md_split_row(line) {
+    let text = line.trim();
+    if (text.startsWith("|")) {
+        text = text.slice(1);
+    }
+    const cells = [];
+    let cell = "";
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === "\\" && text[i + 1] === "|") {
+            cell += "|";
+            i++;
+        } else if (text[i] === "|") {
+            cells.push(cell.trim());
+            cell = "";
+        } else {
+            cell += text[i];
+        }
+    }
+    if (cell.trim()) {
+        cells.push(cell.trim());
+    }
+    return cells;
+}
+
+function md_table(lines, start, ctx) {
+    const head = md_split_row(lines[start]);
+    const marks = md_split_row(lines[start + 1]);
+    if (head.length !== marks.length) {
+        return null;
+    }
+    const aligns = marks.map((mark) => {
+        if (mark.startsWith(":") && mark.endsWith(":")) {
+            return "center";
+        }
+        return mark.endsWith(":") ? "right" : (mark.startsWith(":") ?
+            "left" : "");
+    });
+    const cell = (tag, text, index) => "<" + tag +
+        (aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "") +
+        ">" + md_inline(text, ctx) + "</" + tag + ">";
+    const rows = [];
+    let next = start + 2;
+    while (next < lines.length && lines[next].trim() &&
+        lines[next].includes("|") && !md_starts_block(lines[next])) {
+        const cells = md_split_row(lines[next]);
+        rows.push("<tr>" + head.map((_, index) =>
+            cell("td", cells[index] || "", index)).join("") + "</tr>");
+        next++;
+    }
+    const html = '<div class="table-wrap"><table><thead><tr>' +
+        head.map((text, index) => cell("th", text, index)).join("") +
+        "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
+    return {html: html, next: next};
+}
+
+// true when a list item holds blocks that are separated by blank lines
+function md_item_is_loose(body) {
+    let fenced = false;
+    for (let i = 0; i < body.length; i++) {
+        if (md_is_fence(body[i])) {
+            fenced = !fenced;
+        }
+        if (fenced || body[i].trim()) {
+            continue;
+        }
+        let next = i + 1;
+        while (next < body.length && !body[next].trim()) {
+            next++;
+        }
+        if (next < body.length && md_indent(body[next]) === 0 &&
+            !MD_ITEM.test(body[next])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function md_item_html(body, loose, ctx) {
+    let task = "";
+    let cls = "";
+    const box = /^\[([ xX])\][ \t]+/.exec(body[0]);
+    if (box) {
+        body[0] = body[0].slice(box[0].length);
+        task = '<input type="checkbox" class="nb-check" disabled' +
+            (box[1] === " " ? "" : " checked") + ">";
+        cls = ' class="task"';
+    }
+    return "<li" + cls + ">" + task + md_blocks(body, ctx, !loose) + "</li>";
+}
+
+function md_list(lines, start, ctx) {
+    const first = MD_ITEM.exec(lines[start]);
+    const ordered = /\d/.test(first[2]);
+    const mark = ordered ? first[2].slice(-1) : first[2];
+    const same = (match) => ordered ?
+        /\d/.test(match[2]) && match[2].slice(-1) === mark :
+        match[2] === mark;
+    const bodies = [];
+    let loose = false;
+    let i = start;
+    while (i < lines.length && !MD_RULE.test(lines[i])) {
+        const match = MD_ITEM.exec(lines[i]);
+        if (!match || !same(match)) {
+            break;
+        }
+
+        // the text after the marker starts the item, later lines are part
+        // of it while they are indented to that column
+        const pad = match[3] ? match[3].length : 1;
+        const gap = pad > 4 ? 1 : pad;
+        const width = match[1].length + match[2].length + gap;
+        const body = [" ".repeat(pad - gap) + (match[4] || "")];
+        i++;
+        while (i < lines.length) {
+            const line = lines[i];
+            if (!line.trim()) {
+                let next = i;
+                while (next < lines.length && !lines[next].trim()) {
+                    next++;
+                }
+                if (next < lines.length && md_indent(lines[next]) >= width) {
+                    for (; i < next; i++) {
+                        body.push("");
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (md_indent(line) >= width) {
+                body.push(line.slice(width));
+            } else if (body[body.length - 1].trim() &&
+                !md_starts_block(line) && !MD_ITEM.test(line)) {
+                body.push(line.trimStart());  // lazy continuation
+            } else {
+                break;
+            }
+            i++;
+        }
+        loose = loose || md_item_is_loose(body);
+        bodies.push(body);
+
+        // blank lines between two items make the list loose
+        let next = i;
+        while (next < lines.length && !lines[next].trim()) {
+            next++;
+        }
+        const sibling = next < lines.length && MD_ITEM.exec(lines[next]);
+        if (next > i && sibling && same(sibling) &&
+            !MD_RULE.test(lines[next])) {
+            loose = true;
+            i = next;
+        }
+    }
+    const items = bodies.map((body) => md_item_html(body, loose, ctx));
+    const number = parseInt(first[2], 10);
+    const open = !ordered ? "<ul>" : (number === 1 ? "<ol>" :
+        '<ol start="' + number + '">');
+    return {html: open + items.join("") + (ordered ? "</ol>" : "</ul>"),
+        next: i};
+}
+
+// block level markdown (lines of one container) to html. tight drops the
+// <p> around paragraphs, for the items of a list without blank lines
+function md_blocks(lines, ctx, tight) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) {
+            i++;
+            continue;
+        }
+
+        // html comments are dropped
+        if (/^ {0,3}<!--/.test(line)) {
+            while (i < lines.length && !lines[i].includes("-->")) {
+                i++;
+            }
+            i++;
+            continue;
+        }
+
+        // fenced code
+        if (md_is_fence(line)) {
+            const fence = MD_FENCE.exec(line);
+            const indent = md_indent(line);
+            const closer = new RegExp("^ {0,3}" + fence[1][0] + "{" +
+                fence[1].length + ",}[ \\t]*$");
+            const lang = fence[2].trim().split(/\s+/)[0];
+            const strip = new RegExp("^ {0," + indent + "}");
+            const code = [];
+            i++;
+            while (i < lines.length && !closer.test(lines[i])) {
+                code.push(lines[i].replace(strip, ""));
+                i++;
+            }
+            i++;
+            out.push(md_code_html(code.join("\n"), lang));
+            continue;
+        }
+
+        const heading = MD_HEADING.exec(line);
+        if (heading) {
+            out.push(md_heading_html(heading[1].length, heading[2] || "",
+                ctx));
+            i++;
+            continue;
+        }
+        if (MD_RULE.test(line)) {
+            out.push("<hr>");
+            i++;
+            continue;
+        }
+
+        // quotes, with lazy continuation lines
+        if (/^ {0,3}>/.test(line)) {
+            const inner = [];
+            while (i < lines.length) {
+                const next = lines[i];
+                if (/^ {0,3}>/.test(next)) {
+                    inner.push(next.replace(/^ {0,3}> ?/, ""));
+                } else if (next.trim() && inner.length &&
+                    inner[inner.length - 1].trim() &&
+                    !md_starts_block(next)) {
+                    inner.push(next);
+                } else {
+                    break;
+                }
+                i++;
+            }
+            out.push(md_quote_html(inner, ctx));
+            continue;
+        }
+
+        if (MD_ITEM.test(line)) {
+            const list = md_list(lines, i, ctx);
+            out.push(list.html);
+            i = list.next;
+            continue;
+        }
+        if (line.includes("|") && i + 1 < lines.length &&
+            md_is_delimiter(lines[i + 1])) {
+            const table = md_table(lines, i, ctx);
+            if (table) {
+                out.push(table.html);
+                i = table.next;
+                continue;
+            }
+        }
+
+        // indented code
+        if (/^ {4}/.test(line)) {
+            const code = [];
+            while (i < lines.length &&
+                (/^ {4}/.test(lines[i]) || !lines[i].trim())) {
+                code.push(lines[i].slice(4));
+                i++;
+            }
+            while (code.length && !code[code.length - 1].trim()) {
+                code.pop();
+            }
+            out.push(md_code_html(code.join("\n"), ""));
+            continue;
+        }
+
+        // a paragraph, or a heading when underlined (setext)
+        const para = [line];
+        let level = 0;
+        i++;
+        while (i < lines.length && lines[i].trim()) {
+            const next = lines[i];
+            const underline = /^ {0,3}(=+|-+)[ \t]*$/.exec(next);
+            if (underline) {
+                level = underline[1][0] === "=" ? 1 : 2;
+                i++;
+                break;
+            }
+            if (md_starts_block(next) || (next.includes("|") &&
+                i + 1 < lines.length && md_is_delimiter(lines[i + 1]))) {
+                break;
+            }
+            para.push(next);
+            i++;
+        }
+        const text = para.map((item) => item.trimStart()).join("\n")
+            .trimEnd();
+        if (level) {
+            out.push(md_heading_html(level, text, ctx));
+        } else {
+            out.push(tight ? md_inline(text, ctx) :
+                "<p>" + md_inline(text, ctx) + "</p>");
+        }
+    }
+    return out.join("\n");
+}
+
+// markdown text to html
+function md_render(text) {
+    const ctx = {refs: {}, slugs: {}};
+    const lines = [];
+    let fenced = false;
+    const definition = new RegExp(
+        "^ {0,3}\\[([^\\]]+)\\]:[ \\t]*(<[^>]*>|\\S+)" +
+        "(?:[ \\t]+(\"[^\"]*\"|'[^']*'|\\([^)]*\\)))?[ \\t]*$");
+    text.replace(/\r\n?/g, "\n").split("\n").forEach((raw) => {
+        // tabs in the indent count as 4 spaces
+        const line = raw.replace(/^[ \t]+/, (space) =>
+            space.replace(/\t/g, "    "));
+        if (md_is_fence(line)) {
+            fenced = !fenced;
+        }
+        const match = fenced ? null : definition.exec(line);
+        if (!match) {
+            lines.push(line);
+            return;
+        }
+        const dest = match[2].replace(/^<|>$/g, "");
+        const title = (match[3] || "").slice(1, -1);
+        ctx.refs[md_ref_key(match[1])] = {dest: dest, title: title};
+    });
+    return md_blocks(lines, ctx, false);
+}
+
+async function show_readme() {
+    let data;
+    try {
+        data = await api("readme");
+    } catch (error) {
+        if (error.message !== "auth") {
+            toast(error.message, {bad: true});
+        }
+        if (location.hash === "#readme" && S.view !== "readme") {
+            history.replaceState(null, "", location.pathname);
+        }
+        return;
+    }
+    let body;
+    try {
+        body = md_render(data.text);
+    } catch (error) {
+        body = "<pre>" + esc(data.text) + "</pre>";  // show it unformatted
+    }
+    S.view = "readme";
+    S.table_html = null;
+    location.hash = "readme";
+    window.scrollTo(0, 0);
+    $("#view").innerHTML = '<div class="page-head">' +
+        btn("back", "back", "back to configs") + "<h1>" + esc(data.name) +
+        '</h1></div><article class="card md">' + body + "</article>";
+}
+
 // click handling through data-action attributes
 function row_key(element) {
     if (element.dataset.key) {
@@ -6405,12 +7349,6 @@ const ACTIONS = {
         await act("local/remove", {key: row_key(el)});
         load_local();
     },
-    "local-clear": () => confirm_box(
-        "remove all local configs from local-configs.txt?", "clear",
-        async () => {
-            await act("local/clear", {}, "local configs cleared");
-            load_local();
-        }),
     "local-add": show_add_dialog,
     "local-search": () => {
         const box = $("#local-search");
@@ -6466,61 +7404,54 @@ const ACTIONS = {
         }
     },
     "select-row": (el) => {
-        const key = row_key(el);
-        if (el.checked) {
-            S.selected.add(key);
-        } else {
-            S.selected.delete(key);
-        }
-        if (!S.selected.size) {
-            S.selecting = false;
-        }
-        render_table();
+        const scope = scope_of(el);
+        set_selected(scope.state, [row_key(el)], el.checked);
+        scope.render();
     },
     "select-visible": (el) => {
-        const rows = visible_configs();
+        const scope = scope_of(el);
+        const rows = scope.rows();
         const all_selected = rows.length > 0 &&
-            rows.every((item) => S.selected.has(item.key));
+            rows.every((item) => scope.state.selected.has(item.key));
         const select = el.tagName === "INPUT" ? el.checked : !all_selected;
-        rows.forEach((item) => {
-            if (select) {
-                S.selected.add(item.key);
-            } else {
-                S.selected.delete(item.key);
-            }
-        });
-        if (!S.selected.size) {
-            S.selecting = false;
-        }
-        render_table();
+        set_selected(scope.state, rows.map((item) => item.key), select);
+        scope.render();
     },
-    "clear-selection": () => {
-        S.selected.clear();
-        S.selecting = false;
-        render_table();
+    "clear-selection": (el) => {
+        const scope = scope_of(el);
+        scope.state.selected.clear();
+        scope.state.selecting = false;
+        scope.render();
     },
-    "select-configs": () => {
-        S.selecting = !S.selecting;
-        S.selected.clear();
-        render_table();
+    "select-configs": (el) => {
+        const scope = scope_of(el);
+        scope.state.selecting = !scope.state.selecting;
+        scope.state.selected.clear();
+        scope.render();
     },
-    "selection-menu": (el) => open_menu(el, selection_menu_items()),
-    "check-selected": () => {
-        const keys = selected_keys();
+    "selection-menu": (el) => {
+        const scope = scope_of(el);
+        open_menu(el, selection_menu_items(scope));
+    },
+    "check-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
         if (keys.length) {
-            act("check", {keys: keys, speed: false},
+            act(scope.check_api, {keys: keys, speed: false},
                 "checking " + keys.length + " selected configs...");
         }
     },
-    "check-speed-selected": () => {
-        const keys = selected_keys();
+    "check-speed-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
         if (keys.length) {
-            act("check", {keys: keys, speed: true},
+            act(scope.check_api, {keys: keys, speed: true},
                 "checking and speed testing " + keys.length + " configs...");
         }
     },
-    "copy-selected": async () => {
-        const links = selected_configs().map((item) => item.share_link);
+    "copy-selected": async (el) => {
+        const links = selected_items(scope_of(el)).map(
+            (item) => item.share_link);
         if (links.length && await copy_text(links.join("\n"))) {
             toast("copied " + links.length + " share links");
         } else {
@@ -6528,7 +7459,7 @@ const ACTIONS = {
         }
     },
     "pin-selected": async () => {
-        const keys = selected_keys();
+        const keys = selected_keys(SCOPES.main);
         if (!keys.length) {
             return;
         }
@@ -6536,30 +7467,33 @@ const ACTIONS = {
             "pinned " + keys.length + " configs");
     },
     "unpin-selected": async () => {
-        const keys = selected_keys();
+        const keys = selected_keys(SCOPES.main);
         if (!keys.length) {
             return;
         }
         await act("pin", {keys: keys, pinned: false},
             "unpinned " + keys.length + " configs");
     },
-    "remove-selected": () => {
-        const keys = selected_keys();
+    "remove-selected": (el) => {
+        const scope = scope_of(el);
+        const keys = selected_keys(scope);
         if (!keys.length) {
             return;
         }
-        confirm_box("remove " + keys.length + " selected configs?", "remove",
+        confirm_box("remove " + keys.length + " selected configs" +
+            scope.remove_note + "?", "remove",
             async () => {
-                const data = await act("remove", {keys: keys});
+                const data = await act(scope.remove_api, {keys: keys});
                 if (data) {
-                    S.selected.clear();
-                    S.selecting = false;
+                    scope.state.selected.clear();
+                    scope.state.selecting = false;
                     toast("removed " + data.count + " configs");
+                    scope.reload();
                 }
             });
     },
     "block-selected": () => {
-        const keys = selected_keys();
+        const keys = selected_keys(SCOPES.main);
         if (!keys.length) {
             return;
         }
@@ -6657,6 +7591,15 @@ const ACTIONS = {
         show_settings();
     },
     "show-logs": show_logs,
+    "show-readme": show_readme,
+    "md-anchor": (el, event) => {
+        // scroll inside the page: the url hash names the page itself
+        event.preventDefault();
+        const target = document.getElementById("md-" + el.dataset.anchor);
+        if (target) {
+            target.scrollIntoView();
+        }
+    },
     "close-overlay": close_overlay
 };
 
@@ -6691,11 +7634,22 @@ document.addEventListener("keydown", (event) => {
         }
     }
 });
-window.addEventListener("hashchange", () => {
-    if (location.hash !== "#settings" && S.view === "settings") {
+
+// shows the page that the url hash names (settings, readme or the table)
+function route() {
+    const page = location.hash.slice(1) || "table";
+    if (page === S.view) {
+        return;
+    }
+    if (page === "settings") {
+        show_settings();
+    } else if (page === "readme") {
+        show_readme();
+    } else {
         show_table();
     }
-});
+}
+window.addEventListener("hashchange", route);
 
 // startup
 function build_shell() {
@@ -6736,11 +7690,7 @@ function start() {
         // storage may be unavailable
     }
     build_shell();
-    poll().then(() => {
-        if (location.hash === "#settings") {
-            show_settings();
-        }
-    });
+    poll().then(route);
     setInterval(poll, 1500);
     setInterval(() => {
         if (S.status) {
