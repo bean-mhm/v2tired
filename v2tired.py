@@ -1139,6 +1139,18 @@ def parse_xray_extras(data: dict) -> XrayExtras:
     )
 
 
+def compile_regex(text: str) -> re.Pattern:
+    """compile a user regex (python re syntax), raising re.error.
+
+    the add filters in config.toml and the panel search both use this,
+    so a pattern means the same thing in both places.
+    """
+    try:
+        return re.compile(text)
+    except (RecursionError, OverflowError) as error:
+        raise re.error(str(error) or type(error).__name__) from error
+
+
 def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
     """parse never_add_if_X_matches and only_add_if_X_matches of [configs].
 
@@ -1168,8 +1180,8 @@ def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
                     f"[configs] '{key}' must not contain an empty pattern"
                 )
             try:
-                compiled.append(re.compile(item))
-            except (re.error, RecursionError, OverflowError) as error:
+                compiled.append(compile_regex(item))
+            except re.error as error:
                 raise ConfigError(
                     f"[configs] '{key}' has an invalid regex "
                     f"{item!r}: {error}"
@@ -4179,6 +4191,36 @@ def api_check(body: dict) -> dict:
     return {"ok": True, "count": len(found)}
 
 
+def api_search(body: dict) -> dict:
+    """regex search for the panel, using the same engine as the filters.
+
+    matches the pattern anywhere in the name or the share link and returns
+    the keys of the matching configs (scope "configs") or local configs
+    (scope "local").
+    """
+    try:
+        pattern = compile_regex(str(body.get("pattern", "")))
+    except re.error as error:
+        return {"ok": False, "error": f"invalid regular expression: {error}"}
+    if body.get("scope") == "local":
+        items = [
+            (row["key"], row["name"], row["share_link"])
+            for row in local_entries()
+        ]
+    else:
+        with STATE_LOCK:
+            items = [
+                (item.key, item.name, item.share_link) for item in configs
+            ]
+    # matched outside the lock, a slow pattern must not block the state
+    keys = [
+        key
+        for key, name, link in items
+        if pattern.search(name) or pattern.search(link)
+    ]
+    return {"ok": True, "keys": keys}
+
+
 def api_local_list(_query: dict) -> dict:
     return {"configs": local_entries()}
 
@@ -4368,6 +4410,7 @@ POST_ROUTES: dict = {
     "/api/quit": api_quit,
     "/api/unblock": api_unblock,
     "/api/check": api_check,
+    "/api/search": api_search,
     "/api/local/add": api_local_add,
     "/api/local/remove": api_local_remove,
     "/api/local/clear": api_local_clear,
@@ -5092,13 +5135,16 @@ const LOCAL_START_LIMIT = 3;
 
 const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
-    query: "", regex: false, search_open: false, view: "table",
-    limit: 100,
+    query: "", regex: false, regex_hit: null, regex_seq: 0,
+    regex_timer: null, search_open: false, view: "table", limit: 100,
     seen_alert: null, boot_id: null, offset_s: 0, polling: false,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     log_session: 0, log_loading: false,
-    local: {rows: [], query: "", regex: false, limit: LOCAL_START_LIMIT},
+    local: {
+        rows: [], query: "", regex: false, regex_hit: null,
+        regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT
+    },
     table_html: null, selected: new Set(), selecting: false
 };
 
@@ -5748,33 +5794,64 @@ function sort_value(config) {
 }
 
 // builds the search test for a config row (name or share link). plain
-// mode is a case-insensitive substring search. regex mode uses the
-// javascript RegExp syntax, ignores case and matches anywhere. an invalid
-// regex matches nothing and sets error.
-function make_matcher(query, use_regex) {
-    const text = use_regex ? query : query.trim();
+// mode is a case-insensitive substring search. regex mode is evaluated by
+// the server (api_search) with the same engine as the filters in
+// config.toml, and the rows it returned are shown. state is S or S.local.
+function make_matcher(state) {
+    const text = state.regex ? state.query : state.query.trim();
     if (!text) {
-        return {test: () => true, error: false};
+        return {test: () => true, error: ""};
     }
-    if (use_regex) {
-        let pattern = null;
-        try {
-            pattern = new RegExp(text, "i");
-        } catch (error) {
-            return {test: () => false, error: true};
+    if (state.regex) {
+        const hit = state.regex_hit;
+        if (!hit) {
+            return {test: () => true, error: ""};  // first answer pending
         }
+        // while a newer answer is on its way, keep showing the last one
         return {
-            test: (item) => pattern.test(item.name) ||
-                pattern.test(item.share_link),
-            error: false
+            test: (item) => !hit.error && hit.keys.has(item.key),
+            error: hit.error
         };
     }
     const lowered = text.toLowerCase();
     return {
         test: (item) => item.name.toLowerCase().includes(lowered) ||
             item.share_link.toLowerCase().includes(lowered),
-        error: false
+        error: ""
     };
+}
+
+// asks the server which rows match the regex of state (S or S.local)
+async function run_regex(state, scope) {
+    const seq = ++state.regex_seq;
+    if (!state.regex || !state.query) {
+        state.regex_hit = null;
+        return;
+    }
+    const query = state.query;
+    let data = null;
+    try {
+        data = await api("search", {pattern: query, scope: scope});
+    } catch (error) {
+        return;
+    }
+    if (seq !== state.regex_seq) {
+        return;  // a newer search replaced this one
+    }
+    state.regex_hit = {
+        query: query, error: data.error || "", keys: new Set(data.keys || [])
+    };
+    if (scope === "local") {
+        render_local();
+    } else {
+        render_table();
+    }
+}
+
+// waits for a pause in typing before asking the server
+function schedule_regex(state, scope) {
+    clearTimeout(state.regex_timer);
+    state.regex_timer = setTimeout(() => run_regex(state, scope), 150);
 }
 
 function set_regex_button(button, enabled) {
@@ -5790,10 +5867,11 @@ function regex_button_html(action, enabled) {
 }
 
 function visible_configs() {
-    const matcher = make_matcher(S.query, S.regex);
+    const matcher = make_matcher(S);
     const search_box = $("#search");
     if (search_box) {
-        search_box.classList.toggle("bad", matcher.error);
+        search_box.classList.toggle("bad", !!matcher.error);
+        search_box.title = matcher.error;
     }
     let rows = S.configs.filter(matcher.test);
     const direction = S.sort_dir;
@@ -5905,9 +5983,7 @@ function render_table() {
     let html = selection_bar_html(rows);
     if (!rows.length) {
         html += '<div class="empty">' + (S.configs.length ?
-            (make_matcher(S.query, S.regex).error ?
-                "invalid regular expression" :
-                "no configs match your search") :
+            (make_matcher(S).error || "no configs match your search") :
             "no configs yet. add share links to your sources, then refresh") +
             "</div>";
     } else {
@@ -6005,6 +6081,9 @@ async function poll() {
                 S.selecting = false;
             }
             render_table();
+            if (S.regex && S.query) {
+                run_regex(S, "configs");  // new configs may match
+            }
         }
         render_strip();
     } catch (error) {
@@ -6135,6 +6214,8 @@ async function show_settings() {
     );
     S.local.query = "";  // the search box above was just rebuilt, empty
     S.local.regex = false;
+    S.local.regex_hit = null;
+    S.local.regex_seq++;  // ignore answers that are still on their way
     $("#view").innerHTML = html;
     $("#cfg-text").value = data.config_toml;
     setup_editor();
@@ -6142,6 +6223,9 @@ async function show_settings() {
         S.local.query = event.target.value;
         S.local.limit = LOCAL_START_LIMIT;
         render_local();
+        if (S.local.regex) {
+            schedule_regex(S.local, "local");
+        }
     });
     load_local();
 }
@@ -6155,6 +6239,9 @@ async function load_local() {
         return;
     }
     render_local();
+    if (S.local.regex && S.local.query) {
+        run_regex(S.local, "local");
+    }
 }
 
 function local_row_html(item) {
@@ -6176,16 +6263,17 @@ function render_local() {
     if (!box) {
         return;
     }
-    const matcher = make_matcher(S.local.query, S.local.regex);
+    const matcher = make_matcher(S.local);
     const query_box = $("#local-query");
     if (query_box) {
-        query_box.classList.toggle("bad", matcher.error);
+        query_box.classList.toggle("bad", !!matcher.error);
+        query_box.title = matcher.error;
     }
     const rows = S.local.rows.filter(matcher.test);
     if (!rows.length) {
         box.innerHTML = '<div class="empty">' + (S.local.rows.length ?
-            (matcher.error ? "invalid regular expression" : "no matches") :
-            "no local configs") + "</div>";
+            (matcher.error || "no matches") : "no local configs") +
+            "</div>";
         return;
     }
     const shown = rows.slice(0, S.local.limit);
@@ -6337,15 +6425,19 @@ const ACTIONS = {
     },
     "toggle-regex": (el) => {
         S.regex = !S.regex;
+        S.regex_hit = null;
         set_regex_button(el, S.regex);
         S.limit = 100;
         render_table();
+        run_regex(S, "configs");
     },
     "local-toggle-regex": (el) => {
         S.local.regex = !S.local.regex;
+        S.local.regex_hit = null;
         set_regex_button(el, S.local.regex);
         S.local.limit = LOCAL_START_LIMIT;
         render_local();
+        run_regex(S.local, "local");
     },
     "toggle-search": () => {
         S.search_open = !S.search_open;
@@ -6357,6 +6449,7 @@ const ACTIONS = {
     "clear-search": () => {
         $("#search").value = "";
         S.query = "";
+        run_regex(S, "configs");  // drops the old answer
         S.search_open = false;
         $("#searchbar").hidden = true;
         render_table();
@@ -6623,6 +6716,9 @@ function build_shell() {
         S.query = event.target.value;
         S.limit = 100;
         render_table();
+        if (S.regex) {
+            schedule_regex(S, "configs");
+        }
     });
 }
 

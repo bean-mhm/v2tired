@@ -255,13 +255,27 @@ How the keys work:
   rid of them, remove them in the panel. Setting a local config as active by
   hand adds it regardless of the filters.
 
-Pattern format: patterns are Python regular expressions, the syntax of the
-standard `re` module
-(<https://docs.python.org/3/library/re.html#regular-expression-syntax>). A
-pattern matches if it is found anywhere in the text (`re.search`), so use `^`
+Pattern format: the patterns of these keys and the panel's regex search (see
+"Search") use the same regular expression format and the same engine, so a
+pattern that works in the panel works in `config.toml`. It is the Perl-style
+syntax that most developers know from other languages and tools, as
+implemented by Python's `re` module. The everyday parts:
+
+- `.` is any character, `\.` is a literal dot.
+- `^` and `$` are the start and the end of the text.
+- `[abc]`, `[a-z]`, `[^abc]` are character classes.
+- `\d` is a digit, `\w` a letter, digit or underscore, `\s` whitespace and
+  `\b` a word boundary.
+- `*`, `+`, `?` and `{2,5}` repeat what comes before them.
+- `a|b` means a or b, and `(...)` groups.
+
+A pattern matches if it is found anywhere in the text (`re.search`), so use `^`
 and `$` to match the start and the end. Matching is case-sensitive. To ignore
-case, start the pattern with `(?i)`. The patterns are checked when
-`config.toml` is read, and an invalid one is an error.
+case, start the pattern with `(?i)`. The full syntax is in the Python
+documentation:
+<https://docs.python.org/3/library/re.html#regular-expression-syntax>.
+Patterns are checked when `config.toml` is read, and an invalid one is an
+error.
 
 In TOML, write patterns as single-quoted literal strings. Then backslashes
 are taken as they are: `'\d+'` works, while `"\d+"` needs `"\\d+"`.
@@ -457,14 +471,10 @@ each config (not at the server address).
 
 - By default the text is a plain, case-insensitive substring search.
 - The `.*` button next to the box turns on regex mode. It is off whenever the
-  page is loaded. In regex mode the text is a JavaScript regular expression
-  (`RegExp`, see
-  <https://developer.mozilla.org/docs/Web/JavaScript/Guide/Regular_expressions>),
-  matched anywhere in the name or the share link, ignoring case. An invalid
-  expression shows "invalid regular expression" and matches nothing.
-
-The search runs in your browser, so it uses JavaScript syntax, while the
-filters in `config.toml` use Python syntax. The two agree for everyday
-patterns (`^`, `$`, `.`, `[...]`, `|`, `(...)`, `\d`, `\b`, `*`, `+`, `?`).
-They differ in less common features, and in case: the panel always ignores
-case, while `config.toml` needs `(?i)` for that.
+  page is loaded. In regex mode the text is a regular expression in the format
+  described under "Filtering new configs". It matches if it is found anywhere
+  in the name or the share link, and it is case-sensitive, so start it with
+  `(?i)` to ignore case. v2tired evaluates it with the same engine as the
+  `config.toml` filters, so you can try a filter pattern here before putting it
+  into `config.toml`. An invalid expression shows the error and matches
+  nothing.
