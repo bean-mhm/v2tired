@@ -4572,14 +4572,15 @@ def main(argv: list[str] | None = None) -> int:
 
 # the control panel web page (one self-contained document)
 
-FAVICON_SVG: str = """<svg xmlns="http://www.w3.org/2000/svg" \
-viewBox="0 0 64 64">
-  <circle cx="32" cy="32" r="32" fill="#fff"/>
-  <path d="M18 20 L46 20 L32 48 Z" fill="none" stroke="#000"
-        stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="18" cy="20" r="5" fill="#000"/>
-  <circle cx="46" cy="20" r="5" fill="#000"/>
-  <circle cx="32" cy="48" r="5" fill="#000"/>
+FAVICON_SVG: str = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64">
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="64" height="64" fill="#000000"/>
+    <circle cx="32" cy="32" r="32" fill="#ffffff"/>
+    <circle cx="18" cy="22" r="6" fill="#000000"/>
+    <circle cx="46" cy="22" r="6" fill="#000000"/>
+    <circle cx="32" cy="50" r="6" fill="#000000"/>
+    <polygon points="18,22 46,22 32,50" fill="none" stroke="#000000" stroke-width="3" stroke-miterlimit="10"/>
+  </g>
 </svg>"""
 
 INDEX_HEAD: str = r"""<!doctype html>
