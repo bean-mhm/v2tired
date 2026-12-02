@@ -817,6 +817,41 @@ class XrayExtras:
     tcp_fast_open: bool = False
 
 
+ADD_FILTER_ATTRIBUTES: tuple = ("name", "address", "share_link")
+
+
+@dataclass
+class AddFilter:
+    """regex rules deciding whether a new config may be added."""
+
+    never: list = field(default_factory=list)  # compiled patterns
+    only: list = field(default_factory=list)  # compiled patterns
+
+    def allows(self, text: str) -> bool:
+        """true when text passes the never rules and the only rules."""
+        if any(pattern.search(text) for pattern in self.never):
+            return False
+        if self.only:
+            return any(pattern.search(text) for pattern in self.only)
+        return True
+
+
+@dataclass
+class AddFilters:
+    """the add filters of the three config attributes, all must pass."""
+
+    name: AddFilter = field(default_factory=AddFilter)
+    address: AddFilter = field(default_factory=AddFilter)
+    share_link: AddFilter = field(default_factory=AddFilter)
+
+    def allows(self, config: Config) -> bool:
+        return (
+            self.name.allows(config.name)
+            and self.address.allows(config.address)
+            and self.share_link.allows(config.share_link)
+        )
+
+
 @dataclass
 class Source:
     kind: str  # "file" or "url"
@@ -852,6 +887,7 @@ class Settings:
     max_concurrent_checks: int
     sources: list
     xray: XrayExtras = field(default_factory=XrayExtras)
+    add_filters: AddFilters = field(default_factory=AddFilters)
 
 
 KNOWN_KEYS: dict = {
@@ -874,6 +910,11 @@ KNOWN_KEYS: dict = {
         "top_configs_to_speed_test_after_refresh",
         "max_concurrent_checks",
         "sources",
+        *(
+            f"{mode}_add_if_{attribute}_matches"
+            for mode in ("never", "only")
+            for attribute in ADD_FILTER_ATTRIBUTES
+        ),
     },
     "xray": {
         "mux_concurrency",
@@ -1098,6 +1139,50 @@ def parse_xray_extras(data: dict) -> XrayExtras:
     )
 
 
+def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
+    """parse never_add_if_X_matches and only_add_if_X_matches of [configs].
+
+    each value is one regex string or a non-empty list of them. python
+    re syntax is used, see the readme.
+    """
+    rules: dict = {}
+    for mode in ("never", "only"):
+        key = f"{mode}_add_if_{attribute}_matches"
+        value = configs.get(key, _MISSING)
+        if value is _MISSING:
+            continue
+        items = [value] if isinstance(value, str) else value
+        if (
+            not isinstance(items, list)
+            or not items
+            or not all(isinstance(item, str) for item in items)
+        ):
+            raise ConfigError(
+                f"[configs] '{key}' must be a string or a non-empty "
+                "list of strings"
+            )
+        compiled: list = []
+        for item in items:
+            if not item:
+                raise ConfigError(
+                    f"[configs] '{key}' must not contain an empty pattern"
+                )
+            try:
+                compiled.append(re.compile(item))
+            except (re.error, RecursionError, OverflowError) as error:
+                raise ConfigError(
+                    f"[configs] '{key}' has an invalid regex "
+                    f"{item!r}: {error}"
+                ) from error
+        rules[mode] = compiled
+    if len(rules) == 2:
+        raise ConfigError(
+            f"[configs] 'never_add_if_{attribute}_matches' and "
+            f"'only_add_if_{attribute}_matches' cannot be used together"
+        )
+    return AddFilter(**rules)
+
+
 def parse_settings_text(text: str) -> Settings:
     """parse and validate config.toml text, raising ConfigError."""
     try:
@@ -1226,6 +1311,12 @@ def parse_settings_text(text: str) -> Settings:
     check_urls = parse_check_urls(configs, "check_urls")
     speed_test_urls = parse_check_urls(configs, "speed_test_urls")
     xray = parse_xray_extras(data)
+    add_filters = AddFilters(
+        **{
+            attribute: parse_add_filter(configs, attribute)
+            for attribute in ADD_FILTER_ATTRIBUTES
+        }
+    )
 
     # sources (local-configs.txt is always included implicitly)
     sources: list = []
@@ -1275,6 +1366,7 @@ def parse_settings_text(text: str) -> Settings:
         max_concurrent_checks=workers,
         sources=sources,
         xray=xray,
+        add_filters=add_filters,
     )
 
 
@@ -1333,6 +1425,7 @@ class Config:
     pinned: bool = False
     key: str = ""  # identity used for deduplication
     protocol: str = ""
+    address: str = ""  # server as host:port, ipv6 as [host]:port
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
@@ -1419,6 +1512,7 @@ class ParsedLink:
     name: str
     key: str
     outbound: dict
+    address: str = ""  # server as host:port, ipv6 as [host]:port
 
 
 LINK_PATTERN: re.Pattern = re.compile(
@@ -1604,7 +1698,10 @@ def make_parsed(
     """build a ParsedLink; the key ignores the name (for dedup)."""
     canonical = json.dumps(outbound, sort_keys=True, separators=(",", ":"))
     key = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
-    return ParsedLink(protocol, name.strip() or f"{host}:{port}", key, outbound)
+    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return ParsedLink(
+        protocol, name.strip() or f"{host}:{port}", key, outbound, address
+    )
 
 
 def parse_vless(link: str) -> ParsedLink:
@@ -1780,6 +1877,7 @@ def make_config(link: str) -> Config | None:
         share_link=link.strip(),
         key=parsed.key,
         protocol=parsed.protocol,
+        address=parsed.address,
     )
 
 
@@ -3147,24 +3245,37 @@ def network_watch_loop(stop_event: threading.Event) -> None:
             return
 
 
-def add_links(links: list) -> tuple:
-    """add new, unblocked configs; returns (valid links, newly added)."""
+def add_links(links: list, cfg: Settings | None = None) -> tuple:
+    """add new, unblocked configs that pass the add filters.
+
+    returns (links given, newly added, new but filtered out). configs
+    that are already in the list are never touched by the filters.
+    """
     added = 0
+    filtered = 0
     with STATE_LOCK:
+        rules = (cfg or settings).add_filters
         existing = {config.key for config in configs}
         blocked = {item.key for item in blocked_configs}
+        rejected: set = set()  # filtered keys, so duplicates count once
         for link in links:
             config = make_config(link)
             if config is None:
                 continue
             if config.key in existing or config.key in blocked:
                 continue
+            if config.key in rejected:
+                continue
+            if not rules.allows(config):
+                rejected.add(config.key)
+                filtered += 1
+                continue
             configs.append(config)
             existing.add(config.key)
             added += 1
         if added:
             bump_rev()
-    return len(links), added
+    return len(links), added, filtered
 
 
 def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
@@ -3223,9 +3334,13 @@ def load_source(
         if text is None:
             LOG.warning("source %s is unavailable", source.target)
             return False
-    found, added = add_links(extract_share_links(text))
+    found, added, filtered = add_links(extract_share_links(text), cfg)
     LOG.info(
-        "source %s: %d valid links, %d new", source.target, found, added
+        "source %s: %d valid links, %d new%s",
+        source.target,
+        found,
+        added,
+        f", {filtered} skipped by the add filters" if filtered else "",
     )
     return True
 
@@ -4076,8 +4191,13 @@ def api_local_add(body: dict) -> dict:
         added = local_add(links)
     except OSError as error:
         raise ApiError(f"cannot write local-configs.txt: {error}") from error
-    add_links(links)
-    return {"ok": True, "found": len(links), "added": added}
+    _, _, filtered = add_links(links)
+    return {
+        "ok": True,
+        "found": len(links),
+        "added": added,
+        "filtered": filtered,
+    }
 
 
 def api_local_remove(body: dict) -> dict:
@@ -4882,7 +5002,9 @@ INDEX_HEAD: str = r"""<!doctype html>
       justify-content: space-between; padding: 8px 0;
       border-bottom: 2px solid var(--ink); }
     .blocked-row span { overflow-wrap: anywhere; min-width: 0; }
-    .local-search { margin-bottom: 12px; display: flex; }
+    .local-search { margin-bottom: 12px; display: flex; gap: 12px; }
+    input[type=text].bad, input[type=text].bad:focus {
+      border-color: var(--pop); }
     textarea.mono, .editor textarea, .editor pre {
       font: 13px/1.5 var(--mono); tab-size: 2; letter-spacing: 0;
       padding: 10px; margin: 0; white-space: pre; border: 0;
@@ -4970,12 +5092,13 @@ const LOCAL_START_LIMIT = 3;
 
 const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
-    query: "", search_open: false, view: "table", limit: 100,
+    query: "", regex: false, search_open: false, view: "table",
+    limit: 100,
     seen_alert: null, boot_id: null, offset_s: 0, polling: false,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     log_session: 0, log_loading: false,
-    local: {rows: [], query: "", limit: LOCAL_START_LIMIT},
+    local: {rows: [], query: "", regex: false, limit: LOCAL_START_LIMIT},
     table_html: null, selected: new Set(), selecting: false
 };
 
@@ -5624,14 +5747,55 @@ function sort_value(config) {
     return config.score;
 }
 
-function visible_configs() {
-    const query = S.query.trim().toLowerCase();
-    let rows = S.configs;
-    if (query) {
-        rows = rows.filter((item) =>
-            item.name.toLowerCase().includes(query) ||
-            item.share_link.toLowerCase().includes(query));
+// builds the search test for a config row (name or share link). plain
+// mode is a case-insensitive substring search. regex mode uses the
+// javascript RegExp syntax, ignores case and matches anywhere. an invalid
+// regex matches nothing and sets error.
+function make_matcher(query, use_regex) {
+    const text = use_regex ? query : query.trim();
+    if (!text) {
+        return {test: () => true, error: false};
     }
+    if (use_regex) {
+        let pattern = null;
+        try {
+            pattern = new RegExp(text, "i");
+        } catch (error) {
+            return {test: () => false, error: true};
+        }
+        return {
+            test: (item) => pattern.test(item.name) ||
+                pattern.test(item.share_link),
+            error: false
+        };
+    }
+    const lowered = text.toLowerCase();
+    return {
+        test: (item) => item.name.toLowerCase().includes(lowered) ||
+            item.share_link.toLowerCase().includes(lowered),
+        error: false
+    };
+}
+
+function set_regex_button(button, enabled) {
+    button.classList.toggle("on", enabled);
+    button.setAttribute("aria-pressed", enabled ? "true" : "false");
+}
+
+function regex_button_html(action, enabled) {
+    return '<button class="btn icon' + (enabled ? " on" : "") +
+        '" data-action="' + action + '" data-tip="regex search" ' +
+        'aria-label="regex search" aria-pressed="' + enabled + '">.*' +
+        "</button>";
+}
+
+function visible_configs() {
+    const matcher = make_matcher(S.query, S.regex);
+    const search_box = $("#search");
+    if (search_box) {
+        search_box.classList.toggle("bad", matcher.error);
+    }
+    let rows = S.configs.filter(matcher.test);
     const direction = S.sort_dir;
     const active_key = S.status && S.status.active_key;
     return rows.map((item, index) => [item, index]).sort((a, b) => {
@@ -5741,7 +5905,9 @@ function render_table() {
     let html = selection_bar_html(rows);
     if (!rows.length) {
         html += '<div class="empty">' + (S.configs.length ?
-            "no configs match your search" :
+            (make_matcher(S.query, S.regex).error ?
+                "invalid regular expression" :
+                "no configs match your search") :
             "no configs yet. add share links to your sources, then refresh") +
             "</div>";
     } else {
@@ -5945,7 +6111,8 @@ async function show_settings() {
         "refresh. stored in local-configs.txt</p>" +
         '<div class="local-search" id="local-search" hidden>' +
         '<input type="text" id="local-query" autocomplete="off" ' +
-        'placeholder="search by name or share link"></div>' +
+        'placeholder="search by name or share link">' +
+        regex_button_html("local-toggle-regex", false) + "</div>" +
         '<div id="local-box"></div></section>' +
         '<section class="card"><div class="card-head"><h2>' +
         esc(data.config_name) + "</h2>" +
@@ -5966,6 +6133,8 @@ async function show_settings() {
         '<p class="hint" style="text-align:center;font-size:11px;' +
         'margin:12px 0">v2tired v' + esc(data.version) + '</p>'
     );
+    S.local.query = "";  // the search box above was just rebuilt, empty
+    S.local.regex = false;
     $("#view").innerHTML = html;
     $("#cfg-text").value = data.config_toml;
     setup_editor();
@@ -6007,13 +6176,16 @@ function render_local() {
     if (!box) {
         return;
     }
-    const query = S.local.query.trim().toLowerCase();
-    const rows = S.local.rows.filter((item) => !query ||
-        item.name.toLowerCase().includes(query) ||
-        item.share_link.toLowerCase().includes(query));
+    const matcher = make_matcher(S.local.query, S.local.regex);
+    const query_box = $("#local-query");
+    if (query_box) {
+        query_box.classList.toggle("bad", matcher.error);
+    }
+    const rows = S.local.rows.filter(matcher.test);
     if (!rows.length) {
         box.innerHTML = '<div class="empty">' + (S.local.rows.length ?
-            "no matches" : "no local configs") + "</div>";
+            (matcher.error ? "invalid regular expression" : "no matches") :
+            "no local configs") + "</div>";
         return;
     }
     const shown = rows.slice(0, S.local.limit);
@@ -6052,7 +6224,9 @@ function show_add_dialog() {
             const data = await api("local/add",
                 {text: $("#add-text").value});
             close_overlay();
-            toast("added " + data.added + " of " + data.found + " links");
+            toast("added " + data.added + " of " + data.found + " links" +
+                (data.filtered ? ", " + data.filtered +
+                " skipped by the add filters in config.toml" : ""));
             load_local();
             poll();
         } catch (error) {
@@ -6159,6 +6333,18 @@ const ACTIONS = {
     "local-row-menu": (el) => open_menu(el, local_menu_items(row_key(el))),
     "local-more": () => {
         S.local.limit += 200;
+        render_local();
+    },
+    "toggle-regex": (el) => {
+        S.regex = !S.regex;
+        set_regex_button(el, S.regex);
+        S.limit = 100;
+        render_table();
+    },
+    "local-toggle-regex": (el) => {
+        S.local.regex = !S.local.regex;
+        set_regex_button(el, S.local.regex);
+        S.local.limit = LOCAL_START_LIMIT;
         render_local();
     },
     "toggle-search": () => {
@@ -6429,6 +6615,7 @@ function build_shell() {
         "</div>" +
         '<div id="searchbar" hidden><input type="text" id="search" ' +
         'placeholder="search by name or share link" autocomplete="off">' +
+        regex_button_html("toggle-regex", false) +
         btn("clear-search", "x", "clear search", "icon") + "</div>" +
         '<div id="strip"></div><main id="view"></main>' +
         '<div id="toasts"></div><div id="tip" hidden></div>';

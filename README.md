@@ -72,7 +72,8 @@ when a refresh finishes). It has these phases:
    first and, if that fails, through the currently active config. A source can
    be plain text or a base64 subscription. Lines and share links that cannot be
    parsed are ignored, the valid ones are kept. New links are added unless they
-   are duplicates or blocked.
+   are duplicates, blocked, or rejected by the add filters (see "Filtering new
+   configs" below).
 2. Check. Every config (or a random sample of `max_checks_per_refresh`) is
    checked in parallel, `max_concurrent_checks` at a time. A check starts a
    throwaway Xray process that only uses that one config, then downloads
@@ -208,6 +209,72 @@ Keys marked "required" must be present. All others have the default shown.
   `{ type = "url", url = "..." }`. In paths, a relative path is relative to the
   script's directory. `local-configs.txt` is always included on top of this
   list.
+
+#### Filtering new configs
+
+Six optional keys in `[configs]` decide which configs may be added when
+sources are read. They are not in the default `config.toml`.
+
+- name: `never_add_if_name_matches`, `only_add_if_name_matches`
+- address: `never_add_if_address_matches`,
+  `only_add_if_address_matches`
+- share link: `never_add_if_share_link_matches`,
+  `only_add_if_share_link_matches`
+
+What each pattern is matched against:
+
+- name: the config's name as the panel shows it. This is the text after `#`
+  in the share link (the `ps` field of a `vmess` link), URL-decoded. A link
+  without a name is named after its server address.
+- address: the server address, written `host:port`, for example
+  `46.249.98.49:443` or `example.com:8443`. The host is lowercase. An IPv6
+  host is in brackets, for example `[2001:db8::1]:443`. There is no scheme,
+  user, or query in it.
+- share link: the whole link exactly as it appears in the source, for
+  example `vless://...#name`. Percent-encoding is not decoded. A `vmess://`
+  link is base64, so only its `vmess://` prefix is readable in it; filter
+  `vmess` links by name or address instead.
+
+How the keys work:
+
+- Every key takes either one string or a list of strings.
+- `only_add_*`: a config is added only if the attribute matches at least one
+  of the patterns.
+- `never_add_*`: a config is never added if the attribute matches any of the
+  patterns.
+- For the same attribute you cannot set both the `never_add_*` and the
+  `only_add_*` key. That is an error. Different attributes can be combined,
+  and then a config must pass all of them.
+- An empty list or an empty pattern is an error.
+- The filters run on every new link from every source, including
+  `local-configs.txt`, and on links you add in the panel's local configs. They
+  run after the duplicate and blocked checks. The log line of each source
+  tells how many links they skipped.
+- Only adding is affected. Configs that are already in the list stay, even if
+  they would be rejected now, and so does `local-configs.txt` itself. To get
+  rid of them, remove them in the panel. Setting a local config as active by
+  hand adds it regardless of the filters.
+
+Pattern format: patterns are Python regular expressions, the syntax of the
+standard `re` module
+(<https://docs.python.org/3/library/re.html#regular-expression-syntax>). A
+pattern matches if it is found anywhere in the text (`re.search`), so use `^`
+and `$` to match the start and the end. Matching is case-sensitive. To ignore
+case, start the pattern with `(?i)`. The patterns are checked when
+`config.toml` is read, and an invalid one is an error.
+
+In TOML, write patterns as single-quoted literal strings. Then backslashes
+are taken as they are: `'\d+'` works, while `"\d+"` needs `"\\d+"`.
+
+```toml
+[configs]
+# never add configs whose name contains "test" (any case) or starts with "RU"
+never_add_if_name_matches = ['(?i)test', '^RU']
+# only add servers on port 443 or 8443
+only_add_if_address_matches = ':(443|8443)$'
+# never add shadowsocks links
+never_add_if_share_link_matches = '^ss://'
+```
 
 ### [xray]
 
@@ -359,11 +426,11 @@ config.
 Log in with the panel password, then:
 
 - The home page lists configs with name, score, check time and speed. Search
-  by name or share link. 100 rows are shown first and "show more" adds 200
-  each time. Each row can be activated, pinned to the top, removed, blocked
-  (removed and never added again), copied, checked or checked with a speed
-  test. The speed column shows `N/A` until a speed test has run, and
-  `failed` when the latest check or speed test failed.
+  by name or share link (see "Search" below). 100 rows are shown first and
+  "show more" adds 200 each time. Each row can be activated, pinned to the
+  top, removed, blocked (removed and never added again), copied, checked or
+  checked with a speed test. The speed column shows `N/A` until a speed test
+  has run, and `failed` when the latest check or speed test failed.
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
   block all selected configs. Clearing the selection hides the checkboxes.
@@ -378,4 +445,26 @@ Log in with the panel password, then:
   background closes it.
 - Local configs are the share links in `local-configs.txt`. The list shows 3
   entries first and "show more" adds 200 each time. The add button takes any
-  pasted text: valid share links are added, everything else is ignored.
+  pasted text: valid share links are added, everything else is ignored. The
+  links are always saved to `local-configs.txt`, but a link that the add
+  filters reject is not added to the config list.
+
+### Search
+
+The search bar on the home page and the search box of the local configs in
+the settings work the same way. They look at the name and the share link of
+each config (not at the server address).
+
+- By default the text is a plain, case-insensitive substring search.
+- The `.*` button next to the box turns on regex mode. It is off whenever the
+  page is loaded. In regex mode the text is a JavaScript regular expression
+  (`RegExp`, see
+  <https://developer.mozilla.org/docs/Web/JavaScript/Guide/Regular_expressions>),
+  matched anywhere in the name or the share link, ignoring case. An invalid
+  expression shows "invalid regular expression" and matches nothing.
+
+The search runs in your browser, so it uses JavaScript syntax, while the
+filters in `config.toml` use Python syntax. The two agree for everyday
+patterns (`^`, `$`, `.`, `[...]`, `|`, `(...)`, `\d`, `\b`, `*`, `+`, `?`).
+They differ in less common features, and in case: the panel always ignores
+case, while `config.toml` needs `(?i)` for that.
