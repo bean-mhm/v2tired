@@ -662,6 +662,109 @@ def ensure_xray(force: bool = False) -> None:
     LOG.info("installed xray: %s", version_line)
 
 
+# extra root certificates (windows only)
+#
+# python verifies TLS with the roots that are already in the Windows certificate
+# store, but Windows installs many roots lazily, when its own APIs first need
+# them. on a fresh install a site may therefore fail to verify in python. an
+# extra bundle of mozilla's roots closes that gap. xray is not affected, it asks
+# Windows to build the certificate chain.
+
+CA_BUNDLE_PATH: str = os.path.join(SCRIPT_DIR, "cacert.pem")
+CA_BUNDLE_MAX_AGE_S: float = 90 * 24 * 3600.0
+
+# (bundle url, url of its sha256 digest or "" when there is none)
+CA_BUNDLE_SOURCES: list = [
+    ("https://curl.se/ca/cacert.pem", "https://curl.se/ca/cacert.pem.sha256"),
+    (
+        "https://raw.githubusercontent.com/certifi/python-certifi/"
+        "master/certifi/cacert.pem",
+        "",
+    ),
+]
+
+
+def certifi_bundle_path() -> str:
+    """path of the bundle of the optional certifi package, or ''."""
+    try:
+        path = importlib.import_module("certifi").where()
+    except (ImportError, AttributeError, OSError):
+        return ""
+    return path if os.path.isfile(path) else ""
+
+
+def extra_ca_file() -> str:
+    """the extra root bundle to load on windows: certifi's, else ours."""
+    if not IS_WINDOWS:
+        return ""
+    if certifi_bundle_path():
+        return certifi_bundle_path()
+    return CA_BUNDLE_PATH if os.path.isfile(CA_BUNDLE_PATH) else ""
+
+
+def download_ca_bundle() -> bytes:
+    """download and validate a root bundle from the first source that works.
+
+    a source with a published sha256 digest must match it. every bundle
+    must parse and contain certificates before it is accepted.
+    """
+    last_error: Exception = RuntimeError("no source")
+    for bundle_url, digest_url in CA_BUNDLE_SOURCES:
+        try:
+            data = http_get_bytes(bundle_url, 30.0)
+            if digest_url:
+                digest_text = http_get_bytes(digest_url, 30.0).decode(
+                    "ascii", "replace"
+                )
+                match = re.match(r"\s*([0-9a-fA-F]{64})", digest_text)
+                if match is None:
+                    raise RuntimeError("no sha256 digest published")
+                if match.group(1).lower() != hashlib.sha256(data).hexdigest():
+                    raise RuntimeError("sha256 digest mismatch")
+            probe = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            probe.load_verify_locations(cadata=data.decode("ascii"))
+            if probe.cert_store_stats().get("x509_ca", 0) < 10:
+                raise RuntimeError("the bundle holds too few certificates")
+            return data
+        except (OSError, RuntimeError, ValueError, ssl.SSLError) as error:
+            last_error = error
+            LOG.debug("root bundle from %s failed: %s", bundle_url, error)
+    raise RuntimeError(str(last_error))
+
+
+def ensure_ca_bundle() -> None:
+    """windows: fetch mozilla's root list once, and renew it when old.
+
+    best effort: on failure the windows store alone is used, and an
+    older bundle (if any) stays in place. certifi, when installed,
+    replaces this download.
+    """
+    if not IS_WINDOWS or not settings.verify_tls or certifi_bundle_path():
+        return
+    try:
+        age_s = time.time() - os.path.getmtime(CA_BUNDLE_PATH)
+    except OSError:
+        age_s = math.inf
+    if age_s < CA_BUNDLE_MAX_AGE_S:
+        return
+    try:
+        data = download_ca_bundle()
+        with open(CA_BUNDLE_PATH + ".part", "wb") as handle:
+            handle.write(data)
+        replace_file(CA_BUNDLE_PATH + ".part", CA_BUNDLE_PATH)
+    except (OSError, RuntimeError) as error:
+        LOG.warning(
+            "could not download extra root certificates (%s), using the "
+            "windows certificate store only. if https fails with "
+            "certificate errors, run 'py -m pip install certifi'",
+            error,
+        )
+        return
+    with TLS_LOCK:
+        TLS_CONTEXTS.clear()  # rebuilt with the new bundle on next use
+    LOG.info("installed extra root certificates: %s", CA_BUNDLE_PATH)
+
+
 # interface fonts (kept local, downloaded once if they are missing)
 
 FONTS_DIR: str = os.path.join(SCRIPT_DIR, "fonts")
@@ -2577,6 +2680,15 @@ def get_tls_context(verify: bool) -> Any:
     with TLS_LOCK:
         if verify not in TLS_CONTEXTS:
             context = ssl.create_default_context()
+            extra_file = extra_ca_file() if verify else ""
+            if extra_file:
+                try:
+                    context.load_verify_locations(cafile=extra_file)
+                except (OSError, ssl.SSLError) as error:
+                    LOG.warning(
+                        "cannot load extra root certificates %s: %s",
+                        extra_file, error,
+                    )
             if not verify:
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
@@ -3824,9 +3936,9 @@ def restore_if_crisis(
         if any(item.check_time < 999.0 for item in snapshot):
             return False
         text = (
-            f"crisis: all {len(snapshot)} samples failed their checks; "
-            "restoring their window histories and failure counts, which "
-            "stay frozen until a refresh is not a crisis."
+            f"crisis: all {len(snapshot)} samples failed; restoring their "
+            f"window histories and failure counts, which stay frozen until a "
+            f"refresh is not a crisis."
         )
 
         # freeze now, so the saver loop cannot close windows meanwhile
@@ -5211,6 +5323,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     setup_logging(args.log_level, log_file, args.log_lines)
     ensure_xray(force=args.update_xray)  # step 1
+    ensure_ca_bundle()
     ensure_fonts()
     load_state()
     warn_about_exposure(settings)

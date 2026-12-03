@@ -63,7 +63,7 @@ Files required next to the script:
 
 - `index.html`: the control panel page.
 
-Optional files (auto-created) next to the script:
+Optional files next to the script (auto-created when needed):
 
 - `config.toml`: your settings (described below).
 - `state.toml`: V2Ray configs, scores, window history, blocked configs and the
@@ -72,6 +72,9 @@ Optional files (auto-created) next to the script:
   on every refresh.
 - `xray-bin/`, `fonts/`: downloaded Xray release (`xray` or `xray.exe`) and
   panel fonts.
+- `cacert.pem`: Windows only, an extra bundle of root certificates (TLS may be
+  finicky on a fresh Windows install, until, for example, Windows Update grabs
+  the necessary certificates).
 
 ## How it works
 
