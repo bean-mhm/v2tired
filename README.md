@@ -86,7 +86,7 @@ when a refresh finishes). It has these phases:
    speed is the average of the individual download speeds. The default is `0`,
    which disables automatic speed tests.
 4. Finish. When `max_consecutive_fails` is greater than 0, configs whose
-   last `max_consecutive_fails` windows all failed are removed, except
+   last `max_consecutive_fails` checks all failed are removed, except
    the active config. Pinning changes the table order only. The list is
    then sorted,
    and when "auto select" is on the proxy switches to the best config whose
@@ -94,10 +94,13 @@ when a refresh finishes). It has these phases:
 
 A refresh is a **crisis** when every sampled config fails its checks. v2tired
 assumes the problem is the connection rather than all configs: it restores
-the previous check times, window histories and speed-test results, so a
-connection-wide outage does not trigger config removal or switch the active
-config. A crisis caused by a recheck-triggered refresh also enables crisis
-mode, described below.
+their previous window histories and consecutive-failure counts, so a
+connection-wide outage does not trigger config removal or fill the histories
+with failures. Their check times and speed-test results are kept (they show as
+failed), but a crisis never switches the active config. The window histories
+and failure counts then stay frozen until a refresh is not a crisis (see
+"Consecutive-failure removal"). A crisis caused by a recheck-triggered refresh
+also enables crisis mode, described below.
 
 On Linux and Termux/Android, v2tired also watches the network interfaces
 without requiring extra permissions. If every non-loopback interface is down
@@ -116,8 +119,9 @@ Set it to `0` to disable periodic rechecks:
 - Without an active config: the highest-scoring config is checked. If it
   passes, it becomes active. Otherwise a refresh starts.
 - If a refresh is already running, the normal recheck steps above are skipped.
-  Instead, if no config is active, we select the one with the highest score
-  so far.
+  Instead, if "auto select" is on and either no config is active or the
+  active config's latest check failed, we activate the config with the highest
+  score so far (never the failed active config itself).
 
 When a recheck-triggered refresh becomes a crisis, v2tired enters crisis mode
 for `crisis_timeout_min` minutes. During that time, rechecks only check
@@ -202,12 +206,15 @@ Keys marked "required" must be present. All others have the default shown.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
   per refresh. `0` means no limit. Default: `1000`.
 - `n_recorded_windows`: how many of the latest `refresh_interval_min`-minute
-  windows are remembered. A window is successful when it has no failed checks,
-  including when it has no checks at all. Must be `0` or greater. `0` disables
-  the bonus and records no history. Default: `24`.
+  windows are remembered. A window is successful when it has at least one check
+  and none of its checks failed. A window with no checks at all counts as
+  failed. Must be `0` or greater. `0` disables the bonus and records no
+  history. The history is frozen during an outage (see "Consecutive-failure
+  removal"). Default: `24`.
 - `max_consecutive_fails`: remove a config after this many consecutive failed
-  windows. Must be between `0` and `n_recorded_windows`. `0` disables automatic
-  removal. The active and pinned configs are exempt. Default: `3`.
+  checks (individual checks, not windows). Must be `0` or greater. `0`
+  disables automatic removal. The active and pinned configs are exempt.
+  Default: `3`.
 - `check_urls` (required): a non-empty list of `{ url, status_code?, md5? }`
   tables. A check passes only when every table passes. One table passes when
   the status code equals `status_code` (if given) and the MD5 of the body
@@ -347,13 +354,13 @@ recorded window history. It is not cumulative.
 Each config stores the outcomes of up to `n_recorded_windows` completed
 `refresh_interval_min`-minute windows, oldest first and newest last, the
 average response time of its latest check URLs and the result of its latest
-speed-test URLs. A
-window is `1` when it had no failed checks and `0` when it had one or more.
-Empty windows therefore count as successful. A newly added config starts with
-an empty history; it grows by one entry per completed window, even when no
-checks ran. Checks can come from refreshes, rechecks of the active config and
-the check actions in the panel. Speed tests are not checks and do not advance
-the window history.
+speed-test URLs. A window is `1` when it had at least one check and none
+failed, and `0` when it had one or more failed checks or no checks at all. A
+newly added config starts with an empty history; it grows by one entry per
+completed window, even when no checks ran (those windows count as failed).
+Checks can come from refreshes, rechecks of the active config and the check
+actions in the panel. Speed tests are not checks and do not advance the window
+history.
 
 The score is the sum of three components:
 
@@ -371,9 +378,8 @@ score       = check_score + speed_score + bonus
 `n_recorded_windows` recorded windows. The bonus always divides by
 `n_recorded_windows`, even when fewer windows have completed, so a new
 config earns only a partial bonus. When `n_recorded_windows = 0`, v2tired does
-not calculate or add a bonus and keeps no window history. In that case,
-`max_consecutive_fails` must also be `0` because it cannot exceed
-`n_recorded_windows`.
+not calculate or add a bonus and keeps no window history. Removal by
+`max_consecutive_fails` does not depend on the window history.
 
 The check component rewards a quick response and is less than 1. For example,
 a successful check in 0.5 seconds contributes `1 / 1.5 = 0.6667`. A missing
@@ -403,8 +409,8 @@ Its speed test measures 4 MiB/s:
 - Speed component: `4 / 6 = 0.6667`.
 - Score: `1.3750`.
 
-Its second window completes successfully, and its latest check takes 0.4
-seconds:
+Its second window also completes successfully (a check ran in it and
+passed), and its latest check takes 0.4 seconds:
 
 - Check component: `1 / 1.4 = 0.7143`.
 - Bonus: `2 / 24 = 0.0833`.
@@ -413,18 +419,30 @@ seconds:
 
 ### Consecutive-failure removal
 
-When the last `max_consecutive_fails` recorded windows have all failed, the
-config is removed. A successful window resets the consecutive-failure streak.
-The active and pinned configs are exempt. Once a
-repeatedly failing active config is replaced, it can be removed. Set
-`max_consecutive_fails = 0` to disable this removal rule; this is also required
-when `n_recorded_windows = 0`.
+Every config counts its consecutive failed checks. Each failed check adds one,
+and a passed check resets the count to zero. Checks come from refreshes,
+rechecks of the active config and the check actions in the panel, and every
+check counts, no matter how many fall into the same window. When the count
+reaches `max_consecutive_fails`, the config is removed. The active and pinned
+configs are exempt. Once a repeatedly failing active config is replaced, it can
+be removed. Set `max_consecutive_fails = 0` to disable this removal rule.
 
 A refresh that fails every sampled check is a **crisis**. v2tired restores the
-previous check times, window histories and speed-test results because it
-assumes the connection may be down. That refresh behaves as if its check phase
-never ran: it does not advance the consecutive-failure streak or switch the
-active config.
+window histories and consecutive-failure counts of the sampled configs because
+it assumes the connection may be down. Those failed checks therefore neither
+count towards removal nor enter the window history, and the refresh does not
+switch the active config. The check times and speed-test results from the
+crisis are kept.
+
+The first crisis also starts an **outage freeze**. While it lasts, the window
+history and the consecutive-failure counts of every config stay as they were:
+no window closes (empty or not), and rechecks and panel checks do not change
+them. The window clock is paused too. The freeze lasts through any number of
+consecutive crises, so a long outage cannot fill the histories with failures.
+It ends when a refresh is not a crisis. That refresh's own checks are recorded
+normally, then the clock resumes where it stopped, so the time spent frozen
+does not close any window. The freeze is saved in `state.toml`, so it also
+survives a restart.
 
 ### How scores are used
 

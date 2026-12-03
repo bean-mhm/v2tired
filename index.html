@@ -2731,7 +2731,7 @@ const ACTIONS = {
             return;
         }
         confirm_box("remove " + count + " configs with " + limit +
-            " consecutive failed windows? the active config stays.",
+            " consecutive failed checks? the active config stays.",
             "remove", async () => {
                 const data = await act("clear_failing", {});
                 if (data) {

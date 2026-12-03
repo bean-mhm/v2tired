@@ -1335,11 +1335,6 @@ def parse_settings_text(text: str) -> Settings:
         raise ConfigError(
             "[configs] 'max_consecutive_fails' must be >= 0"
         )
-    if max_consecutive_fails > recorded_windows:
-        raise ConfigError(
-            "[configs] 'max_consecutive_fails' must be <= "
-            "'n_recorded_windows'"
-        )
     if workers < 1:
         raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
     if top_n < 0:
@@ -1455,13 +1450,17 @@ class Config:
     name: str
     share_link: str
     # completed refresh windows, oldest first, newest last. true means the
-    # window had no failed checks (including windows with no checks at all).
+    # window had at least one check and none of them failed. a window with
+    # no checks at all counts as failed.
     recent_checks: list = field(default_factory=list)
     # stable-clock start of the currently open refresh window
     window_started_at: float = field(
         default_factory=lambda: stable_clock_s()
     )
-    window_failed: bool = False
+    window_checked: bool = False  # a check ran in the open window
+    window_failed: bool = False  # a check failed in the open window
+    # failed checks in a row, reset by a passed check (not window based)
+    consecutive_fails: int = 0
     check_time: float = 999.0
     speed: float = 0.0  # bytes per second
     speed_test_passed: bool = False
@@ -1515,6 +1514,11 @@ alert_counter: int = 0
 network_outage_reported: bool = False
 active_link: str = ""
 crisis_until_s: float | None = None
+
+# set (stable clock) from the first crisis refresh until a refresh is not a
+# crisis: during this outage the window clock and history, and the failure
+# counts, do not change
+windows_frozen_since_s: float | None = None
 
 # changes on every program start; the control panel uses it to notice a
 # restart, because the alert ids above start over from 1
@@ -2771,11 +2775,19 @@ def advance_config_window(
     now_s = stable_clock_s() if now_s is None else now_s
     limit = cfg.n_recorded_windows
     if limit <= 0:
-        changed = bool(config.recent_checks) or config.window_failed
+        changed = (
+            bool(config.recent_checks)
+            or config.window_checked
+            or config.window_failed
+        )
         config.recent_checks.clear()
+        config.window_checked = False
         config.window_failed = False
         config.window_started_at = now_s
         return changed
+
+    if windows_frozen_since_s is not None:
+        return False  # the window clock is paused during an outage
 
     interval_s = cfg.refresh_interval_min * SEC_PER_MIN
     changed = False
@@ -2792,13 +2804,15 @@ def advance_config_window(
         return changed
 
     completed = int(elapsed // interval_s)
-    # the pending failure belongs to the first elapsed window; later
-    # elapsed windows had no checks observed and therefore passed.
-    fresh = [not config.window_failed]
-    fresh.extend([True] * min(completed - 1, limit))
+    # the pending checks belong to the first elapsed window, which passed
+    # only if it had checks and none failed. later elapsed windows had no
+    # checks observed at all, so they count as failed.
+    fresh = [config.window_checked and not config.window_failed]
+    fresh.extend([False] * min(completed - 1, limit))
     config.recent_checks.extend(fresh)
     if len(config.recent_checks) > limit:
         del config.recent_checks[:-limit]
+    config.window_checked = False
     config.window_failed = False
     config.window_started_at += completed * interval_s
     return True
@@ -2815,6 +2829,25 @@ def advance_all_check_windows(
     return changed
 
 
+def thaw_windows_locked() -> bool:
+    """end the outage freeze and resume the window clock (hold STATE_LOCK).
+
+    the time spent frozen is not counted, so no window closes for it.
+    """
+    global windows_frozen_since_s
+    if windows_frozen_since_s is None:
+        return False
+    now_s = stable_clock_s()
+    paused_s = max(0.0, now_s - windows_frozen_since_s)
+    for config in configs:
+        # a config added during the outage only pauses since it was added
+        open_s = max(0.0, now_s - config.window_started_at)
+        config.window_started_at += min(paused_s, open_s)
+    windows_frozen_since_s = None
+    bump_rev()
+    return True
+
+
 def dump_state_locked() -> str:
     """serialize the persistent state (caller holds STATE_LOCK)."""
     lines = [
@@ -2824,8 +2857,13 @@ def dump_state_locked() -> str:
         "active_key = " + toml_text(active_key or ""),
         "active_name = " + toml_text(active_name),
         "active_link = " + toml_text(active_link),
-        "",
     ]
+    if windows_frozen_since_s is not None:
+        lines.append(
+            "windows_frozen_since = "
+            + toml_text(float(windows_frozen_since_s))
+        )
+    lines.append("")
     for config in configs:
         lines += [
             "",
@@ -2837,7 +2875,9 @@ def dump_state_locked() -> str:
             "window_started_at = " + toml_text(
                 float(config.window_started_at)
             ),
+            "window_checked = " + toml_text(config.window_checked),
             "window_failed = " + toml_text(config.window_failed),
+            "consecutive_fails = " + toml_text(config.consecutive_fails),
             "check_time = " + toml_text(float(config.check_time)),
             "speed = " + toml_text(float(config.speed)),
             "speed_test_passed = " + toml_text(config.speed_test_passed),
@@ -2949,6 +2989,7 @@ def migrate_state_routing_lists(data: dict) -> bool:
 def load_state() -> None:
     """restore configs and blocked configs from state.toml."""
     global auto_select, active_key, active_name, active_link
+    global windows_frozen_since_s
     if not os.path.exists(STATE_PATH):
         return
     try:
@@ -3013,6 +3054,16 @@ def load_state() -> None:
                 pass
             config.window_failed = bool(item.get("window_failed", False))
 
+            # old state files have no window_checked: treat their open
+            # window as checked, like the old "empty window passes" rule
+            config.window_checked = bool(item.get("window_checked", True))
+            try:
+                config.consecutive_fails = max(
+                    0, int(item.get("consecutive_fails", 0))
+                )
+            except (TypeError, ValueError):
+                pass
+
             # check history is stored as a string of 1 (passed window) and
             # 0 (a window with at least one failed check)
             history = item.get("recent_checks", "")
@@ -3035,6 +3086,19 @@ def load_state() -> None:
             active_key = restored.key
             active_link = link
             active_name = str(data.get("active_name", ""))
+
+        # an outage was going on when the state was saved
+        frozen = data.get("windows_frozen_since")
+        windows_frozen_since_s = None
+        if frozen is not None:
+            now_s = stable_clock_s()
+            try:
+                frozen_s = float(frozen)
+            except (TypeError, ValueError):
+                frozen_s = now_s
+            if not math.isfinite(frozen_s) or not 0 < frozen_s <= now_s:
+                frozen_s = now_s
+            windows_frozen_since_s = frozen_s
         advance_all_check_windows(settings)
         removed = prune_failed_configs(settings)
     LOG.info(
@@ -3418,13 +3482,8 @@ def load_source(
 
 
 def consecutive_failures(config: Config) -> int:
-    """count the failed checks at the end of the recorded history."""
-    count = 0
-    for passed in reversed(config.recent_checks):
-        if passed:
-            break
-        count += 1
-    return count
+    """count the failed checks in a row, newest first."""
+    return config.consecutive_fails
 
 
 def should_prune_config(config: Config, cfg: Settings) -> bool:
@@ -3434,7 +3493,6 @@ def should_prune_config(config: Config, cfg: Settings) -> bool:
         limit > 0
         and config.key != active_key
         and not config.pinned
-        and len(config.recent_checks) >= limit
         and consecutive_failures(config) >= limit
     )
 
@@ -3458,14 +3516,25 @@ def update_config_score(
     check_result: tuple | None = None,
     speed: float | None = None,
     speed_test_passed: bool | None = None,
+    in_refresh: bool = False,
 ) -> None:
-    """record check results and the outcome of the latest speed test."""
+    """record check results and the outcome of the latest speed test.
+
+    during an outage the window history and failure count are frozen, so
+    only checks of a refresh are recorded there. if that refresh is a
+    crisis too, they are restored afterwards.
+    """
     if check_result is not None:
         ok, check_time = check_result
-        advance_config_window(config, cfg)
         config.checked = True
-        if not ok:
-            config.window_failed = True
+        if in_refresh or windows_frozen_since_s is None:
+            advance_config_window(config, cfg)
+            config.window_checked = True
+            if ok:
+                config.consecutive_fails = 0
+            else:
+                config.window_failed = True
+                config.consecutive_fails += 1
 
         config.check_time = check_time if ok else 999.0
         if not ok:
@@ -3501,52 +3570,57 @@ def check_task(config: Config, cfg: Settings) -> None:
         return
     with STATE_LOCK:
         refresh_done += 1
-        update_config_score(config, cfg, check_result=outcome)
+        update_config_score(
+            config, cfg, check_result=outcome, in_refresh=True
+        )
         bump_rev()
 
 
-def config_check_state(config: Config) -> tuple:
-    """snapshot all state changed by checks or speed tests."""
+def config_window_state(config: Config) -> tuple:
+    """snapshot the window history and failure streak of a config."""
     return (
         list(config.recent_checks),
         config.window_started_at,
+        config.window_checked,
         config.window_failed,
-        config.check_time,
-        config.speed,
-        config.speed_test_passed,
-        config.speed_test_attempted,
-        config.checked,
+        config.consecutive_fails,
     )
 
 
-def restore_config_check_state(config: Config, state: tuple) -> None:
-    """restore one config to a snapshot from config_check_state()."""
+def restore_config_window_state(config: Config, state: tuple) -> None:
+    """restore one config to a snapshot from config_window_state().
+
+    check time, speed and the checked flag are left as they are.
+    """
     (
         config.recent_checks,
         config.window_started_at,
+        config.window_checked,
         config.window_failed,
-        config.check_time,
-        config.speed,
-        config.speed_test_passed,
-        config.speed_test_attempted,
-        config.checked,
+        config.consecutive_fails,
     ) = state
 
 
 def restore_if_crisis(
     snapshot: list, previous_states: dict
 ) -> bool:
-    """restore the pre-refresh check state when a refresh is a crisis."""
+    """restore the pre-refresh window state when a refresh is a crisis."""
+    global windows_frozen_since_s
     with STATE_LOCK:
         if any(item.check_time < 999.0 for item in snapshot):
             return False
         text = (
             f"crisis: all {len(snapshot)} samples failed their checks; "
-            "restoring their check times, histories and speed test results."
+            "restoring their window histories and failure counts, which "
+            "stay frozen until a refresh is not a crisis."
         )
+
+        # freeze now, so the saver loop cannot close windows meanwhile
+        if windows_frozen_since_s is None:
+            windows_frozen_since_s = stable_clock_s()
         blocked = {item.key for item in blocked_configs}
         for item in snapshot:
-            restore_config_check_state(item, previous_states[id(item)])
+            restore_config_window_state(item, previous_states[id(item)])
 
             # failures may have removed it from the list, put it back
             if (
@@ -3580,7 +3654,7 @@ def run_checks(
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
         previous_states = {
-            id(item): config_check_state(item) for item in snapshot
+            id(item): config_window_state(item) for item in snapshot
         }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
@@ -3702,6 +3776,8 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
     """prune, sort and pick the active config."""
     with STATE_LOCK:
+        if not crisis and thaw_windows_locked():
+            LOG.info("crisis is over, the window history resumes")
         advance_all_check_windows(cfg)
         prune_failed_configs(cfg)
         configs.sort(
@@ -3911,10 +3987,28 @@ def recheck_active() -> None:
             link, key, name = active_link, active_key, active_name
             busy = refresh_running
             select_best = auto_select
-            best = (
-                max(configs, key=lambda item: item.score())
-                if not link and configs else None
+            active_config = find_config(key) if link else None
+
+            # the latest check of the active config failed
+            active_failed = (
+                active_config is not None
+                and active_config.checked
+                and active_config.check_time >= 999.0
             )
+            if not link:
+                best = (
+                    max(configs, key=lambda item: item.score())
+                    if configs else None
+                )
+            elif busy and active_failed:
+                # the failed active config must not pick itself again
+                best = max(
+                    (item for item in configs if item is not active_config),
+                    key=lambda item: item.score(),
+                    default=None,
+                )
+            else:
+                best = None
     if in_crisis:
         crisis_check_passed = check_direct_urls(
             cfg.crisis_check_urls, cfg
@@ -3932,7 +4026,8 @@ def recheck_active() -> None:
                     request_refresh()
         return
     if busy:
-        if not link and select_best and best is not None:
+        # no active config, or its latest check failed
+        if (not link or active_failed) and select_best and best is not None:
             try:
                 started = activate_config(best.key)
             except KeyError:
