@@ -2,7 +2,7 @@
 
 # v2tired
 
-v2tired is a Python tool for Linux and Termux that keeps a SOCKS proxy
+v2tired is a Python tool for Linux, Termux, and Windows that keeps a SOCKS proxy
 running through the best working V2Ray config it can find.
 
 It gathers share links (`vless`, `vmess`, `trojan`, `ss`) from configured
@@ -18,20 +18,29 @@ domains and IPs), keep a list of local configs, and view logs.
 > [!WARNING]
 > If you want to route your device's traffic through v2tired which is also
 > running on your device, make sure v2tired is excluded and not routed through
-> itself! For example, use direct connections for `python`, `python3`, `py`, and
-> `xray`. On Android, tell your VPN to bypass the Termux app.
+> itself! For example, use direct connections for `python`, `python3`, and
+> `xray` (on Windows: `python.exe` and `xray.exe`). On Android, tell your VPN to
+> bypass the Termux app.
 
 ## Requirements and quick start
 
-- Linux or Termux (Android).
+- Linux, Termux (Android), or Windows 10/11
 - Python 3.8 or newer. Python older than 3.11 also needs the `tomli` package.
-- Python built with `ssl`, and a system CA certificate bundle.
+- Python built with `ssl`, and a system CA certificate bundle (on Windows,
+  Python reads the Windows certificate store, nothing to install).
 - Internet access for the first run: v2tired downloads the Xray binary into
   `xray-bin/` and the control panel fonts into `fonts/` (fonts are optional,
   panel works without them).
 
 ```
 python3 v2tired.py
+```
+
+On Windows, use the Python launcher instead (install Python from python.org or
+with `winget install Python.Python.3.13`):
+
+```
+py v2tired.py
 ```
 
 On the first run a default `config.toml` is created next to the script. Then
@@ -50,15 +59,19 @@ Command line options:
 - `--update-xray`: force download and install the latest Xray release before
   starting.
 
-Files next to the script:
+Files required next to the script:
 
-- `index.html`: the control panel page (required next to the script).
+- `index.html`: the control panel page.
+
+Optional files (auto-created) next to the script:
+
 - `config.toml`: your settings (described below).
-- `state.toml`: configs, scores, window history, blocked configs and the active
-  config. Managed automatically, saved a few seconds after every change.
+- `state.toml`: V2Ray configs, scores, window history, blocked configs and the
+  active config. Managed automatically, saved a few seconds after every change.
 - `local-configs.txt`: your own list of share links, one per line. It is read
   on every refresh.
-- `xray-bin/`, `fonts/`: downloaded Xray release and panel fonts.
+- `xray-bin/`, `fonts/`: downloaded Xray release (`xray` or `xray.exe`) and
+  panel fonts.
 
 ## How it works
 
@@ -132,8 +145,9 @@ or the timeout expires, when v2tired logs that crisis mode timed out. The
 regular `refresh_interval_min` timer continues normally during crisis mode.
 Both timers (refresh and recheck) use a clock that is not affected by changes
 of the system time and keeps counting while the device sleeps
-(`CLOCK_BOOTTIME`, or the monotonic clock where it is not available). This
-matters on Android, where the wall clock can jump and a suspended process
+(`CLOCK_BOOTTIME`, or the monotonic clock where it is not available, for
+example on Windows). This matters on Android, where the wall clock can jump
+and a suspended process
 would otherwise lose track of how long it has been waiting.
 
 ### The proxy
@@ -231,8 +245,10 @@ Keys marked "required" must be present. All others have the default shown.
   Default file: `8`.
 - `sources` (required): list of `{ type = "file", path = "..." }` or
   `{ type = "url", url = "..." }`. In paths, a relative path is relative to the
-  script's directory. `local-configs.txt` is always included on top of this
-  list.
+  script's directory. On Windows, write paths with forward slashes
+  (`"C:/configs/list.txt"`) or as single-quoted TOML strings
+  (`'C:\configs\list.txt'`), because backslashes are escapes in `"..."`.
+  `local-configs.txt` is always included on top of this list.
 
 #### Filtering new configs
 

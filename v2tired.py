@@ -46,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+IS_WINDOWS: bool = sys.platform == "win32"
 APP_NAME: str = "v2tired"
 VERSION: str = "0.1"
 MIN_PYTHON: tuple = (3, 8)
@@ -54,7 +55,8 @@ INDEX_PATH: str = os.path.join(SCRIPT_DIR, "index.html")
 CONFIG_PATH: str = os.path.join(SCRIPT_DIR, "config.toml")
 STATE_PATH: str = os.path.join(SCRIPT_DIR, "state.toml")
 XRAY_DIR: str = os.path.join(SCRIPT_DIR, "xray-bin")
-XRAY_PATH: str = os.path.join(XRAY_DIR, "xray")
+XRAY_BINARY_NAME: str = "xray.exe" if IS_WINDOWS else "xray"
+XRAY_PATH: str = os.path.join(XRAY_DIR, XRAY_BINARY_NAME)
 XRAY_DOWNLOAD_BASE: str = (
     "https://github.com/XTLS/Xray-core/releases/latest/download/"
 )
@@ -96,6 +98,179 @@ def pick_stable_clock() -> Callable[[], float]:
 stable_clock_s: Callable[[], float] = pick_stable_clock()
 
 
+# windows helpers (harmless no-ops on the other platforms)
+
+def replace_file(source: str, target: str) -> None:
+    """os.replace that retries briefly on windows.
+
+    windows refuses to replace a file while another handle holds it open
+    (a reader of config.toml, an antivirus scan), so give it a few tries.
+    """
+    attempts = 20 if IS_WINDOWS else 1
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05)
+
+
+def popen_platform_options() -> dict:
+    """extra Popen arguments that keep a child apart from our console.
+
+    on posix a new session stops ctrl+c in the terminal from reaching
+    xray. on windows a new process group and no console window do the same
+    (and no console window pops up for every temporary xray).
+    """
+    if IS_WINDOWS:
+        return {
+            "creationflags": (
+                subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore
+                | subprocess.CREATE_NO_WINDOW  # type: ignore
+            )
+        }
+    return {"start_new_session": True}
+
+
+# used for short helper commands that only need to stay invisible
+HIDE_WINDOW_OPTIONS: dict = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}  # type: ignore
+    if IS_WINDOWS else {}
+)
+
+
+def job_limit_structures() -> tuple:
+    """ctypes layouts of the job object extended limit information.
+
+    fixed-width types are used on purpose: DWORD is 32 bits on windows,
+    and this keeps the layout (144 bytes on 64-bit) checkable anywhere.
+    """
+    import ctypes
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_uint64)
+            for name in (
+                "ReadOperationCount", "WriteOperationCount",
+                "OtherOperationCount", "ReadTransferCount",
+                "WriteTransferCount", "OtherTransferCount",
+            )
+        ]
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    return BasicLimits, ExtendedLimits
+
+
+class WindowsJob:
+    """job object that kills every process in it once python is gone.
+
+    xray children are added to it, so closing the console window or
+    killing python never leaves an orphaned xray.exe holding the socks
+    port. when anything here fails, xray simply runs without the job.
+    """
+
+    PROCESS_TERMINATE: int = 0x0001
+    PROCESS_SET_QUOTA: int = 0x0100
+    LIMIT_KILL_ON_JOB_CLOSE: int = 0x2000
+    EXTENDED_LIMIT_INFORMATION: int = 9
+
+    def __init__(self) -> None:
+        import ctypes
+
+        _basic, extended_type = job_limit_structures()
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        void_p, uint32 = ctypes.c_void_p, ctypes.c_uint32
+        kernel32.CreateJobObjectW.restype = void_p
+        kernel32.CreateJobObjectW.argtypes = [void_p, ctypes.c_wchar_p]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.SetInformationJobObject.argtypes = [
+            void_p, ctypes.c_int, void_p, uint32
+        ]
+        kernel32.OpenProcess.restype = void_p
+        kernel32.OpenProcess.argtypes = [uint32, ctypes.c_int, uint32]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [void_p, void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [void_p]
+        self.kernel32: Any = kernel32
+
+        # the job lives as long as this handle, which is never closed
+        self.handle: Any = kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError("CreateJobObjectW failed")
+        limits = extended_type()
+        limits.BasicLimitInformation.LimitFlags = self.LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            self.handle,
+            self.EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(limits),
+            ctypes.sizeof(limits),
+        )
+        if not ok:
+            raise OSError("SetInformationJobObject failed")
+
+    def add_process(self, pid: int) -> bool:
+        """put a running process into the job; false if that failed."""
+        access = self.PROCESS_SET_QUOTA | self.PROCESS_TERMINATE
+        process_handle = self.kernel32.OpenProcess(access, 0, pid)
+        if not process_handle:
+            return False
+        try:
+            return bool(
+                self.kernel32.AssignProcessToJobObject(
+                    self.handle, process_handle
+                )
+            )
+        finally:
+            self.kernel32.CloseHandle(process_handle)
+
+
+WINDOWS_JOB: Any = None
+WINDOWS_JOB_LOCK: threading.Lock = threading.Lock()
+WINDOWS_JOB_FAILED: bool = False
+
+
+def attach_to_windows_job(pid: int) -> None:
+    """make sure a child process dies together with python (windows)."""
+    global WINDOWS_JOB, WINDOWS_JOB_FAILED
+    if not IS_WINDOWS:
+        return
+    with WINDOWS_JOB_LOCK:
+        if WINDOWS_JOB is None and not WINDOWS_JOB_FAILED:
+            try:
+                WINDOWS_JOB = WindowsJob()
+            except (ImportError, OSError, AttributeError) as error:
+                WINDOWS_JOB_FAILED = True
+                LOG.debug("windows job object unavailable: %s", error)
+        job = WINDOWS_JOB
+    if job is not None and not job.add_process(pid):
+        LOG.debug("could not add xray (pid %d) to the job object", pid)
+
+
 # step 0: environment detection and dependency checks
 
 def is_termux() -> bool:
@@ -119,7 +294,12 @@ def network_is_disconnected(net_dir: str = "/sys/class/net") -> bool:
     /sys/class/net is readable without special permissions on Linux and
     Termux/Android. when it is unavailable, return false instead of risking
     a false cancellation.
+
+    windows has no such directory and no permission-free equivalent, so
+    it is never reported as disconnected there.
     """
+    if IS_WINDOWS:
+        return False
     try:
         names = [
             name for name in os.listdir(net_dir)
@@ -163,6 +343,8 @@ def network_is_disconnected(net_dir: str = "/sys/class/net") -> bool:
 
 def detect_package_manager() -> str:
     """return the system package manager key used by install_hint()."""
+    if IS_WINDOWS:
+        return "windows"
     if is_termux():
         return "termux"
     for name in ("apt-get", "dnf", "pacman", "apk", "zypper"):
@@ -174,6 +356,7 @@ def detect_package_manager() -> str:
 # install commands per dependency, keyed by package manager
 INSTALL_COMMANDS: dict = {
     "python": {
+        "windows": "winget upgrade Python.Python.3.13 (or python.org)",
         "termux": "pkg upgrade python",
         "apt-get": "sudo apt-get install --only-upgrade python3",
         "dnf": "sudo dnf upgrade python3",
@@ -183,6 +366,7 @@ INSTALL_COMMANDS: dict = {
         "other": "install python 3.8 or newer from your package manager",
     },
     "tomli": {
+        "windows": "py -m pip install tomli",
         "termux": "pip install tomli",
         "apt-get": "sudo apt-get install python3-tomli",
         "dnf": "sudo dnf install python3-tomli",
@@ -192,6 +376,7 @@ INSTALL_COMMANDS: dict = {
         "other": "python3 -m pip install --user tomli",
     },
     "ssl": {
+        "windows": "reinstall python from https://www.python.org/downloads/",
         "termux": "pkg install --reinstall python openssl",
         "apt-get": "sudo apt-get install --reinstall python3 libssl3",
         "dnf": "sudo dnf reinstall python3 openssl-libs",
@@ -201,6 +386,7 @@ INSTALL_COMMANDS: dict = {
         "other": "reinstall python3 with ssl support",
     },
     "ca-certificates": {
+        "windows": "run windows update to refresh root certificates",
         "termux": "pkg install ca-certificates",
         "apt-get": "sudo apt-get install ca-certificates",
         "dnf": "sudo dnf install ca-certificates",
@@ -220,6 +406,10 @@ def install_hint(need: str) -> str:
 
 def has_ca_certificates() -> bool:
     """check that python can find a bundle of trusted root certificates."""
+    if IS_WINDOWS:
+        # python loads the windows certificate store into its contexts
+        stats = ssl.create_default_context().cert_store_stats()
+        return stats.get("x509_ca", 0) > 0
     paths = ssl.get_default_verify_paths()
     candidates = [
         os.environ.get("SSL_CERT_FILE", ""),
@@ -240,10 +430,10 @@ def check_environment() -> None:
     global toml_loads, ssl
     problems: list = []
 
-    # platform: linux and termux only (python 3.13+ reports "android")
-    supported = sys.platform.startswith(("linux", "android"))
+    # platform: linux, termux and windows (python 3.13+ reports "android")
+    supported = IS_WINDOWS or sys.platform.startswith(("linux", "android"))
     if not (supported or is_termux()):
-        print(f"{APP_NAME}: only linux and termux are supported")
+        print(f"{APP_NAME}: only linux, windows and termux are supported")
         sys.exit(1)
 
     # python version
@@ -308,6 +498,7 @@ def xray_asset_name() -> str:
     arch_table = {
         "x86_64": "64",
         "amd64": "64",
+        "x86": "32",
         "i386": "32",
         "i686": "32",
         "aarch64": "arm64-v8a",
@@ -326,6 +517,12 @@ def xray_asset_name() -> str:
     if not arch:
         return ""
 
+    # windows builds exist for x86, x86-64 and arm64
+    if IS_WINDOWS:
+        if arch not in ("32", "64", "arm64-v8a"):
+            return ""
+        return f"Xray-windows-{arch}.zip"
+
     # android builds exist for arm64 and amd64 only
     if is_android() and arch in ("arm64-v8a", "64"):
         arch = "arm64-v8a" if arch == "arm64-v8a" else "amd64"
@@ -342,6 +539,7 @@ def xray_version_line() -> str:
             [XRAY_PATH, "version"],
             capture_output=True,
             timeout=15,
+            **HIDE_WINDOW_OPTIONS,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -404,7 +602,10 @@ def ensure_xray(force: bool = False) -> None:
         return
 
     asset = xray_asset_name()
-    system = "android" if is_android() else "linux"
+    if IS_WINDOWS:
+        system = "windows"
+    else:
+        system = "android" if is_android() else "linux"
     direct_url = ""
     try:
         # the 'latest/download' redirect needs no api call (no rate limit)
@@ -431,7 +632,7 @@ def ensure_xray(force: bool = False) -> None:
 
         # extract only the files we need, never trusting archive paths
         os.makedirs(XRAY_DIR, exist_ok=True)
-        wanted = {"xray", "geoip.dat", "geosite.dat", "LICENSE"}
+        wanted = {XRAY_BINARY_NAME, "geoip.dat", "geosite.dat", "LICENSE"}
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             for member in bundle.namelist():
                 base = os.path.basename(member)
@@ -440,15 +641,16 @@ def ensure_xray(force: bool = False) -> None:
                 target = os.path.join(XRAY_DIR, base)
                 with open(target + ".part", "wb") as handle:
                     handle.write(bundle.read(member))
-                os.replace(target + ".part", target)
-        os.chmod(XRAY_PATH, 0o755)
+                replace_file(target + ".part", target)
+        if not IS_WINDOWS:
+            os.chmod(XRAY_PATH, 0o755)
     except Exception as error:  # network, parsing or filesystem problems
         print(f"{APP_NAME}: could not download xray: {error}")
         link = direct_url or "https://github.com/XTLS/Xray-core/releases"
         print(
             f"  download the zip for your system manually from\n"
             f"  {link}\n"
-            f"  and extract the 'xray' binary and the .dat files into\n"
+            f"  and extract '{XRAY_BINARY_NAME}' and the .dat files into\n"
             f"  {XRAY_DIR}"
         )
         sys.exit(1)
@@ -483,7 +685,7 @@ def download_fonts(missing: list) -> None:
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target + ".part", "wb") as handle:
                 handle.write(data)
-            os.replace(target + ".part", target)
+            replace_file(target + ".part", target)
             LOG.info("downloaded font file %s", relative)
         except OSError as error:
             LOG.warning(
@@ -617,9 +819,15 @@ class LocalLogFormatter(logging.Formatter):
         self, record: logging.LogRecord, datefmt: str | None = None
     ) -> str:
         local_time = time.localtime(record.created)
-        return time.strftime(
-            datefmt or "%Y-%m-%d  %H:%M:%S %z", local_time
-        )
+
+        # build the utc offset by hand, because %z of strftime may print
+        # a time zone name instead of +hhmm on windows
+        offset_s = local_time.tm_gmtoff or 0
+        sign = "-" if offset_s < 0 else "+"
+        hours, remainder_s = divmod(abs(offset_s), 3600)
+        offset_text = "%s%02d%02d" % (sign, hours, remainder_s // 60)
+        template = datefmt or "%Y-%m-%d  %H:%M:%S %z"
+        return time.strftime(template.replace("%z", offset_text), local_time)
 
 
 def setup_logging(
@@ -1427,7 +1635,7 @@ def write_text_atomic(path: str, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        replace_file(temp_path, path)
 
 
 def load_settings_file() -> Settings:
@@ -1933,7 +2141,10 @@ def make_config(link: str) -> Config | None:
 
 # xray configuration
 
-NEEDS_BUILTIN_DNS: bool = not os.path.exists("/etc/resolv.conf")
+# (windows has no resolv.conf, but xray uses the system resolver there)
+NEEDS_BUILTIN_DNS: bool = (
+    not IS_WINDOWS and not os.path.exists("/etc/resolv.conf")
+)
 BUILTIN_DNS_SERVERS: list = ["1.1.1.1", "8.8.8.8"]
 DOMAIN_PREFIXES: tuple = (
     "domain:",
@@ -2182,7 +2393,9 @@ def xray_env() -> dict:
     """environment for xray: asset dir, plus a cert bundle on termux."""
     env = dict(os.environ)
     env["XRAY_LOCATION_ASSET"] = XRAY_DIR
-    if "SSL_CERT_FILE" not in env:
+
+    # xray on windows reads the system certificate store by itself
+    if "SSL_CERT_FILE" not in env and not IS_WINDOWS:
         for candidate in (
             os.path.join(os.environ.get("PREFIX", ""), "etc/tls/cert.pem"),
             "/etc/ssl/certs/ca-certificates.crt",
@@ -2239,10 +2452,11 @@ class XrayProcess:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=xray_env(),
-                start_new_session=True,
+                **popen_platform_options(),
             )
         except OSError as error:
             return f"cannot execute xray: {error}"
+        attach_to_windows_job(self.process.pid)
         with LIVE_LOCK:
             LIVE_PROCESSES.add(self)
         try:
@@ -3001,7 +3215,7 @@ def load_state() -> None:
         backup = STATE_PATH + ".bad"
         LOG.error("state.toml unreadable (%s), moved to %s", error, backup)
         try:
-            os.replace(STATE_PATH, backup)
+            replace_file(STATE_PATH, backup)
         except OSError:
             pass
         return
@@ -4143,6 +4357,11 @@ def recheck_loop() -> None:
         last_s = stable_clock_s()
 
 
+# a blocking wait is not interrupted by ctrl+c on windows, so the main
+# thread wakes up more often there to notice the signal quickly
+MAIN_WAIT_MAX_S: float = 0.5 if IS_WINDOWS else 5.0
+
+
 def scheduler_loop() -> None:
     """run refreshes at startup, on request, and every interval.
 
@@ -4175,7 +4394,7 @@ def scheduler_loop() -> None:
                 last_refresh_end = stable_clock_s()
                 bump_rev()
             continue
-        WAKE.wait(min(5.0, max(0.0, due_s - now_s)))
+        WAKE.wait(min(MAIN_WAIT_MAX_S, max(0.0, due_s - now_s)))
         WAKE.clear()
 
 
@@ -4561,7 +4780,9 @@ def make_panel_server(cfg: Settings) -> http.server.ThreadingHTTPServer:
 
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
-        allow_reuse_address = True
+        # on windows SO_REUSEADDR would let a second instance bind the
+        # same port instead of failing, so it stays off there
+        allow_reuse_address = not IS_WINDOWS
         address_family = (
             socket.AF_INET6 if ":" in cfg.panel_host else socket.AF_INET
         )
@@ -4935,7 +5156,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "IMPORTANT NOTICE: if you want to route this device's traffic through v2tired, "
             "make sure v2tired is excluded and not routed through itself! for "
             "example, use direct connections for 'python', 'python3', 'py', "
-            "and 'xray'. on Android, tell your VPN to bypass the Termux app."
+            "and 'xray' (with .exe on Windows). on Android, tell your VPN to "
+            "bypass the Termux app."
         ),
     )
     parser.add_argument(
@@ -5008,6 +5230,8 @@ def main(argv: list[str] | None = None) -> int:
     # background threads, signals, and the xray process of the saved config
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
+    if hasattr(signal, "SIGBREAK"):  # ctrl+break on windows
+        signal.signal(signal.SIGBREAK, handle_signal)
     threading.Thread(target=saver_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=recheck_loop, daemon=True).start()
