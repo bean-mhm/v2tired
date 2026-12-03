@@ -3,14 +3,13 @@
 # v2tired
 
 v2tired is a Python tool for Linux and Termux that keeps a SOCKS proxy
-running through the best working V2Ray config it can find. The control panel
-page is served from the separate `index.html` file next to the script.
+running through the best working V2Ray config it can find.
 
-It gathers share links (`vless`, `vmess`, `trojan`, `ss`) from local files and
-URLs, checks each one through a temporary Xray process, and scores them on
-reliability, response time and download speed. It switches the proxy to the
-top-scoring config and rechecks the active one regularly. If that config
-fails, it falls back to the next best config or starts a refresh.
+It gathers share links (`vless`, `vmess`, `trojan`, `ss`) from configured
+sources (local files + URLs), checks each one through a temporary Xray process,
+and scores them on reliability, response time and download speed. It switches
+the proxy to the top-scoring config and rechecks the active one regularly. If
+that config fails, it falls back to the next best config or starts a refresh.
 
 A built-in web control panel works on desktop and mobile. From it you can
 browse and manage configs, edit settings and routing rules (direct and blocked
@@ -19,8 +18,8 @@ domains and IPs), keep a list of local configs, and view logs.
 > [!WARNING]
 > If you want to route your device's traffic through v2tired which is also
 > running on your device, make sure v2tired is excluded and not routed through
-> itself! for example, use direct connections for `python`, `python3`, `py`, and
-> `xray`. on Android, tell your VPN to bypass the Termux app.
+> itself! For example, use direct connections for `python`, `python3`, `py`, and
+> `xray`. On Android, tell your VPN to bypass the Termux app.
 
 ## Requirements and quick start
 
@@ -28,8 +27,8 @@ domains and IPs), keep a list of local configs, and view logs.
 - Python 3.8 or newer. Python older than 3.11 also needs the `tomli` package.
 - Python built with `ssl`, and a system CA certificate bundle.
 - Internet access for the first run: v2tired downloads the Xray binary into
-  `xray-bin/` and the control panel fonts into `fonts/` (the fonts are
-  optional, the panel works without them).
+  `xray-bin/` and the control panel fonts into `fonts/` (fonts are optional,
+  panel works without them).
 
 ```
 python3 v2tired.py
@@ -339,19 +338,6 @@ tcp_fast_open = true
   Default: `"10-20"`.
 - `tcp_fast_open`: request TCP Fast Open for the outbound connection. Default:
   `false`.
-
-Upgrading: `refresh_interval_sec` and `recheck_active_config_interval_sec` were
-renamed to `refresh_interval_min` and `recheck_interval_min` and now count
-minutes. `recheck_active_config_interval_min` was renamed to
-`recheck_interval_min`. Rename `n_recorded_checks_for_bonus` to `n_recorded_checks`, then
-rename `n_recorded_checks` to `n_recorded_windows`. Rename `top_configs_to_speed_test` to
-`top_configs_to_speed_test_after_refresh`; its default is now `0`. Rename
-`check_url` to `check_urls` and `speed_test_url` to `speed_test_urls`, and wrap
-their tables in lists. The old score settings (`max_score`,
-`max_score_smoothing`, `min_score` and `fail_penalty`) are no longer supported
-and must be deleted from `config.toml`. `score_decay_rate` also no longer
-exists. v2tired stops with an explanation if it finds an outdated or unknown
-key.
 
 ## Scoring
 
