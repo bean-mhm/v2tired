@@ -1,0 +1,832 @@
+"""configuration schema, validation and atomic file writing."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import sys
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+from utils import (
+    APP_NAME, CONFIG_PATH, DEFAULT_USER_AGENT, SCRIPT_DIR, replace_file,
+)
+
+def toml_loads(text: str) -> dict:
+    """parse TOML with the standard library or the Python 3.8 fallback."""
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+    return tomllib.loads(text)
+
+
+# step 3: config.toml
+
+ADOBE_URL: str = (
+    "https://blog.adobe.com/en/publish/2026/11/10/"
+    "media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg"
+)
+ADOBE_MD5: str = "b547945fe30320ce3dfb2b65b85e8285"
+SOURCE_URL: str = (
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/"
+    "refs/heads/main/All_Configs_Sub.txt"
+)
+
+DEFAULT_DIRECT_DOMAINS: list = [
+    "localhost",
+    "google.com",
+    ".ir",
+    ".digikala.com",
+    ".eitaa.com",
+    ".wikishia.net",
+    ".utwente.nl",
+    ".par30games.net",
+    ".digikala.com",
+    ".gaplication.com",
+    ".snapp.taxi",
+    ".eitaa.com",
+    ".bale.ai",
+    ".thecaferobot.com",
+    ".parsimap.com",
+    ".cafearz.com",
+    ".torob.com",
+]
+DEFAULT_DIRECT_IPS: list = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "[::1]",
+    "[fc00::]/7",
+    "[fe80::]/10",
+    "185.166.104.30",
+    "2.189.68.106",
+    "185.166.104.6",
+    "2.188.186.84",
+    "2.189.58.63",
+    "198.18.0.2",
+    "2.188.186.88",
+    "198.18.0.2",
+    "185.38.109.201",
+]
+ROUTING_LIST_NAMES: tuple = (
+    "direct_domains",
+    "direct_ips",
+    "blocked_domains",
+    "blocked_ips",
+)
+
+
+DEFAULT_CONFIG_TEXT: str = "\n".join(
+    [
+        "[general]",
+        'user_agent = "%s"' % DEFAULT_USER_AGENT,
+        "verify_tls = true",
+        "timeout_sec = 10.0",
+        "source_timeout_sec = 60.0",
+        "max_redirects = 10",
+        "",
+        "[control_panel]",
+        'listen_addr = "127.0.0.1:7344"',
+        'password = "admin"',
+        "",
+        "[socks]",
+        'listen_addr = "127.0.0.1:10505"  # 127.0.0.1: only this device, ',
+        "                                 # 0.0.0.0: everything on LAN",
+        'username = ""  # optional authentication for the exposed proxy',
+        'password = ""',
+        "# a leading period (.example.com) matches the domain and all of its",
+        "# subdomains. without it only the exact domain matches.",
+        "direct_domains = [",
+        *[f'  {json.dumps(item, ensure_ascii=False)},'
+          for item in DEFAULT_DIRECT_DOMAINS],
+        "]",
+        "# also accepts CIDRs",
+        "direct_ips = [",
+        *[f'  {json.dumps(item, ensure_ascii=False)},'
+          for item in DEFAULT_DIRECT_IPS],
+        "]",
+        "blocked_domains = []",
+        "blocked_ips = []",
+        "",
+        "[configs]",
+        "refresh_interval_min = 60",
+        "recheck_interval_min = 1  # 0 disables rechecks",
+        "crisis_timeout_min = 15",
+        "crisis_check_urls = [",
+        '  { url = "https://www.google.com/generate_204", '
+        "status_code = 204 },",
+        "]",
+        "max_checks_per_refresh = 300",
+        "n_recorded_windows = 24",
+        "max_consecutive_fails = 2",
+        "check_urls = [",
+        '  { url = "https://www.youtube.com/generate_204", '
+        "status_code = 204 },",
+        "]",
+        "speed_test_urls = [",
+        '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
+        "]",
+        "top_configs_to_speed_test_after_refresh = 0",
+        "max_concurrent_checks = 8",
+        "sources = [",
+        '  # { type = "file", path = "./configs.txt" },  '
+        "# `.` is the script's parent directory",
+        '  { type = "url", url = "%s" }' % SOURCE_URL,
+        "]",
+        "",
+    ]
+)
+
+
+class ConfigError(Exception):
+    """raised for an invalid config.toml."""
+
+
+@dataclass
+class CheckUrl:
+    url: str
+    status_code: int | None = None
+    md5: str | None = None
+
+
+@dataclass
+class XrayExtras:
+    """optional client-side tweaks applied to every parsed outbound."""
+
+    mux_concurrency: int = 0
+    fragment: bool = False
+    fragment_packets: str = "tlshello"
+    fragment_length: str = "100-200"
+    fragment_interval: str = "10-20"
+    tcp_fast_open: bool = False
+
+
+ADD_FILTER_ATTRIBUTES: tuple = ("name", "address", "share_link")
+
+
+@dataclass
+class AddFilter:
+    """regex rules deciding whether a new config may be added."""
+
+    never: list = field(default_factory=list)  # compiled patterns
+    only: list = field(default_factory=list)  # compiled patterns
+
+    def allows(self, text: str) -> bool:
+        """true when text passes the never rules and the only rules."""
+        if any(pattern.search(text) for pattern in self.never):
+            return False
+        if self.only:
+            return any(pattern.search(text) for pattern in self.only)
+        return True
+
+
+@dataclass
+class AddFilters:
+    """the add filters of the three config attributes, all must pass."""
+
+    name: AddFilter = field(default_factory=AddFilter)
+    address: AddFilter = field(default_factory=AddFilter)
+    share_link: AddFilter = field(default_factory=AddFilter)
+
+    def allows(self, config: Config) -> bool:
+        return (
+            self.name.allows(config.name)
+            and self.address.allows(config.address)
+            and self.share_link.allows(config.share_link)
+        )
+
+
+@dataclass
+class Source:
+    kind: str  # "file" or "URL"
+    target: str  # absolute path or URL
+
+
+@dataclass
+class Settings:
+    user_agent: str
+    verify_tls: bool
+    timeout_sec: float
+    source_timeout_sec: float
+    max_redirects: int
+    panel_host: str
+    panel_port: int
+    panel_password: str
+    socks_host: str
+    socks_port: int
+    socks_username: str
+    socks_password: str
+    direct_domains: list
+    direct_ips: list
+    blocked_domains: list
+    blocked_ips: list
+    refresh_interval_min: float
+    recheck_interval_min: float
+    crisis_timeout_min: float
+    crisis_check_urls: list
+    max_checks_per_refresh: int
+    n_recorded_windows: int
+    max_consecutive_fails: int
+    check_urls: list
+    speed_test_urls: list
+    top_configs_to_speed_test_after_refresh: int
+    max_concurrent_checks: int
+    sources: list
+    xray: XrayExtras = field(default_factory=XrayExtras)
+    add_filters: AddFilters = field(default_factory=AddFilters)
+
+
+KNOWN_KEYS: dict = {
+    "general": {
+        "user_agent", "verify_tls", "timeout_sec",
+        "source_timeout_sec", "max_redirects",
+    },
+    "control_panel": {"listen_addr", "password"},
+    "socks": {
+        "listen_addr", "username", "password", *ROUTING_LIST_NAMES,
+    },
+    "configs": {
+        "refresh_interval_min",
+        "recheck_interval_min",
+        "crisis_timeout_min",
+        "crisis_check_urls",
+        "max_checks_per_refresh",
+        "n_recorded_windows",
+        "max_consecutive_fails",
+        "check_urls",
+        "speed_test_urls",
+        "top_configs_to_speed_test_after_refresh",
+        "max_concurrent_checks",
+        "sources",
+        *(
+            f"{mode}_add_if_{attribute}_matches"
+            for mode in ("never", "only")
+            for attribute in ADD_FILTER_ATTRIBUTES
+        ),
+    },
+    "xray": {
+        "mux_concurrency",
+        "fragment",
+        "fragment_packets",
+        "fragment_length",
+        "fragment_interval",
+        "tcp_fast_open",
+    },
+}
+OPTIONAL_KEYS: dict = {
+    "general": {
+        "user_agent": DEFAULT_USER_AGENT,
+        "source_timeout_sec": 60.0,
+    },
+    "control_panel": {"password": ""},
+    "socks": {
+        "username": "",
+        "password": "",
+        "direct_domains": DEFAULT_DIRECT_DOMAINS,
+        "direct_ips": DEFAULT_DIRECT_IPS,
+        "blocked_domains": [],
+        "blocked_ips": [],
+    },
+    "configs": {
+        "recheck_interval_min": 1,
+        "crisis_timeout_min": 15,
+        "crisis_check_urls": [
+            {
+                "url": "https://www.google.com/generate_204",
+                "status_code": 204,
+            },
+        ],
+        "max_checks_per_refresh": 300,
+        "n_recorded_windows": 24,
+        "max_consecutive_fails": 2,
+        "top_configs_to_speed_test_after_refresh": 0,
+    },
+    "xray": {
+        "mux_concurrency": 0,
+        "fragment": False,
+        "fragment_packets": "tlshello",
+        "fragment_length": "100-200",
+        "fragment_interval": "10-20",
+        "tcp_fast_open": False,
+    },
+}
+OLD_KEYS: set = {"check_timeout_sec", "check_max_redirects"}
+
+# keys renamed or removed since the last release, with advice for the user
+OUTDATED_KEY_ADVICE: dict = {
+    "n_recorded_checks": (
+        "renamed to 'n_recorded_windows' (number of refresh windows)"
+    ),
+    "refresh_interval_sec": (
+        "renamed to 'refresh_interval_min' and now counts minutes"
+    ),
+    "recheck_active_config_interval_min": (
+        "renamed to 'recheck_interval_min'"
+    ),
+    "recheck_active_config_interval_sec": (
+        "renamed to 'recheck_interval_min' and now counts "
+        "minutes"
+    ),
+    "score_decay_rate": "removed (score decay no longer exists), delete it",
+    "log_level": "moved to the command line, use -l/--log-level",
+    "top_configs_to_speed_test": (
+        "renamed to 'top_configs_to_speed_test_after_refresh'"
+    ),
+    "check_url": "renamed to 'check_urls' and is now a list of tables",
+    "speed_test_url": (
+        "renamed to 'speed_test_urls' and is now a list of tables"
+    ),
+}
+_MISSING: object = object()
+
+
+def read_value(table: dict, section: str, key: str, kind: str) -> Any:
+    """read one key of a validated type; kind is str/bool/int/float/list."""
+    value = table.get(key, _MISSING)
+    if value is _MISSING:
+        if key in OPTIONAL_KEYS.get(section, {}):
+            return OPTIONAL_KEYS[section][key]
+        raise ConfigError(f"[{section}] is missing '{key}'")
+    is_number = isinstance(value, (int, float)) and not isinstance(
+        value, bool
+    )
+    valid = {
+        "str": isinstance(value, str),
+        "bool": isinstance(value, bool),
+        "int": isinstance(value, int) and not isinstance(value, bool),
+        "float": is_number,
+        "list": isinstance(value, list),
+        "table": isinstance(value, dict),
+    }[kind]
+    if not valid:
+        raise ConfigError(f"[{section}] '{key}' must be of type {kind}")
+    return float(value) if kind == "float" else value
+
+
+DOMAIN_PREFIXES: tuple = (
+    "domain:", "full:", "keyword:", "regexp:", "geosite:",
+    "ext:", "dotless:",
+)
+
+
+def convert_domain_line(line: str) -> str | None:
+    """convert a user domain line into an Xray domain matcher."""
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text.lower().startswith(DOMAIN_PREFIXES):
+        return text
+    if re.search(r"\s", text):
+        raise ValueError(f"invalid domain: {text}")
+    text = text.lower()
+    if text.startswith("*."):
+        text = text[1:]
+    if text.startswith("."):
+        # a leading period means the domain and all of its subdomains
+        if len(text) < 2:
+            raise ValueError(f"invalid domain: {line.strip()}")
+        return "domain:" + text[1:]
+    return "full:" + text
+
+
+def convert_ip_line(line: str) -> str | None:
+    """convert a user IP/cidr line into an Xray IP matcher."""
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text.lower().startswith(("geoip:", "ext:")):
+        return text
+    match = re.match(r"^\[([0-9a-fA-F:.]+)\](.*)$", text)
+    if match:
+        text = match.group(1) + match.group(2)
+    try:
+        ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        raise ValueError(f"invalid ip or cidr: {line.strip()}") from None
+    return text
+
+
+
+def read_string_list(table: dict, key: str) -> list:
+    """read a list of strings from [SOCKS]."""
+    value = read_value(table, "socks", key, "list")
+    if not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"[socks] '{key}' must contain only strings")
+    converter = convert_domain_line if "domains" in key else convert_ip_line
+    for item in value:
+        try:
+            converter(item)
+        except ValueError as error:
+            raise ConfigError(f"[socks] '{key}': {error}") from error
+    return list(value)
+
+
+def parse_listen_addr(text: str, where: str) -> tuple:
+    """split 'host:port' (IPv6 as '[::1]:port') into (host, port)."""
+    host, sep, port_text = text.strip().rpartition(":")
+    host = host.strip("[]")
+    if not sep or not host or not port_text.isdigit():
+        raise ConfigError(f"{where} must look like 'host:port'")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{where} has an invalid port")
+    if host != "localhost":
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise ConfigError(f"{where} host must be an ip address") from None
+    return host, port
+
+
+def resolve_script_path(path: str) -> str:
+    """resolve a path from config.toml; '.' is the script's directory."""
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        path = os.path.join(SCRIPT_DIR, path)
+    return os.path.normpath(path)
+
+
+def parse_check_url(item: dict, where: str) -> CheckUrl:
+    """parse one { URL, status_code?, MD5? } table."""
+    if not isinstance(item.get("url"), str):
+        raise ConfigError(f"{where} needs a 'url' string")
+    if not re.match(r"^https?://[^/\s]+", item["url"]):
+        raise ConfigError(f"{where} has an invalid url")
+    for field_name in item:
+        if field_name not in ("url", "status_code", "md5"):
+            raise ConfigError(f"{where} has unknown key '{field_name}'")
+    status = item.get("status_code")
+    if status is not None and (
+        isinstance(status, bool) or not isinstance(status, int)
+    ):
+        raise ConfigError(f"{where} 'status_code' must be an integer")
+    digest = item.get("md5")
+    if digest is not None and not (
+        isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{32}", digest)
+    ):
+        raise ConfigError(f"{where} 'md5' must be 32 hex digits")
+    return CheckUrl(item["url"], status, digest.lower() if digest else None)
+
+
+def parse_check_urls(configs: dict, key: str) -> list:
+    """parse a non-empty list of check-URL tables from [configs]."""
+    value = read_value(configs, "configs", key, "list")
+    if not value:
+        raise ConfigError(f"[configs] '{key}' must contain at least one table")
+    parsed: list = []
+    for index, item in enumerate(value, 1):
+        where = f"[configs] '{key}' item {index}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where} must be a table")
+        parsed.append(parse_check_url(item, where))
+    return parsed
+
+
+def validate_int_range(
+    text: str, where: str, minimum: int
+) -> None:
+    """validate an Xray integer or 'min-max' range string."""
+    match = re.fullmatch(r"(\d+)(?:-(\d+))?", text)
+    if match is None:
+        raise ConfigError(f"{where} must be an integer or 'min-max' range")
+    values = [int(value) for value in match.groups() if value is not None]
+    if any(value < minimum for value in values):
+        raise ConfigError(f"{where} values must be >= {minimum}")
+
+
+def parse_xray_extras(data: dict) -> XrayExtras:
+    """parse the optional [Xray] section."""
+    table = data.get("xray", {})
+    mux = read_value(
+        table, "xray", "mux_concurrency", "int"
+    )
+    fragment = read_value(table, "xray", "fragment", "bool")
+    packets = read_value(
+        table, "xray", "fragment_packets", "str"
+    ).strip()
+    length = read_value(
+        table, "xray", "fragment_length", "str"
+    ).strip()
+    interval = read_value(
+        table, "xray", "fragment_interval", "str"
+    ).strip()
+    fast_open = read_value(table, "xray", "tcp_fast_open", "bool")
+
+    if not 0 <= mux <= 32767:
+        raise ConfigError(
+            "[xray] 'mux_concurrency' must be between 0 and 32767"
+        )
+    if fragment:
+        if not (
+            packets.lower() == "tlshello"
+            or re.fullmatch(r"[1-9]\d*(?:-[1-9]\d*)?", packets)
+        ):
+            raise ConfigError(
+                "[xray] 'fragment_packets' must be 'tlshello' "
+                "or a positive integer/range"
+            )
+        validate_int_range(
+            length, "[xray] 'fragment_length'", 1
+        )
+        validate_int_range(
+            interval, "[xray] 'fragment_interval'", 0
+        )
+    return XrayExtras(
+        mux_concurrency=mux,
+        fragment=fragment,
+        fragment_packets=packets,
+        fragment_length=length,
+        fragment_interval=interval,
+        tcp_fast_open=fast_open,
+    )
+
+
+def compile_regex(text: str) -> re.Pattern:
+    """compile a user regex (Python re syntax), raising re.error.
+
+    the add filters in config.toml and the panel search both use this,
+    so a pattern means the same thing in both places.
+    """
+    try:
+        return re.compile(text)
+    except (RecursionError, OverflowError) as error:
+        raise re.error(str(error) or type(error).__name__) from error
+
+
+def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
+    """parse never_add_if_X_matches and only_add_if_X_matches of [configs].
+
+    each value is one regex string or a non-empty list of them. Python
+    re syntax is used, see the readme.
+    """
+    rules: dict = {}
+    for mode in ("never", "only"):
+        key = f"{mode}_add_if_{attribute}_matches"
+        value = configs.get(key, _MISSING)
+        if value is _MISSING:
+            continue
+        items = [value] if isinstance(value, str) else value
+        if (
+            not isinstance(items, list)
+            or not items
+            or not all(isinstance(item, str) for item in items)
+        ):
+            raise ConfigError(
+                f"[configs] '{key}' must be a string or a non-empty "
+                "list of strings"
+            )
+        compiled: list = []
+        for item in items:
+            if not item:
+                raise ConfigError(
+                    f"[configs] '{key}' must not contain an empty pattern"
+                )
+            try:
+                compiled.append(compile_regex(item))
+            except re.error as error:
+                raise ConfigError(
+                    f"[configs] '{key}' has an invalid regex "
+                    f"{item!r}: {error}"
+                ) from error
+        rules[mode] = compiled
+    if len(rules) == 2:
+        raise ConfigError(
+            f"[configs] 'never_add_if_{attribute}_matches' and "
+            f"'only_add_if_{attribute}_matches' cannot be used together"
+        )
+    return AddFilter(**rules)
+
+
+def parse_settings_text(text: str) -> Settings:
+    """parse and validate config.toml text, raising ConfigError."""
+    try:
+        data = toml_loads(text)
+    except ValueError as error:
+        raise ConfigError(f"badly formatted toml: {error}") from error
+
+    # sections and unknown keys
+    for section, keys in KNOWN_KEYS.items():
+        section_data = data.get(section)
+        if section_data is None and section == "xray":
+            continue
+        if not isinstance(section_data, dict):
+            raise ConfigError(f"missing section [{section}]")
+        for key in section_data:
+            if key in OUTDATED_KEY_ADVICE:
+                raise ConfigError(
+                    f"[{section}] '{key}' is outdated: "
+                    + OUTDATED_KEY_ADVICE[key]
+                )
+            if key in OLD_KEYS:
+                raise ConfigError(
+                    f"[{section}] '{key}' is from an older version, see the "
+                    "new default config (delete config.toml to regenerate)"
+                )
+            if key not in keys:
+                raise ConfigError(f"[{section}] has unknown key '{key}'")
+    for section in data:
+        if section not in KNOWN_KEYS:
+            raise ConfigError(f"unknown section [{section}]")
+    general, panel = data["general"], data["control_panel"]
+    socks, configs = data["socks"], data["configs"]
+
+    # general
+    user_agent = read_value(
+        general, "general", "user_agent", "str"
+    )
+    verify_tls = read_value(general, "general", "verify_tls", "bool")
+    timeout = read_value(general, "general", "timeout_sec", "float")
+    source_timeout = read_value(
+        general, "general", "source_timeout_sec", "float"
+    )
+    redirects = read_value(general, "general", "max_redirects", "int")
+    if timeout <= 0:
+        raise ConfigError("[general] 'timeout_sec' must be positive")
+    if source_timeout <= 0:
+        raise ConfigError(
+            "[general] 'source_timeout_sec' must be positive"
+        )
+    if redirects < 0:
+        raise ConfigError("[general] 'max_redirects' must be >= 0")
+
+    # control panel and SOCKS proxy
+    panel_host, panel_port = parse_listen_addr(
+        read_value(panel, "control_panel", "listen_addr", "str"),
+        "[control_panel] 'listen_addr'",
+    )
+    panel_password = read_value(panel, "control_panel", "password", "str")
+    socks_host, socks_port = parse_listen_addr(
+        read_value(socks, "socks", "listen_addr", "str"),
+        "[socks] 'listen_addr'",
+    )
+    username = read_value(socks, "socks", "username", "str")
+    password = read_value(socks, "socks", "password", "str")
+    direct_domains = read_string_list(socks, "direct_domains")
+    direct_ips = read_string_list(socks, "direct_ips")
+    blocked_domains = read_string_list(socks, "blocked_domains")
+    blocked_ips = read_string_list(socks, "blocked_ips")
+    if bool(username) != bool(password):
+        raise ConfigError(
+            "[socks] 'username' and 'password' must both be set or empty"
+        )
+
+    # numeric settings of [configs]
+    interval = read_value(configs, "configs", "refresh_interval_min", "float")
+    recorded_windows = read_value(
+        configs, "configs", "n_recorded_windows", "int"
+    )
+    max_consecutive_fails = read_value(
+        configs, "configs", "max_consecutive_fails", "int"
+    )
+    workers = read_value(configs, "configs", "max_concurrent_checks", "int")
+    top_n = read_value(
+        configs,
+        "configs",
+        "top_configs_to_speed_test_after_refresh",
+        "int",
+    )
+    recheck = read_value(
+        configs, "configs", "recheck_interval_min", "float"
+    )
+    crisis_timeout = read_value(
+        configs, "configs", "crisis_timeout_min", "float"
+    )
+    max_checks = read_value(
+        configs, "configs", "max_checks_per_refresh", "int"
+    )
+    if recheck < 0:
+        raise ConfigError(
+            "[configs] 'recheck_interval_min' must be >= 0 "
+            "(0 disables rechecks)"
+        )
+    if crisis_timeout <= 0:
+        raise ConfigError(
+            "[configs] 'crisis_timeout_min' must be positive"
+        )
+    if max_checks < 0:
+        raise ConfigError(
+            "[configs] 'max_checks_per_refresh' must be >= 0 (0 = no limit)"
+        )
+    if interval <= 0:
+        raise ConfigError("[configs] 'refresh_interval_min' must be positive")
+    if recorded_windows < 0:
+        raise ConfigError(
+            "[configs] 'n_recorded_windows' must be >= 0"
+        )
+    if max_consecutive_fails < 0:
+        raise ConfigError(
+            "[configs] 'max_consecutive_fails' must be >= 0"
+        )
+    if workers < 1:
+        raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
+    if top_n < 0:
+        raise ConfigError(
+            "[configs] 'top_configs_to_speed_test_after_refresh' must be >= 0"
+        )
+
+    # each check/speed-test list uses the same table format
+    check_urls = parse_check_urls(configs, "check_urls")
+    crisis_check_urls = parse_check_urls(
+        configs, "crisis_check_urls"
+    )
+    speed_test_urls = parse_check_urls(configs, "speed_test_urls")
+    xray = parse_xray_extras(data)
+    add_filters = AddFilters(
+        **{
+            attribute: parse_add_filter(configs, attribute)
+            for attribute in ADD_FILTER_ATTRIBUTES
+        }
+    )
+
+    # sources (local-configs.txt is always included implicitly)
+    sources: list = []
+    raw_sources = read_value(configs, "configs", "sources", "list")
+    for index, item in enumerate(raw_sources, 1):
+        where = f"[configs] sources item {index}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where} must be a table")
+        kind = item.get("type")
+        if kind == "file" and isinstance(item.get("path"), str):
+            sources.append(Source("file", resolve_script_path(item["path"])))
+        elif kind == "url" and isinstance(item.get("url"), str):
+            if not re.match(r"^https?://[^/\s]+", item["url"]):
+                raise ConfigError(f"{where} has an invalid url")
+            sources.append(Source("url", item["url"]))
+        else:
+            raise ConfigError(
+                f"{where} needs type = \"file\" with 'path' "
+                "or type = \"url\" with 'url'"
+            )
+
+    return Settings(
+        user_agent=user_agent,
+        verify_tls=verify_tls,
+        timeout_sec=timeout,
+        source_timeout_sec=source_timeout,
+        max_redirects=redirects,
+        panel_host=panel_host,
+        panel_port=panel_port,
+        panel_password=panel_password,
+        socks_host=socks_host,
+        socks_port=socks_port,
+        socks_username=username,
+        socks_password=password,
+        direct_domains=direct_domains,
+        direct_ips=direct_ips,
+        blocked_domains=blocked_domains,
+        blocked_ips=blocked_ips,
+        refresh_interval_min=interval,
+        recheck_interval_min=recheck,
+        crisis_timeout_min=crisis_timeout,
+        crisis_check_urls=crisis_check_urls,
+        max_checks_per_refresh=max_checks,
+        n_recorded_windows=recorded_windows,
+        max_consecutive_fails=max_consecutive_fails,
+        check_urls=check_urls,
+        speed_test_urls=speed_test_urls,
+        top_configs_to_speed_test_after_refresh=top_n,
+        max_concurrent_checks=workers,
+        sources=sources,
+        xray=xray,
+        add_filters=add_filters,
+    )
+
+
+FILE_WRITE_LOCK: threading.Lock = threading.Lock()
+
+
+def write_text_atomic(path: str, text: str) -> None:
+    """write a file so readers never see a half-written version.
+
+    the file is private (0600) from the first byte, because config.toml,
+    state.toml and local-configs.txt hold passwords and share links.
+    """
+    temp_path = path + ".part"
+    with FILE_WRITE_LOCK:  # writers must not share the temp file
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(temp_path, 0o600)  # also fixes a stale temp file
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_file(temp_path, path)
+
+
+def load_settings_file(path: str | None = None) -> Settings:
+    """read config.toml (creating the default on first run) or exit."""
+    path = CONFIG_PATH if path is None else path
+    if not os.path.exists(path):
+        write_text_atomic(path, DEFAULT_CONFIG_TEXT)
+        print(f"{APP_NAME}: created default {path}")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return parse_settings_text(handle.read())
+    except (ConfigError, OSError, UnicodeDecodeError) as error:
+        print(f"{APP_NAME}: invalid {path}: {error}")
+        sys.exit(1)

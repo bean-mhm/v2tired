@@ -61,6 +61,11 @@ Command line options:
 
 Files required next to the script:
 
+- `v2tired.py`: the entry point and application coordinator.
+- `utils.py`: constants and helpers.
+- `config.py`: configuration schema, validation and file handling.
+- `share_links.py`: V2Ray share-link parsing and outbound construction.
+- `proxy.py`: Xray process management and SOCKS/HTTP transport.
 - `index.html`: the control panel page.
 
 Optional files next to the script (auto-created when needed):
@@ -120,8 +125,12 @@ also enables crisis mode, described below.
 
 On Linux and Termux/Android, v2tired also watches the network interfaces
 without requiring extra permissions. If every non-loopback interface is down
-(for example, airplane mode is on), the refresh is cancelled immediately,
-logged as a warning and shown as a panel toast.
+(for example, airplane mode is on), the refresh is cancelled immediately and
+treated as a crisis, logged as a warning and shown as a panel toast. It starts
+or preserves the outage freeze and enters crisis mode. Window histories and
+consecutive-failure counts changed by the cancelled refresh are restored to
+their pre-refresh values. Crisis mode's timeout is paused while all
+non-loopback interfaces remain down.
 
 ### Recheck of the active config
 
@@ -140,12 +149,15 @@ Set it to `0` to disable periodic rechecks:
   score so far (never the failed active config itself).
 
 When a recheck-triggered refresh becomes a crisis, v2tired enters crisis mode
-for `crisis_timeout_min` minutes. During that time, rechecks only check
-`crisis_check_urls` directly, without Xray or the SOCKS proxy. If every URL
-passes, crisis mode ends and a refresh starts unless one is already running.
-A failed crisis check leaves crisis mode active until another recheck succeeds
-or the timeout expires, when v2tired logs that crisis mode timed out. The
-regular `refresh_interval_min` timer continues normally during crisis mode.
+for `crisis_timeout_min` minutes. A refresh cancelled because the network is
+down also enters crisis mode, even when it was not started by a recheck.
+During crisis mode, rechecks only check `crisis_check_urls` directly, without
+Xray or the SOCKS proxy. If every URL passes, crisis mode ends and a refresh
+starts unless one is already running. A failed crisis check leaves crisis mode
+active until another recheck succeeds or the timeout expires, when v2tired
+logs that crisis mode timed out. The timeout pauses while the network
+interfaces are down. The regular `refresh_interval_min` timer continues
+normally during crisis mode.
 Both timers (refresh and recheck) use a clock that is not affected by changes
 of the system time and keeps counting while the device sleeps
 (`CLOCK_BOOTTIME`, or the monotonic clock where it is not available, for
@@ -446,12 +458,12 @@ reaches `max_consecutive_fails`, the config is removed. The active and pinned
 configs are exempt. Once a repeatedly failing active config is replaced, it can
 be removed. Set `max_consecutive_fails = 0` to disable this removal rule.
 
-A refresh that fails every sampled check is a **crisis**. v2tired restores the
-window histories and consecutive-failure counts of the sampled configs because
-it assumes the connection may be down. Those failed checks therefore neither
-count towards removal nor enter the window history, and the refresh does not
-switch the active config. The check times and speed-test results from the
-crisis are kept.
+A refresh that fails every sampled check, or is cancelled because the network
+is down, is a **crisis**. v2tired restores the window histories and
+consecutive-failure counts of the sampled configs because it assumes the
+connection may be down. Those failed checks therefore neither count towards
+removal nor enter the window history, and the refresh does not switch the
+active config. The check times and speed-test results from the crisis are kept.
 
 The first crisis also starts an **outage freeze**. While it lasts, the window
 history and the consecutive-failure counts of every config stay as they were:

@@ -11,809 +11,85 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
-import binascii
 import collections
 import contextlib
 import copy
-import hashlib
 import hmac
-import http.client
 import http.server
-import importlib
-import io
-import ipaddress
 import json
 import logging
 import math
 import os
-import platform
 import random
 import re
 import secrets
-import shutil
 import signal
 import socket
-import struct
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-IS_WINDOWS: bool = sys.platform == "win32"
-APP_NAME: str = "v2tired"
-VERSION: str = "0.1"
-MIN_PYTHON: tuple = (3, 8)
-SCRIPT_DIR: str = os.path.dirname(os.path.abspath(__file__))
-INDEX_PATH: str = os.path.join(SCRIPT_DIR, "index.html")
-CONFIG_PATH: str = os.path.join(SCRIPT_DIR, "config.toml")
-STATE_PATH: str = os.path.join(SCRIPT_DIR, "state.toml")
-XRAY_DIR: str = os.path.join(SCRIPT_DIR, "xray-bin")
-XRAY_BINARY_NAME: str = "xray.exe" if IS_WINDOWS else "xray"
-XRAY_PATH: str = os.path.join(XRAY_DIR, XRAY_BINARY_NAME)
-XRAY_DOWNLOAD_BASE: str = (
-    "https://github.com/XTLS/Xray-core/releases/latest/download/"
+
+from utils import (
+    APP_NAME,
+    CHECK_MAX_BYTES,
+    CONFIG_PATH,
+    INDEX_PATH,
+    IS_WINDOWS,
+    FONT_FILES,
+    FONTS_DIR,
+    SCRIPT_DIR,
+    SEC_PER_MIN,
+    SOURCE_MAX_BYTES,
+    STATE_PATH,
+    VERSION,
+    check_environment,
+    ensure_ca_bundle,
+    ensure_fonts,
+    ensure_xray,
+    network_is_disconnected,
+    replace_file,
+    stable_clock_s,
 )
-DEFAULT_USER_AGENT: str = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/158.0.0.0 Safari/537.36"
+from config import (
+    ConfigError,
+    DEFAULT_CONFIG_TEXT,
+    Settings,
+    Source,
+    ROUTING_LIST_NAMES,
+    compile_regex,
+    toml_loads,
+    load_settings_file,
+    parse_settings_text,
+    write_text_atomic,
 )
-SOURCE_MAX_BYTES: int = 32 * 1024 * 1024
-CHECK_MAX_BYTES: int = 64 * 1024 * 1024
-SEC_PER_MIN: float = 60.0
-
-# set by check_environment(), these modules are optional at import time
-toml_loads: Callable[[str], dict] = lambda text: {}
-ssl: Any = None
-
-
-# stable clock for all interval timing
-
-def pick_stable_clock() -> Callable[[], float]:
-    """return a clock that never jumps and keeps counting during sleep.
-
-    CLOCK_BOOTTIME keeps running while a phone is suspended. the plain
-    monotonic clock stops then, and the wall clock can be stepped
-    forwards or backwards by the system, so neither is dependable for
-    "run again in N minutes" on android.
-    """
-    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
-    if clock_id is not None:
-        try:
-            time.clock_gettime(clock_id)
-        except OSError:
-            pass
-        else:
-            return lambda: time.clock_gettime(clock_id)
-    return time.monotonic
-
-
-stable_clock_s: Callable[[], float] = pick_stable_clock()
-
-
-# windows helpers (harmless no-ops on the other platforms)
-
-def replace_file(source: str, target: str) -> None:
-    """os.replace that retries briefly on windows.
-
-    windows refuses to replace a file while another handle holds it open
-    (a reader of config.toml, an antivirus scan), so give it a few tries.
-    """
-    attempts = 20 if IS_WINDOWS else 1
-    for attempt in range(attempts):
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.05)
-
-
-def popen_platform_options() -> dict:
-    """extra Popen arguments that keep a child apart from our console.
-
-    on posix a new session stops ctrl+c in the terminal from reaching
-    xray. on windows a new process group and no console window do the same
-    (and no console window pops up for every temporary xray).
-    """
-    if IS_WINDOWS:
-        return {
-            "creationflags": (
-                subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore
-                | subprocess.CREATE_NO_WINDOW  # type: ignore
-            )
-        }
-    return {"start_new_session": True}
-
-
-# used for short helper commands that only need to stay invisible
-HIDE_WINDOW_OPTIONS: dict = (
-    {"creationflags": subprocess.CREATE_NO_WINDOW}  # type: ignore
-    if IS_WINDOWS else {}
+from share_links import (
+    LINK_PATTERN,
+    ShareLinkError,
+    extract_share_links,
+    parse_share_link,
+)
+from proxy import (
+    FetchError,
+    XrayProcess,
+    build_main_config,
+    build_test_config,
+    check_direct_urls,
+    clear_tls_contexts,
+    connect_host,
+    fetch,
+    guess_lan_ip,
+    kill_all_processes,
+    kill_temporary_processes,
+    outbound_from_link,
+    pick_free_port,
+    verify_response,
 )
 
-
-def job_limit_structures() -> tuple:
-    """ctypes layouts of the job object extended limit information.
-
-    fixed-width types are used on purpose: DWORD is 32 bits on windows,
-    and this keeps the layout (144 bytes on 64-bit) checkable anywhere.
-    """
-    import ctypes
-
-    class IoCounters(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint64)
-            for name in (
-                "ReadOperationCount", "WriteOperationCount",
-                "OtherOperationCount", "ReadTransferCount",
-                "WriteTransferCount", "OtherTransferCount",
-            )
-        ]
-
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", ctypes.c_uint32),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", ctypes.c_uint32),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", ctypes.c_uint32),
-            ("SchedulingClass", ctypes.c_uint32),
-        ]
-
-    class ExtendedLimits(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", BasicLimits),
-            ("IoInfo", IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    return BasicLimits, ExtendedLimits
-
-
-class WindowsJob:
-    """job object that kills every process in it once python is gone.
-
-    xray children are added to it, so closing the console window or
-    killing python never leaves an orphaned xray.exe holding the socks
-    port. when anything here fails, xray simply runs without the job.
-    """
-
-    PROCESS_TERMINATE: int = 0x0001
-    PROCESS_SET_QUOTA: int = 0x0100
-    LIMIT_KILL_ON_JOB_CLOSE: int = 0x2000
-    EXTENDED_LIMIT_INFORMATION: int = 9
-
-    def __init__(self) -> None:
-        import ctypes
-
-        _basic, extended_type = job_limit_structures()
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        void_p, uint32 = ctypes.c_void_p, ctypes.c_uint32
-        kernel32.CreateJobObjectW.restype = void_p
-        kernel32.CreateJobObjectW.argtypes = [void_p, ctypes.c_wchar_p]
-        kernel32.SetInformationJobObject.restype = ctypes.c_int
-        kernel32.SetInformationJobObject.argtypes = [
-            void_p, ctypes.c_int, void_p, uint32
-        ]
-        kernel32.OpenProcess.restype = void_p
-        kernel32.OpenProcess.argtypes = [uint32, ctypes.c_int, uint32]
-        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-        kernel32.AssignProcessToJobObject.argtypes = [void_p, void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [void_p]
-        self.kernel32: Any = kernel32
-
-        # the job lives as long as this handle, which is never closed
-        self.handle: Any = kernel32.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise OSError("CreateJobObjectW failed")
-        limits = extended_type()
-        limits.BasicLimitInformation.LimitFlags = self.LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(
-            self.handle,
-            self.EXTENDED_LIMIT_INFORMATION,
-            ctypes.byref(limits),
-            ctypes.sizeof(limits),
-        )
-        if not ok:
-            raise OSError("SetInformationJobObject failed")
-
-    def add_process(self, pid: int) -> bool:
-        """put a running process into the job; false if that failed."""
-        access = self.PROCESS_SET_QUOTA | self.PROCESS_TERMINATE
-        process_handle = self.kernel32.OpenProcess(access, 0, pid)
-        if not process_handle:
-            return False
-        try:
-            return bool(
-                self.kernel32.AssignProcessToJobObject(
-                    self.handle, process_handle
-                )
-            )
-        finally:
-            self.kernel32.CloseHandle(process_handle)
-
-
-WINDOWS_JOB: Any = None
-WINDOWS_JOB_LOCK: threading.Lock = threading.Lock()
-WINDOWS_JOB_FAILED: bool = False
-
-
-def attach_to_windows_job(pid: int) -> None:
-    """make sure a child process dies together with python (windows)."""
-    global WINDOWS_JOB, WINDOWS_JOB_FAILED
-    if not IS_WINDOWS:
-        return
-    with WINDOWS_JOB_LOCK:
-        if WINDOWS_JOB is None and not WINDOWS_JOB_FAILED:
-            try:
-                WINDOWS_JOB = WindowsJob()
-            except (ImportError, OSError, AttributeError) as error:
-                WINDOWS_JOB_FAILED = True
-                LOG.debug("windows job object unavailable: %s", error)
-        job = WINDOWS_JOB
-    if job is not None and not job.add_process(pid):
-        LOG.debug("could not add xray (pid %d) to the job object", pid)
-
-
-# step 0: environment detection and dependency checks
-
-def is_termux() -> bool:
-    """true when running inside termux on android."""
-    prefix = os.environ.get("PREFIX", "")
-    return "com.termux" in prefix or "TERMUX_VERSION" in os.environ
-
-
-def is_android() -> bool:
-    """true on any android environment (termux included)."""
-    return (
-        is_termux()
-        or hasattr(sys, "getandroidapilevel")
-        or "ANDROID_ROOT" in os.environ
-    )
-
-
-def network_is_disconnected(net_dir: str = "/sys/class/net") -> bool:
-    """detect a device with every non-loopback network interface down.
-
-    /sys/class/net is readable without special permissions on Linux and
-    Termux/Android. when it is unavailable, return false instead of risking
-    a false cancellation.
-
-    windows has no such directory and no permission-free equivalent, so
-    it is never reported as disconnected there.
-    """
-    if IS_WINDOWS:
-        return False
-    try:
-        names = [
-            name for name in os.listdir(net_dir)
-            if name != "lo"
-        ]
-    except OSError:
-        LOG.debug("cannot inspect network interfaces at %s", net_dir)
-        return False
-    if not names:
-        return True
-
-    inspected = False
-    for name in names:
-        base = os.path.join(net_dir, name)
-        try:
-            with open(
-                os.path.join(base, "operstate"), encoding="ascii"
-            ) as handle:
-                state = handle.read().strip().lower()
-            inspected = True
-        except OSError:
-            state = ""
-        if state == "up":
-            return False
-        if state and state != "unknown":
-            continue
-        # UNKNOWN is used by tunnels and some virtual devices while they
-        # are usable, so check their interface flags before deciding.
-        try:
-            with open(os.path.join(base, "flags"), encoding="ascii") as handle:
-                flags = int(handle.read().strip(), 16)
-            inspected = True
-        except (OSError, ValueError):
-            if state == "unknown":
-                return False
-            continue
-        if flags & 0x1 and flags & 0x40:  # IFF_UP and IFF_RUNNING
-            return False
-    return inspected
-
-
-def detect_package_manager() -> str:
-    """return the system package manager key used by install_hint()."""
-    if IS_WINDOWS:
-        return "windows"
-    if is_termux():
-        return "termux"
-    for name in ("apt-get", "dnf", "pacman", "apk", "zypper"):
-        if shutil.which(name):
-            return name
-    return "other"
-
-
-# install commands per dependency, keyed by package manager
-INSTALL_COMMANDS: dict = {
-    "python": {
-        "windows": "winget upgrade Python.Python.3.13 (or python.org)",
-        "termux": "pkg upgrade python",
-        "apt-get": "sudo apt-get install --only-upgrade python3",
-        "dnf": "sudo dnf upgrade python3",
-        "pacman": "sudo pacman -S python",
-        "apk": "sudo apk add --upgrade python3",
-        "zypper": "sudo zypper update python3",
-        "other": "install python 3.8 or newer from your package manager",
-    },
-    "tomli": {
-        "windows": "py -m pip install tomli",
-        "termux": "pip install tomli",
-        "apt-get": "sudo apt-get install python3-tomli",
-        "dnf": "sudo dnf install python3-tomli",
-        "pacman": "sudo pacman -S python-tomli",
-        "apk": "sudo apk add py3-tomli",
-        "zypper": "sudo zypper install python3-tomli",
-        "other": "python3 -m pip install --user tomli",
-    },
-    "ssl": {
-        "windows": "reinstall python from https://www.python.org/downloads/",
-        "termux": "pkg install --reinstall python openssl",
-        "apt-get": "sudo apt-get install --reinstall python3 libssl3",
-        "dnf": "sudo dnf reinstall python3 openssl-libs",
-        "pacman": "sudo pacman -S python openssl",
-        "apk": "sudo apk add --force-overwrite python3 openssl",
-        "zypper": "sudo zypper install --force python3 libopenssl3",
-        "other": "reinstall python3 with ssl support",
-    },
-    "ca-certificates": {
-        "windows": "run windows update to refresh root certificates",
-        "termux": "pkg install ca-certificates",
-        "apt-get": "sudo apt-get install ca-certificates",
-        "dnf": "sudo dnf install ca-certificates",
-        "pacman": "sudo pacman -S ca-certificates",
-        "apk": "sudo apk add ca-certificates",
-        "zypper": "sudo zypper install ca-certificates",
-        "other": "install your distribution's ca-certificates package",
-    },
-}
-
-
-def install_hint(need: str) -> str:
-    """return the command that fixes a missing dependency."""
-    table = INSTALL_COMMANDS[need]
-    return table.get(detect_package_manager(), table["other"])
-
-
-def has_ca_certificates() -> bool:
-    """check that python can find a bundle of trusted root certificates."""
-    if IS_WINDOWS:
-        # python loads the windows certificate store into its contexts
-        stats = ssl.create_default_context().cert_store_stats()
-        return stats.get("x509_ca", 0) > 0
-    paths = ssl.get_default_verify_paths()
-    candidates = [
-        os.environ.get("SSL_CERT_FILE", ""),
-        paths.cafile or "",
-        paths.openssl_cafile or "",
-    ]
-    if any(path and os.path.isfile(path) for path in candidates):
-        return True
-    directories = [paths.capath or "", paths.openssl_capath or ""]
-    return any(
-        path and os.path.isdir(path) and os.listdir(path)
-        for path in directories
-    )
-
-
-def check_environment() -> None:
-    """verify python, packages and the platform, or tell how to fix."""
-    global toml_loads, ssl
-    problems: list = []
-
-    # platform: linux, termux and windows (python 3.13+ reports "android")
-    supported = IS_WINDOWS or sys.platform.startswith(("linux", "android"))
-    if not (supported or is_termux()):
-        print(f"{APP_NAME}: only linux, windows and termux are supported")
-        sys.exit(1)
-
-    # python version
-    if sys.version_info < MIN_PYTHON:
-        problems.append(
-            (
-                "python %d.%d or newer is required (found %d.%d)"
-                % (MIN_PYTHON + sys.version_info[:2]),
-                install_hint("python"),
-            )
-        )
-
-    # toml parser: tomllib (python 3.11+) or the tomli package
-    for module_name in ("tomllib", "tomli"):
-        try:
-            toml_loads = importlib.import_module(module_name).loads
-            break
-        except ImportError:
-            continue
-    else:
-        problems.append(
-            ("python package 'tomli' is missing", install_hint("tomli"))
-        )
-
-    # ssl support and a root certificate bundle
-    try:
-        ssl = importlib.import_module("ssl")
-    except ImportError:
-        problems.append(
-            ("python was built without ssl support", install_hint("ssl"))
-        )
-    else:
-        if not has_ca_certificates():
-            problems.append(
-                (
-                    "no root certificates found (https would fail)",
-                    install_hint("ca-certificates"),
-                )
-            )
-
-    # xray needs a known cpu architecture
-    if xray_asset_name() == "":
-        problems.append(
-            (
-                "unsupported cpu architecture: " + platform.machine(),
-                "build xray yourself and put it at " + XRAY_PATH,
-            )
-        )
-
-    if problems:
-        print(f"{APP_NAME}: some requirements are not met:\n")
-        for message, command in problems:
-            print(f"  - {message}\n    fix: {command}\n")
-        sys.exit(1)
-
-
-# step 1: xray binary
-
-def xray_asset_name() -> str:
-    """return the release asset name for this cpu, or '' if unknown."""
-    machine = platform.machine().lower()
-    arch_table = {
-        "x86_64": "64",
-        "amd64": "64",
-        "x86": "32",
-        "i386": "32",
-        "i686": "32",
-        "aarch64": "arm64-v8a",
-        "arm64": "arm64-v8a",
-        "armv8l": "arm32-v7a",
-        "armv7l": "arm32-v7a",
-        "armv6l": "arm32-v6",
-        "armv5tel": "arm32-v5",
-        "riscv64": "riscv64",
-        "loongarch64": "loong64",
-        "ppc64le": "ppc64le",
-        "ppc64": "ppc64",
-        "s390x": "s390x",
-    }
-    arch = arch_table.get(machine, "")
-    if not arch:
-        return ""
-
-    # windows builds exist for x86, x86-64 and arm64
-    if IS_WINDOWS:
-        if arch not in ("32", "64", "arm64-v8a"):
-            return ""
-        return f"Xray-windows-{arch}.zip"
-
-    # android builds exist for arm64 and amd64 only
-    if is_android() and arch in ("arm64-v8a", "64"):
-        arch = "arm64-v8a" if arch == "arm64-v8a" else "amd64"
-        return f"Xray-android-{arch}.zip"
-    return f"Xray-linux-{arch}.zip"
-
-
-def xray_version_line() -> str:
-    """return the first line of 'xray version', or '' if it won't run."""
-    if not os.path.isfile(XRAY_PATH):
-        return ""
-    try:
-        result = subprocess.run(
-            [XRAY_PATH, "version"],
-            capture_output=True,
-            timeout=15,
-            **HIDE_WINDOW_OPTIONS,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if result.returncode != 0:
-        return ""
-    lines = result.stdout.decode("utf-8", "replace").splitlines()
-    return lines[0] if lines else ""
-
-
-def download_headers() -> dict:
-    """request headers for the plain downloads (xray release, fonts)."""
-    user_agent = (
-        settings.user_agent if settings is not None
-        else DEFAULT_USER_AGENT
-    )
-    return {"User-Agent": user_agent}
-
-
-def http_get_bytes(url: str, timeout_s: float = 60.0) -> bytes:
-    """plain https download used for the xray release (always verified)."""
-    request = urllib.request.Request(url, headers=download_headers())
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
-        return response.read()
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """make urllib report a redirect instead of following it."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def resolve_xray_release(asset: str) -> tuple:
-    """return (version tag, direct download url) of the latest release.
-
-    the 'latest/download' url redirects to the versioned one, which also
-    pins the archive and its digest to the same release.
-    """
-    request = urllib.request.Request(
-        XRAY_DOWNLOAD_BASE + asset,
-        headers=download_headers(),
-        method="HEAD",
-    )
-    location = ""
-    try:
-        urllib.request.build_opener(NoRedirect).open(request, timeout=30.0)
-    except urllib.error.HTTPError as error:
-        location = error.headers.get("Location", "")
-    match = re.search(r"/releases/download/([^/]+)/", location)
-    if match is None:
-        raise RuntimeError("could not find out the latest xray version")
-    return match.group(1), location
-
-
-def ensure_xray(force: bool = False) -> None:
-    """download the xray binary for this system unless already present."""
-    version_line = xray_version_line()
-    if version_line and not force:
-        LOG.info("using xray: %s", version_line)
-        return
-
-    asset = xray_asset_name()
-    if IS_WINDOWS:
-        system = "windows"
-    else:
-        system = "android" if is_android() else "linux"
-    direct_url = ""
-    try:
-        # the 'latest/download' redirect needs no api call (no rate limit)
-        tag, direct_url = resolve_xray_release(asset)
-        print(
-            f"{APP_NAME}: downloading xray {tag} for {system}/"
-            f"{platform.machine()} ({asset}) ..."
-        )
-        print(f"  direct link: {direct_url}")
-        if version_line:
-            print(f"  replacing the installed {version_line}")
-        archive = http_get_bytes(direct_url, 300.0)
-
-        # verify the sha256 digest published with the release; an archive
-        # that cannot be verified is never installed
-        digest_text = http_get_bytes(direct_url + ".dgst", 30.0).decode(
-            "utf-8", "replace"
-        )
-        match = re.search(r"SHA2-256=\s*([0-9a-fA-F]{64})", digest_text)
-        if match is None:
-            raise RuntimeError("the release has no sha256 digest")
-        if match.group(1).lower() != hashlib.sha256(archive).hexdigest():
-            raise RuntimeError("sha256 digest mismatch")
-
-        # extract only the files we need, never trusting archive paths
-        os.makedirs(XRAY_DIR, exist_ok=True)
-        wanted = {XRAY_BINARY_NAME, "geoip.dat", "geosite.dat", "LICENSE"}
-        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
-            for member in bundle.namelist():
-                base = os.path.basename(member)
-                if base not in wanted:
-                    continue
-                target = os.path.join(XRAY_DIR, base)
-                with open(target + ".part", "wb") as handle:
-                    handle.write(bundle.read(member))
-                replace_file(target + ".part", target)
-        if not IS_WINDOWS:
-            os.chmod(XRAY_PATH, 0o755)
-    except Exception as error:  # network, parsing or filesystem problems
-        print(f"{APP_NAME}: could not download xray: {error}")
-        link = direct_url or "https://github.com/XTLS/Xray-core/releases"
-        print(
-            f"  download the zip for your system manually from\n"
-            f"  {link}\n"
-            f"  and extract '{XRAY_BINARY_NAME}' and the .dat files into\n"
-            f"  {XRAY_DIR}"
-        )
-        sys.exit(1)
-
-    version_line = xray_version_line()
-    if not version_line:
-        print(f"{APP_NAME}: the downloaded xray binary does not run here")
-        sys.exit(1)
-    LOG.info("installed xray: %s", version_line)
-
-
-# extra root certificates (windows only)
-#
-# python verifies TLS with the roots that are already in the Windows certificate
-# store, but Windows installs many roots lazily, when its own APIs first need
-# them. on a fresh install a site may therefore fail to verify in python. an
-# extra bundle of mozilla's roots closes that gap. xray is not affected, it asks
-# Windows to build the certificate chain.
-
-CA_BUNDLE_PATH: str = os.path.join(SCRIPT_DIR, "cacert.pem")
-CA_BUNDLE_MAX_AGE_S: float = 90 * 24 * 3600.0
-
-# (bundle url, url of its sha256 digest or "" when there is none)
-CA_BUNDLE_SOURCES: list = [
-    ("https://curl.se/ca/cacert.pem", "https://curl.se/ca/cacert.pem.sha256"),
-    (
-        "https://raw.githubusercontent.com/certifi/python-certifi/"
-        "master/certifi/cacert.pem",
-        "",
-    ),
-]
-
-
-def certifi_bundle_path() -> str:
-    """path of the bundle of the optional certifi package, or ''."""
-    try:
-        path = importlib.import_module("certifi").where()
-    except (ImportError, AttributeError, OSError):
-        return ""
-    return path if os.path.isfile(path) else ""
-
-
-def extra_ca_file() -> str:
-    """the extra root bundle to load on windows: certifi's, else ours."""
-    if not IS_WINDOWS:
-        return ""
-    if certifi_bundle_path():
-        return certifi_bundle_path()
-    return CA_BUNDLE_PATH if os.path.isfile(CA_BUNDLE_PATH) else ""
-
-
-def download_ca_bundle() -> bytes:
-    """download and validate a root bundle from the first source that works.
-
-    a source with a published sha256 digest must match it. every bundle
-    must parse and contain certificates before it is accepted.
-    """
-    last_error: Exception = RuntimeError("no source")
-    for bundle_url, digest_url in CA_BUNDLE_SOURCES:
-        try:
-            data = http_get_bytes(bundle_url, 30.0)
-            if digest_url:
-                digest_text = http_get_bytes(digest_url, 30.0).decode(
-                    "ascii", "replace"
-                )
-                match = re.match(r"\s*([0-9a-fA-F]{64})", digest_text)
-                if match is None:
-                    raise RuntimeError("no sha256 digest published")
-                if match.group(1).lower() != hashlib.sha256(data).hexdigest():
-                    raise RuntimeError("sha256 digest mismatch")
-            probe = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            probe.load_verify_locations(cadata=data.decode("ascii"))
-            if probe.cert_store_stats().get("x509_ca", 0) < 10:
-                raise RuntimeError("the bundle holds too few certificates")
-            return data
-        except (OSError, RuntimeError, ValueError, ssl.SSLError) as error:
-            last_error = error
-            LOG.debug("root bundle from %s failed: %s", bundle_url, error)
-    raise RuntimeError(str(last_error))
-
-
-def ensure_ca_bundle() -> None:
-    """windows: fetch mozilla's root list once, and renew it when old.
-
-    best effort: on failure the windows store alone is used, and an
-    older bundle (if any) stays in place. certifi, when installed,
-    replaces this download.
-    """
-    if not IS_WINDOWS or not settings.verify_tls or certifi_bundle_path():
-        return
-    try:
-        age_s = time.time() - os.path.getmtime(CA_BUNDLE_PATH)
-    except OSError:
-        age_s = math.inf
-    if age_s < CA_BUNDLE_MAX_AGE_S:
-        return
-    try:
-        data = download_ca_bundle()
-        with open(CA_BUNDLE_PATH + ".part", "wb") as handle:
-            handle.write(data)
-        replace_file(CA_BUNDLE_PATH + ".part", CA_BUNDLE_PATH)
-    except (OSError, RuntimeError) as error:
-        LOG.warning(
-            "could not download extra root certificates (%s), using the "
-            "windows certificate store only. if https fails with "
-            "certificate errors, run 'py -m pip install certifi'",
-            error,
-        )
-        return
-    with TLS_LOCK:
-        TLS_CONTEXTS.clear()  # rebuilt with the new bundle on next use
-    LOG.info("installed extra root certificates: %s", CA_BUNDLE_PATH)
-
-
-# interface fonts (kept local, downloaded once if they are missing)
-
-FONTS_DIR: str = os.path.join(SCRIPT_DIR, "fonts")
-FONT_BASE_URL: str = "https://raw.githubusercontent.com/google/fonts/main/ofl/"
-FONT_FILES: dict = {
-    "Lato/Lato-Regular.ttf": "lato/Lato-Regular.ttf",
-    "Lato/Lato-Bold.ttf": "lato/Lato-Bold.ttf",
-    "Lato/OFL.txt": "lato/OFL.txt",
-    "SpaceMono/SpaceMono-Regular.ttf": "spacemono/SpaceMono-Regular.ttf",
-    "SpaceMono/SpaceMono-Bold.ttf": "spacemono/SpaceMono-Bold.ttf",
-    "SpaceMono/OFL.txt": "spacemono/OFL.txt",
-}
-
-
-def download_fonts(missing: list) -> None:
-    """fetch font files; give up quietly after the first failure."""
-    for relative, upstream in missing:
-        target = os.path.join(FONTS_DIR, *relative.split("/"))
-        try:
-            data = http_get_bytes(FONT_BASE_URL + upstream, 8.0)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target + ".part", "wb") as handle:
-                handle.write(data)
-            replace_file(target + ".part", target)
-            LOG.info("downloaded font file %s", relative)
-        except OSError as error:
-            LOG.warning(
-                "fonts could not be downloaded (%s), the control panel "
-                "will use system fonts",
-                error,
-            )
-            return
-
-
-def ensure_fonts() -> None:
-    """download missing font files in the background (best effort).
-
-    this never delays startup: without internet the panel simply falls
-    back to the fonts of the device.
-    """
-    missing = [
-        (relative, upstream)
-        for relative, upstream in FONT_FILES.items()
-        if not os.path.isfile(os.path.join(FONTS_DIR, *relative.split("/")))
-    ]
-    if missing:
-        threading.Thread(
-            target=download_fonts, args=(missing,), daemon=True
-        ).start()
 
 
 # logging with an in-memory ring buffer for the control panel
@@ -923,8 +199,8 @@ class LocalLogFormatter(logging.Formatter):
     ) -> str:
         local_time = time.localtime(record.created)
 
-        # build the utc offset by hand, because %z of strftime may print
-        # a time zone name instead of +hhmm on windows
+        # build the UTC offset by hand, because %z of strftime may print
+        # a time zone name instead of +hhmm on Windows
         offset_s = local_time.tm_gmtoff or 0
         sign = "-" if offset_s < 0 else "+"
         hours, remainder_s = divmod(abs(offset_s), 3600)
@@ -964,795 +240,6 @@ def setup_logging(
     LOG.setLevel(LOG_LEVELS[level_name])
 
 
-XRAY_TIMESTAMP_RE: re.Pattern = re.compile(
-    r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s*"
-)
-
-
-def strip_xray_timestamp(line: str) -> str:
-    """remove xray's own timestamp, our formatter adds one."""
-    return XRAY_TIMESTAMP_RE.sub("", line, count=1)
-
-
-XRAY_LEVEL_PREFIX_RE: re.Pattern = re.compile(
-    r"^\[(Info|Warning|Error)\]\s*"
-)
-XRAY_LOG_LEVELS: dict = {
-    "Info": logging.INFO,
-    "Warning": logging.WARNING,
-    "Error": logging.ERROR,
-}
-
-
-def parse_xray_log_line(line: str) -> tuple:
-    """return an xray log's severity and message without its level prefix."""
-    match = XRAY_LEVEL_PREFIX_RE.match(line)
-    if match is None:
-        return logging.DEBUG, line
-    return XRAY_LOG_LEVELS[match.group(1)], line[match.end():]
-
-
-# step 3: config.toml
-
-ADOBE_URL: str = (
-    "https://blog.adobe.com/en/publish/2026/11/10/"
-    "media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg"
-)
-ADOBE_MD5: str = "b547945fe30320ce3dfb2b65b85e8285"
-SOURCE_URL: str = (
-    "https://raw.githubusercontent.com/barry-far/V2ray-Config/"
-    "refs/heads/main/All_Configs_Sub.txt"
-)
-
-DEFAULT_DIRECT_DOMAINS: list = [
-    "localhost",
-    "google.com",
-    ".ir",
-    ".digikala.com",
-    ".eitaa.com",
-    ".wikishia.net",
-    ".utwente.nl",
-    ".par30games.net",
-    ".digikala.com",
-    ".gaplication.com",
-    ".snapp.taxi",
-    ".eitaa.com",
-    ".bale.ai",
-    ".thecaferobot.com",
-    ".parsimap.com",
-    ".cafearz.com",
-]
-DEFAULT_DIRECT_IPS: list = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "[::1]",
-    "[fc00::]/7",
-    "[fe80::]/10",
-    "185.166.104.30",
-    "2.189.68.106",
-    "185.166.104.6",
-    "2.188.186.84",
-    "2.189.58.63",
-    "198.18.0.2",
-    "2.188.186.88",
-    "198.18.0.2",
-    "185.38.109.201",
-]
-ROUTING_LIST_NAMES: tuple = (
-    "direct_domains",
-    "direct_ips",
-    "blocked_domains",
-    "blocked_ips",
-)
-
-
-DEFAULT_CONFIG_TEXT: str = "\n".join(
-    [
-        "[general]",
-        'user_agent = "%s"' % DEFAULT_USER_AGENT,
-        "verify_tls = true",
-        "timeout_sec = 10.0",
-        "source_timeout_sec = 60.0",
-        "max_redirects = 10",
-        "",
-        "[control_panel]",
-        'listen_addr = "127.0.0.1:7344"',
-        'password = "admin"',
-        "",
-        "[socks]",
-        'listen_addr = "127.0.0.1:10505"  # 127.0.0.1: only this device, ',
-        "                                 # 0.0.0.0: everything on LAN",
-        'username = ""  # optional authentication for the exposed proxy',
-        'password = ""',
-        "# a leading period (.example.com) matches the domain and all of its",
-        "# subdomains. without it only the exact domain matches.",
-        "direct_domains = [",
-        *[f'  {json.dumps(item, ensure_ascii=False)},'
-          for item in DEFAULT_DIRECT_DOMAINS],
-        "]",
-        "# also accepts CIDRs",
-        "direct_ips = [",
-        *[f'  {json.dumps(item, ensure_ascii=False)},'
-          for item in DEFAULT_DIRECT_IPS],
-        "]",
-        "blocked_domains = []",
-        "blocked_ips = []",
-        "",
-        "[configs]",
-        "refresh_interval_min = 60",
-        "recheck_interval_min = 1  # 0 disables rechecks",
-        "crisis_timeout_min = 15",
-        "crisis_check_urls = [",
-        '  { url = "https://www.google.com/generate_204", '
-        "status_code = 204 },",
-        "]",
-        "max_checks_per_refresh = 200",
-        "n_recorded_windows = 24",
-        "max_consecutive_fails = 3",
-        "check_urls = [",
-        '  { url = "https://www.youtube.com/generate_204", '
-        "status_code = 204 },",
-        "]",
-        "speed_test_urls = [",
-        '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
-        "]",
-        "top_configs_to_speed_test_after_refresh = 0",
-        "max_concurrent_checks = 8",
-        "sources = [",
-        '  # { type = "file", path = "./configs.txt" },  '
-        "# `.` is the script's parent directory",
-        '  { type = "url", url = "%s" }' % SOURCE_URL,
-        "]",
-        "",
-    ]
-)
-
-
-class ConfigError(Exception):
-    """raised for an invalid config.toml."""
-
-
-@dataclass
-class CheckUrl:
-    url: str
-    status_code: int | None = None
-    md5: str | None = None
-
-
-@dataclass
-class XrayExtras:
-    """optional client-side tweaks applied to every parsed outbound."""
-
-    mux_concurrency: int = 0
-    fragment: bool = False
-    fragment_packets: str = "tlshello"
-    fragment_length: str = "100-200"
-    fragment_interval: str = "10-20"
-    tcp_fast_open: bool = False
-
-
-ADD_FILTER_ATTRIBUTES: tuple = ("name", "address", "share_link")
-
-
-@dataclass
-class AddFilter:
-    """regex rules deciding whether a new config may be added."""
-
-    never: list = field(default_factory=list)  # compiled patterns
-    only: list = field(default_factory=list)  # compiled patterns
-
-    def allows(self, text: str) -> bool:
-        """true when text passes the never rules and the only rules."""
-        if any(pattern.search(text) for pattern in self.never):
-            return False
-        if self.only:
-            return any(pattern.search(text) for pattern in self.only)
-        return True
-
-
-@dataclass
-class AddFilters:
-    """the add filters of the three config attributes, all must pass."""
-
-    name: AddFilter = field(default_factory=AddFilter)
-    address: AddFilter = field(default_factory=AddFilter)
-    share_link: AddFilter = field(default_factory=AddFilter)
-
-    def allows(self, config: Config) -> bool:
-        return (
-            self.name.allows(config.name)
-            and self.address.allows(config.address)
-            and self.share_link.allows(config.share_link)
-        )
-
-
-@dataclass
-class Source:
-    kind: str  # "file" or "url"
-    target: str  # absolute path or url
-
-
-@dataclass
-class Settings:
-    user_agent: str
-    verify_tls: bool
-    timeout_sec: float
-    source_timeout_sec: float
-    max_redirects: int
-    panel_host: str
-    panel_port: int
-    panel_password: str
-    socks_host: str
-    socks_port: int
-    socks_username: str
-    socks_password: str
-    direct_domains: list
-    direct_ips: list
-    blocked_domains: list
-    blocked_ips: list
-    refresh_interval_min: float
-    recheck_interval_min: float
-    crisis_timeout_min: float
-    crisis_check_urls: list
-    max_checks_per_refresh: int
-    n_recorded_windows: int
-    max_consecutive_fails: int
-    check_urls: list
-    speed_test_urls: list
-    top_configs_to_speed_test_after_refresh: int
-    max_concurrent_checks: int
-    sources: list
-    xray: XrayExtras = field(default_factory=XrayExtras)
-    add_filters: AddFilters = field(default_factory=AddFilters)
-
-
-KNOWN_KEYS: dict = {
-    "general": {
-        "user_agent", "verify_tls", "timeout_sec",
-        "source_timeout_sec", "max_redirects",
-    },
-    "control_panel": {"listen_addr", "password"},
-    "socks": {
-        "listen_addr", "username", "password", *ROUTING_LIST_NAMES,
-    },
-    "configs": {
-        "refresh_interval_min",
-        "recheck_interval_min",
-        "crisis_timeout_min",
-        "crisis_check_urls",
-        "max_checks_per_refresh",
-        "n_recorded_windows",
-        "max_consecutive_fails",
-        "check_urls",
-        "speed_test_urls",
-        "top_configs_to_speed_test_after_refresh",
-        "max_concurrent_checks",
-        "sources",
-        *(
-            f"{mode}_add_if_{attribute}_matches"
-            for mode in ("never", "only")
-            for attribute in ADD_FILTER_ATTRIBUTES
-        ),
-    },
-    "xray": {
-        "mux_concurrency",
-        "fragment",
-        "fragment_packets",
-        "fragment_length",
-        "fragment_interval",
-        "tcp_fast_open",
-    },
-}
-OPTIONAL_KEYS: dict = {
-    "general": {
-        "user_agent": DEFAULT_USER_AGENT,
-        "source_timeout_sec": 60.0,
-    },
-    "control_panel": {"password": ""},
-    "socks": {
-        "username": "",
-        "password": "",
-        "direct_domains": DEFAULT_DIRECT_DOMAINS,
-        "direct_ips": DEFAULT_DIRECT_IPS,
-        "blocked_domains": [],
-        "blocked_ips": [],
-    },
-    "configs": {
-        "recheck_interval_min": 1,
-        "crisis_timeout_min": 15,
-        "crisis_check_urls": [
-            {
-                "url": "https://www.google.com/generate_204",
-                "status_code": 204,
-            },
-        ],
-        "max_checks_per_refresh": 200,
-        "n_recorded_windows": 24,
-        "max_consecutive_fails": 3,
-        "top_configs_to_speed_test_after_refresh": 0,
-    },
-    "xray": {
-        "mux_concurrency": 0,
-        "fragment": False,
-        "fragment_packets": "tlshello",
-        "fragment_length": "100-200",
-        "fragment_interval": "10-20",
-        "tcp_fast_open": False,
-    },
-}
-OLD_KEYS: set = {"check_timeout_sec", "check_max_redirects"}
-
-# keys renamed or removed since the last release, with advice for the user
-OUTDATED_KEY_ADVICE: dict = {
-    "n_recorded_checks": (
-        "renamed to 'n_recorded_windows' (number of refresh windows)"
-    ),
-    "refresh_interval_sec": (
-        "renamed to 'refresh_interval_min' and now counts minutes"
-    ),
-    "recheck_active_config_interval_min": (
-        "renamed to 'recheck_interval_min'"
-    ),
-    "recheck_active_config_interval_sec": (
-        "renamed to 'recheck_interval_min' and now counts "
-        "minutes"
-    ),
-    "score_decay_rate": "removed (score decay no longer exists), delete it",
-    "log_level": "moved to the command line, use -l/--log-level",
-    "top_configs_to_speed_test": (
-        "renamed to 'top_configs_to_speed_test_after_refresh'"
-    ),
-    "check_url": "renamed to 'check_urls' and is now a list of tables",
-    "speed_test_url": (
-        "renamed to 'speed_test_urls' and is now a list of tables"
-    ),
-}
-_MISSING: object = object()
-
-
-def read_value(table: dict, section: str, key: str, kind: str) -> Any:
-    """read one key of a validated type; kind is str/bool/int/float/list."""
-    value = table.get(key, _MISSING)
-    if value is _MISSING:
-        if key in OPTIONAL_KEYS.get(section, {}):
-            return OPTIONAL_KEYS[section][key]
-        raise ConfigError(f"[{section}] is missing '{key}'")
-    is_number = isinstance(value, (int, float)) and not isinstance(
-        value, bool
-    )
-    valid = {
-        "str": isinstance(value, str),
-        "bool": isinstance(value, bool),
-        "int": isinstance(value, int) and not isinstance(value, bool),
-        "float": is_number,
-        "list": isinstance(value, list),
-        "table": isinstance(value, dict),
-    }[kind]
-    if not valid:
-        raise ConfigError(f"[{section}] '{key}' must be of type {kind}")
-    return float(value) if kind == "float" else value
-
-
-def read_string_list(table: dict, key: str) -> list:
-    """read a list of strings from [socks]."""
-    value = read_value(table, "socks", key, "list")
-    if not all(isinstance(item, str) for item in value):
-        raise ConfigError(f"[socks] '{key}' must contain only strings")
-    converter = convert_domain_line if "domains" in key else convert_ip_line
-    for item in value:
-        try:
-            converter(item)
-        except ValueError as error:
-            raise ConfigError(f"[socks] '{key}': {error}") from error
-    return list(value)
-
-
-def parse_listen_addr(text: str, where: str) -> tuple:
-    """split 'host:port' (ipv6 as '[::1]:port') into (host, port)."""
-    host, sep, port_text = text.strip().rpartition(":")
-    host = host.strip("[]")
-    if not sep or not host or not port_text.isdigit():
-        raise ConfigError(f"{where} must look like 'host:port'")
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        raise ConfigError(f"{where} has an invalid port")
-    if host != "localhost":
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            raise ConfigError(f"{where} host must be an ip address") from None
-    return host, port
-
-
-def resolve_script_path(path: str) -> str:
-    """resolve a path from config.toml; '.' is the script's directory."""
-    path = os.path.expanduser(path)
-    if not os.path.isabs(path):
-        path = os.path.join(SCRIPT_DIR, path)
-    return os.path.normpath(path)
-
-
-def parse_check_url(item: dict, where: str) -> CheckUrl:
-    """parse one { url, status_code?, md5? } table."""
-    if not isinstance(item.get("url"), str):
-        raise ConfigError(f"{where} needs a 'url' string")
-    if not re.match(r"^https?://[^/\s]+", item["url"]):
-        raise ConfigError(f"{where} has an invalid url")
-    for field_name in item:
-        if field_name not in ("url", "status_code", "md5"):
-            raise ConfigError(f"{where} has unknown key '{field_name}'")
-    status = item.get("status_code")
-    if status is not None and (
-        isinstance(status, bool) or not isinstance(status, int)
-    ):
-        raise ConfigError(f"{where} 'status_code' must be an integer")
-    digest = item.get("md5")
-    if digest is not None and not (
-        isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{32}", digest)
-    ):
-        raise ConfigError(f"{where} 'md5' must be 32 hex digits")
-    return CheckUrl(item["url"], status, digest.lower() if digest else None)
-
-
-def parse_check_urls(configs: dict, key: str) -> list:
-    """parse a non-empty list of check-url tables from [configs]."""
-    value = read_value(configs, "configs", key, "list")
-    if not value:
-        raise ConfigError(f"[configs] '{key}' must contain at least one table")
-    parsed: list = []
-    for index, item in enumerate(value, 1):
-        where = f"[configs] '{key}' item {index}"
-        if not isinstance(item, dict):
-            raise ConfigError(f"{where} must be a table")
-        parsed.append(parse_check_url(item, where))
-    return parsed
-
-
-def validate_int_range(
-    text: str, where: str, minimum: int
-) -> None:
-    """validate an xray integer or 'min-max' range string."""
-    match = re.fullmatch(r"(\d+)(?:-(\d+))?", text)
-    if match is None:
-        raise ConfigError(f"{where} must be an integer or 'min-max' range")
-    values = [int(value) for value in match.groups() if value is not None]
-    if any(value < minimum for value in values):
-        raise ConfigError(f"{where} values must be >= {minimum}")
-
-
-def parse_xray_extras(data: dict) -> XrayExtras:
-    """parse the optional [xray] section."""
-    table = data.get("xray", {})
-    mux = read_value(
-        table, "xray", "mux_concurrency", "int"
-    )
-    fragment = read_value(table, "xray", "fragment", "bool")
-    packets = read_value(
-        table, "xray", "fragment_packets", "str"
-    ).strip()
-    length = read_value(
-        table, "xray", "fragment_length", "str"
-    ).strip()
-    interval = read_value(
-        table, "xray", "fragment_interval", "str"
-    ).strip()
-    fast_open = read_value(table, "xray", "tcp_fast_open", "bool")
-
-    if not 0 <= mux <= 32767:
-        raise ConfigError(
-            "[xray] 'mux_concurrency' must be between 0 and 32767"
-        )
-    if fragment:
-        if not (
-            packets.lower() == "tlshello"
-            or re.fullmatch(r"[1-9]\d*(?:-[1-9]\d*)?", packets)
-        ):
-            raise ConfigError(
-                "[xray] 'fragment_packets' must be 'tlshello' "
-                "or a positive integer/range"
-            )
-        validate_int_range(
-            length, "[xray] 'fragment_length'", 1
-        )
-        validate_int_range(
-            interval, "[xray] 'fragment_interval'", 0
-        )
-    return XrayExtras(
-        mux_concurrency=mux,
-        fragment=fragment,
-        fragment_packets=packets,
-        fragment_length=length,
-        fragment_interval=interval,
-        tcp_fast_open=fast_open,
-    )
-
-
-def compile_regex(text: str) -> re.Pattern:
-    """compile a user regex (python re syntax), raising re.error.
-
-    the add filters in config.toml and the panel search both use this,
-    so a pattern means the same thing in both places.
-    """
-    try:
-        return re.compile(text)
-    except (RecursionError, OverflowError) as error:
-        raise re.error(str(error) or type(error).__name__) from error
-
-
-def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
-    """parse never_add_if_X_matches and only_add_if_X_matches of [configs].
-
-    each value is one regex string or a non-empty list of them. python
-    re syntax is used, see the readme.
-    """
-    rules: dict = {}
-    for mode in ("never", "only"):
-        key = f"{mode}_add_if_{attribute}_matches"
-        value = configs.get(key, _MISSING)
-        if value is _MISSING:
-            continue
-        items = [value] if isinstance(value, str) else value
-        if (
-            not isinstance(items, list)
-            or not items
-            or not all(isinstance(item, str) for item in items)
-        ):
-            raise ConfigError(
-                f"[configs] '{key}' must be a string or a non-empty "
-                "list of strings"
-            )
-        compiled: list = []
-        for item in items:
-            if not item:
-                raise ConfigError(
-                    f"[configs] '{key}' must not contain an empty pattern"
-                )
-            try:
-                compiled.append(compile_regex(item))
-            except re.error as error:
-                raise ConfigError(
-                    f"[configs] '{key}' has an invalid regex "
-                    f"{item!r}: {error}"
-                ) from error
-        rules[mode] = compiled
-    if len(rules) == 2:
-        raise ConfigError(
-            f"[configs] 'never_add_if_{attribute}_matches' and "
-            f"'only_add_if_{attribute}_matches' cannot be used together"
-        )
-    return AddFilter(**rules)
-
-
-def parse_settings_text(text: str) -> Settings:
-    """parse and validate config.toml text, raising ConfigError."""
-    try:
-        data = toml_loads(text)
-    except ValueError as error:
-        raise ConfigError(f"badly formatted toml: {error}") from error
-
-    # sections and unknown keys
-    for section, keys in KNOWN_KEYS.items():
-        section_data = data.get(section)
-        if section_data is None and section == "xray":
-            continue
-        if not isinstance(section_data, dict):
-            raise ConfigError(f"missing section [{section}]")
-        for key in section_data:
-            if key in OUTDATED_KEY_ADVICE:
-                raise ConfigError(
-                    f"[{section}] '{key}' is outdated: "
-                    + OUTDATED_KEY_ADVICE[key]
-                )
-            if key in OLD_KEYS:
-                raise ConfigError(
-                    f"[{section}] '{key}' is from an older version, see the "
-                    "new default config (delete config.toml to regenerate)"
-                )
-            if key not in keys:
-                raise ConfigError(f"[{section}] has unknown key '{key}'")
-    for section in data:
-        if section not in KNOWN_KEYS:
-            raise ConfigError(f"unknown section [{section}]")
-    general, panel = data["general"], data["control_panel"]
-    socks, configs = data["socks"], data["configs"]
-
-    # general
-    user_agent = read_value(
-        general, "general", "user_agent", "str"
-    )
-    verify_tls = read_value(general, "general", "verify_tls", "bool")
-    timeout = read_value(general, "general", "timeout_sec", "float")
-    source_timeout = read_value(
-        general, "general", "source_timeout_sec", "float"
-    )
-    redirects = read_value(general, "general", "max_redirects", "int")
-    if timeout <= 0:
-        raise ConfigError("[general] 'timeout_sec' must be positive")
-    if source_timeout <= 0:
-        raise ConfigError(
-            "[general] 'source_timeout_sec' must be positive"
-        )
-    if redirects < 0:
-        raise ConfigError("[general] 'max_redirects' must be >= 0")
-
-    # control panel and socks proxy
-    panel_host, panel_port = parse_listen_addr(
-        read_value(panel, "control_panel", "listen_addr", "str"),
-        "[control_panel] 'listen_addr'",
-    )
-    panel_password = read_value(panel, "control_panel", "password", "str")
-    socks_host, socks_port = parse_listen_addr(
-        read_value(socks, "socks", "listen_addr", "str"),
-        "[socks] 'listen_addr'",
-    )
-    username = read_value(socks, "socks", "username", "str")
-    password = read_value(socks, "socks", "password", "str")
-    direct_domains = read_string_list(socks, "direct_domains")
-    direct_ips = read_string_list(socks, "direct_ips")
-    blocked_domains = read_string_list(socks, "blocked_domains")
-    blocked_ips = read_string_list(socks, "blocked_ips")
-    if bool(username) != bool(password):
-        raise ConfigError(
-            "[socks] 'username' and 'password' must both be set or empty"
-        )
-
-    # numeric settings of [configs]
-    interval = read_value(configs, "configs", "refresh_interval_min", "float")
-    recorded_windows = read_value(
-        configs, "configs", "n_recorded_windows", "int"
-    )
-    max_consecutive_fails = read_value(
-        configs, "configs", "max_consecutive_fails", "int"
-    )
-    workers = read_value(configs, "configs", "max_concurrent_checks", "int")
-    top_n = read_value(
-        configs,
-        "configs",
-        "top_configs_to_speed_test_after_refresh",
-        "int",
-    )
-    recheck = read_value(
-        configs, "configs", "recheck_interval_min", "float"
-    )
-    crisis_timeout = read_value(
-        configs, "configs", "crisis_timeout_min", "float"
-    )
-    max_checks = read_value(
-        configs, "configs", "max_checks_per_refresh", "int"
-    )
-    if recheck < 0:
-        raise ConfigError(
-            "[configs] 'recheck_interval_min' must be >= 0 "
-            "(0 disables rechecks)"
-        )
-    if crisis_timeout <= 0:
-        raise ConfigError(
-            "[configs] 'crisis_timeout_min' must be positive"
-        )
-    if max_checks < 0:
-        raise ConfigError(
-            "[configs] 'max_checks_per_refresh' must be >= 0 (0 = no limit)"
-        )
-    if interval <= 0:
-        raise ConfigError("[configs] 'refresh_interval_min' must be positive")
-    if recorded_windows < 0:
-        raise ConfigError(
-            "[configs] 'n_recorded_windows' must be >= 0"
-        )
-    if max_consecutive_fails < 0:
-        raise ConfigError(
-            "[configs] 'max_consecutive_fails' must be >= 0"
-        )
-    if workers < 1:
-        raise ConfigError("[configs] 'max_concurrent_checks' must be >= 1")
-    if top_n < 0:
-        raise ConfigError(
-            "[configs] 'top_configs_to_speed_test_after_refresh' must be >= 0"
-        )
-
-    # each check/speed-test list uses the same table format
-    check_urls = parse_check_urls(configs, "check_urls")
-    crisis_check_urls = parse_check_urls(
-        configs, "crisis_check_urls"
-    )
-    speed_test_urls = parse_check_urls(configs, "speed_test_urls")
-    xray = parse_xray_extras(data)
-    add_filters = AddFilters(
-        **{
-            attribute: parse_add_filter(configs, attribute)
-            for attribute in ADD_FILTER_ATTRIBUTES
-        }
-    )
-
-    # sources (local-configs.txt is always included implicitly)
-    sources: list = []
-    raw_sources = read_value(configs, "configs", "sources", "list")
-    for index, item in enumerate(raw_sources, 1):
-        where = f"[configs] sources item {index}"
-        if not isinstance(item, dict):
-            raise ConfigError(f"{where} must be a table")
-        kind = item.get("type")
-        if kind == "file" and isinstance(item.get("path"), str):
-            sources.append(Source("file", resolve_script_path(item["path"])))
-        elif kind == "url" and isinstance(item.get("url"), str):
-            if not re.match(r"^https?://[^/\s]+", item["url"]):
-                raise ConfigError(f"{where} has an invalid url")
-            sources.append(Source("url", item["url"]))
-        else:
-            raise ConfigError(
-                f"{where} needs type = \"file\" with 'path' "
-                "or type = \"url\" with 'url'"
-            )
-
-    return Settings(
-        user_agent=user_agent,
-        verify_tls=verify_tls,
-        timeout_sec=timeout,
-        source_timeout_sec=source_timeout,
-        max_redirects=redirects,
-        panel_host=panel_host,
-        panel_port=panel_port,
-        panel_password=panel_password,
-        socks_host=socks_host,
-        socks_port=socks_port,
-        socks_username=username,
-        socks_password=password,
-        direct_domains=direct_domains,
-        direct_ips=direct_ips,
-        blocked_domains=blocked_domains,
-        blocked_ips=blocked_ips,
-        refresh_interval_min=interval,
-        recheck_interval_min=recheck,
-        crisis_timeout_min=crisis_timeout,
-        crisis_check_urls=crisis_check_urls,
-        max_checks_per_refresh=max_checks,
-        n_recorded_windows=recorded_windows,
-        max_consecutive_fails=max_consecutive_fails,
-        check_urls=check_urls,
-        speed_test_urls=speed_test_urls,
-        top_configs_to_speed_test_after_refresh=top_n,
-        max_concurrent_checks=workers,
-        sources=sources,
-        xray=xray,
-        add_filters=add_filters,
-    )
-
-
-FILE_WRITE_LOCK: threading.Lock = threading.Lock()
-
-
-def write_text_atomic(path: str, text: str) -> None:
-    """write a file so readers never see a half-written version.
-
-    the file is private (0600) from the first byte, because config.toml,
-    state.toml and local-configs.txt hold passwords and share links.
-    """
-    temp_path = path + ".part"
-    with FILE_WRITE_LOCK:  # writers must not share the temp file
-        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.chmod(temp_path, 0o600)  # also fixes a stale temp file
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_file(temp_path, path)
-
-
-def load_settings_file() -> Settings:
-    """read config.toml (creating the default on first run) or exit."""
-    if not os.path.exists(CONFIG_PATH):
-        write_text_atomic(CONFIG_PATH, DEFAULT_CONFIG_TEXT)
-        print(f"{APP_NAME}: created default {CONFIG_PATH}")
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as handle:
-            return parse_settings_text(handle.read())
-    except (ConfigError, OSError, UnicodeDecodeError) as error:
-        print(f"{APP_NAME}: invalid {CONFIG_PATH}: {error}")
-        sys.exit(1)
-
 
 # config model and global state (step 6)
 
@@ -1760,7 +247,7 @@ def load_settings_file() -> Settings:
 class Config:
     name: str
     share_link: str
-    # completed refresh windows, oldest first, newest last. true means the
+    # completed refresh Windows, oldest first, newest last. true means the
     # window had at least one check and none of them failed. a window with
     # no checks at all counts as failed.
     recent_checks: list = field(default_factory=list)
@@ -1780,7 +267,7 @@ class Config:
     pinned: bool = False
     key: str = ""  # identity used for deduplication
     protocol: str = ""
-    address: str = ""  # server as host:port, ipv6 as [host]:port
+    address: str = ""  # server as host:port, IPv6 as [host]:port
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
@@ -1819,12 +306,15 @@ active_key: str | None = None
 active_name: str = ""
 state_rev: int = 0
 state_dirty: bool = False
-settings: Settings = None  # type: ignore[assignment]
+settings: Settings = None
 alerts: list = []  # recent (id, kind, text) shown as toasts
 alert_counter: int = 0
 network_outage_reported: bool = False
+refresh_network_cancelled: bool = False
+refresh_finalized: bool = False
 active_link: str = ""
 crisis_until_s: float | None = None
+crisis_paused_since_s: float | None = None
 
 # set (stable clock) from the first crisis refresh until a refresh is not a
 # crisis: during this outage the window clock and history, and the failure
@@ -1861,372 +351,6 @@ def find_config(key: str | None) -> Config | None:
     return None
 
 
-# share link parsing
-
-class ShareLinkError(ValueError):
-    """raised when a share link is not a usable v2ray link."""
-
-
-@dataclass
-class ParsedLink:
-    protocol: str
-    name: str
-    key: str
-    outbound: dict
-    address: str = ""  # server as host:port, ipv6 as [host]:port
-
-
-LINK_PATTERN: re.Pattern = re.compile(
-    r"(?:vless|vmess|trojan|ss)://[^\s\"'<>`\\]+", re.IGNORECASE
-)
-NETWORKS: dict = {
-    "tcp": "tcp",
-    "raw": "tcp",
-    "ws": "ws",
-    "websocket": "ws",
-    "grpc": "grpc",
-    "gun": "grpc",
-    "kcp": "kcp",
-    "mkcp": "kcp",
-    "httpupgrade": "httpupgrade",
-    "xhttp": "xhttp",
-    "splithttp": "xhttp",
-}
-SS_METHODS: set = {
-    "aes-128-gcm",
-    "aes-256-gcm",
-    "chacha20-poly1305",
-    "chacha20-ietf-poly1305",
-    "xchacha20-poly1305",
-    "xchacha20-ietf-poly1305",
-    "2022-blake3-aes-128-gcm",
-    "2022-blake3-aes-256-gcm",
-    "2022-blake3-chacha20-poly1305",
-    "none",
-}
-VMESS_SECURITIES: set = {
-    "auto",
-    "aes-128-gcm",
-    "chacha20-poly1305",
-    "none",
-    "zero",
-}
-
-
-def b64_decode_text(data: str) -> str:
-    """decode standard or url-safe base64 (padding optional) to text."""
-    cleaned = re.sub(r"\s+", "", data).replace("-", "+").replace("_", "/")
-    cleaned += "=" * (-len(cleaned) % 4)
-    raw = base64.b64decode(cleaned, validate=True)
-    return raw.decode("utf-8", errors="replace")
-
-
-def split_host_port(text: str) -> tuple:
-    """split 'host:port' where host may be a bracketed ipv6 address."""
-    text = text.strip().rstrip("/")
-    if text.startswith("["):
-        host, _, rest = text[1:].partition("]")
-        port_text = rest.lstrip(":")
-    else:
-        host, _, port_text = text.rpartition(":")
-    host = host.strip().lower()
-    if not host or not port_text.isdigit():
-        raise ShareLinkError("bad server address")
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        raise ShareLinkError("bad server port")
-    return host, port
-
-
-def split_url_link(link: str) -> tuple:
-    """split a vless/trojan style link into its parts."""
-    try:
-        parts = urllib.parse.urlsplit(link)
-    except ValueError as error:
-        raise ShareLinkError(str(error)) from error
-    userinfo, at, hostport = parts.netloc.rpartition("@")
-    if not at or not userinfo:
-        raise ShareLinkError("missing credentials")
-    host, port = split_host_port(hostport)
-    params = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
-    return (
-        urllib.parse.unquote(userinfo),
-        host,
-        port,
-        params,
-        urllib.parse.unquote(parts.fragment).strip(),
-    )
-
-
-def build_stream_settings(params: dict, default_security: str) -> dict:
-    """translate share link parameters into xray streamSettings."""
-    network_name = (params.get("type") or "tcp").lower()
-    network = NETWORKS.get(network_name)
-    if network is None:
-        raise ShareLinkError(f"unsupported transport '{network_name}'")
-    security = (params.get("security") or default_security).lower()
-    if security == "xtls":
-        security = "tls"
-    if security not in ("none", "tls", "reality"):
-        raise ShareLinkError(f"unsupported security '{security}'")
-
-    host = params.get("host", "")
-    path = params.get("path", "")
-    header_type = params.get("headerType") or "none"
-    stream: dict = {
-        "network": "raw" if network == "tcp" else network,
-        "security": security,
-    }
-
-    # transport specific settings
-    if network == "tcp" and header_type == "http":
-        request: dict = {
-            "path": [item for item in (path or "/").split(",") if item]
-        }
-        hosts = [item.strip() for item in host.split(",") if item.strip()]
-        if hosts:
-            request["headers"] = {"Host": hosts}
-        stream["rawSettings"] = {
-            "header": {"type": "http", "request": request}
-        }
-    elif network == "ws":
-        ws: dict = {"path": path or "/"}
-        if host:
-            ws["host"] = host
-        stream["wsSettings"] = ws
-    elif network == "grpc":
-        grpc: dict = {
-            "serviceName": params.get("serviceName") or path,
-            "multiMode": params.get("mode", "") == "multi",
-        }
-        if params.get("authority"):
-            grpc["authority"] = params["authority"]
-        stream["grpcSettings"] = grpc
-    elif network == "kcp":
-        kcp: dict = {"header": {"type": header_type}}
-        if params.get("seed"):
-            kcp["seed"] = params["seed"]
-        stream["kcpSettings"] = kcp
-    elif network == "httpupgrade":
-        upgrade: dict = {"path": path or "/"}
-        if host:
-            upgrade["host"] = host
-        stream["httpupgradeSettings"] = upgrade
-    elif network == "xhttp":
-        xhttp: dict = {
-            "path": path or "/",
-            "mode": params.get("mode") or "auto",
-        }
-        if host:
-            xhttp["host"] = host
-        if params.get("extra"):
-            try:
-                xhttp["extra"] = json.loads(params["extra"])
-            except ValueError:
-                raise ShareLinkError("bad xhttp 'extra' json") from None
-        stream["xhttpSettings"] = xhttp
-
-    # security settings (allowInsecure was removed from xray)
-    sni = params.get("sni") or params.get("peer") or ""
-    if security == "tls":
-        if not sni and network != "tcp":
-            sni = host.split(",")[0].strip()
-        tls: dict = {}
-        if sni:
-            tls["serverName"] = sni
-        alpn = [item for item in params.get("alpn", "").split(",") if item]
-        if alpn:
-            tls["alpn"] = alpn
-        if params.get("fp"):
-            tls["fingerprint"] = params["fp"]
-        stream["tlsSettings"] = tls
-    elif security == "reality":
-        if not params.get("pbk"):
-            raise ShareLinkError("reality link without public key")
-        stream["realitySettings"] = {
-            "serverName": sni,
-            "fingerprint": params.get("fp") or "chrome",
-            "publicKey": params["pbk"],
-            "shortId": params.get("sid", ""),
-            "spiderX": params.get("spx", ""),
-        }
-    return stream
-
-
-def make_parsed(
-    protocol: str, name: str, host: str, port: int, outbound: dict
-) -> ParsedLink:
-    """build a ParsedLink; the key ignores the name (for dedup)."""
-    canonical = json.dumps(outbound, sort_keys=True, separators=(",", ":"))
-    key = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
-    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return ParsedLink(
-        protocol, name.strip() or f"{host}:{port}", key, outbound, address
-    )
-
-
-def parse_vless(link: str) -> ParsedLink:
-    user, host, port, params, name = split_url_link(link)
-    settings_part: dict = {
-        "address": host,
-        "port": port,
-        "id": user,
-        "encryption": params.get("encryption") or "none",
-    }
-    if params.get("flow"):
-        settings_part["flow"] = params["flow"]
-    outbound = {
-        "protocol": "vless",
-        "settings": settings_part,
-        "streamSettings": build_stream_settings(params, "none"),
-    }
-    return make_parsed("vless", name, host, port, outbound)
-
-
-def parse_trojan(link: str) -> ParsedLink:
-    password, host, port, params, name = split_url_link(link)
-    outbound = {
-        "protocol": "trojan",
-        "settings": {"address": host, "port": port, "password": password},
-        "streamSettings": build_stream_settings(params, "tls"),
-    }
-    return make_parsed("trojan", name, host, port, outbound)
-
-
-def parse_vmess(rest: str) -> ParsedLink:
-    try:
-        data = json.loads(b64_decode_text(rest.split("#")[0]))
-    except ValueError as error:
-        raise ShareLinkError(f"bad vmess payload: {error}") from error
-    if not isinstance(data, dict):
-        raise ShareLinkError("bad vmess payload")
-    host, port = split_host_port(
-        "%s:%s" % (str(data.get("add", "")).strip(), data.get("port", ""))
-    )
-    uuid = str(data.get("id", "")).strip()
-    if not uuid:
-        raise ShareLinkError("vmess link without id")
-
-    # map the vmess json fields onto the common parameter names
-    network = str(data.get("net") or "tcp").lower()
-    tls_value = str(data.get("tls") or "").lower()
-    params: dict = {
-        "type": network,
-        "security": tls_value if tls_value in ("tls", "reality") else "none",
-        "host": str(data.get("host") or ""),
-        "path": str(data.get("path") or ""),
-        "sni": str(data.get("sni") or ""),
-        "alpn": str(data.get("alpn") or ""),
-        "fp": str(data.get("fp") or ""),
-        "headerType": str(data.get("type") or "none"),
-    }
-    if network in ("grpc", "gun"):
-        params["serviceName"] = params["path"]
-        params["mode"] = "multi" if params["headerType"] == "multi" else ""
-    if network in ("kcp", "mkcp"):
-        params["seed"] = params["path"]
-    security = str(data.get("scy") or "auto").lower()
-    if security not in VMESS_SECURITIES:
-        security = "auto"
-    outbound = {
-        "protocol": "vmess",
-        "settings": {
-            "address": host,
-            "port": port,
-            "id": uuid,
-            "security": security,
-        },
-        "streamSettings": build_stream_settings(params, "none"),
-    }
-    return make_parsed("vmess", str(data.get("ps") or ""), host, port, outbound)
-
-
-def parse_shadowsocks(rest: str) -> ParsedLink:
-    main, _, fragment = rest.partition("#")
-    main, _, query = main.partition("?")
-    main = main.rstrip("/")
-    params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
-    if params.get("plugin"):
-        raise ShareLinkError("shadowsocks plugins are not supported")
-    try:
-        if "@" in main:
-            userinfo, _, hostport = main.rpartition("@")
-            userinfo = urllib.parse.unquote(userinfo)
-            if ":" not in userinfo:
-                userinfo = b64_decode_text(userinfo)
-        else:
-            userinfo, _, hostport = b64_decode_text(main).rpartition("@")
-    except ValueError:
-        raise ShareLinkError("bad shadowsocks payload") from None
-    method, sep, password = userinfo.partition(":")
-    method = method.strip().lower()
-    if not sep or method not in SS_METHODS:
-        raise ShareLinkError(f"unsupported shadowsocks method '{method}'")
-    host, port = split_host_port(hostport)
-    outbound: dict = {
-        "protocol": "shadowsocks",
-        "settings": {
-            "address": host,
-            "port": port,
-            "method": method,
-            "password": password,
-        },
-    }
-    if params.get("type") or params.get("security"):
-        outbound["streamSettings"] = build_stream_settings(params, "none")
-    return make_parsed(
-        "ss", urllib.parse.unquote(fragment), host, port, outbound
-    )
-
-
-def parse_share_link(link: str) -> ParsedLink:
-    """parse a share link into an xray outbound or raise ShareLinkError."""
-    link = link.strip()
-    scheme, sep, rest = link.partition("://")
-    scheme = scheme.lower()
-    if not sep or not rest:
-        raise ShareLinkError("not a share link")
-    try:
-        if scheme == "vless":
-            return parse_vless(link)
-        if scheme == "trojan":
-            return parse_trojan(link)
-        if scheme == "vmess":
-            return parse_vmess(rest)
-        if scheme == "ss":
-            return parse_shadowsocks(rest)
-    except ShareLinkError:
-        raise
-    except (
-        KeyError, TypeError, ValueError, IndexError, AttributeError,
-        binascii.Error,
-    ) as error:
-        raise ShareLinkError(f"malformed link: {error}") from error
-    raise ShareLinkError(f"unsupported scheme '{scheme}'")
-
-
-def extract_share_links(text: str) -> list:
-    """find valid share links in text (plain or a base64 subscription)."""
-    found = LINK_PATTERN.findall(text)
-    if not found:
-        try:
-            found = LINK_PATTERN.findall(b64_decode_text(text))
-        except ValueError:
-            found = []
-    links: list = []
-    seen: set = set()
-    for link in found:
-        if link in seen:
-            continue
-        seen.add(link)
-        try:
-            parse_share_link(link)
-        except ShareLinkError:
-            continue
-        links.append(link)
-    return links
-
-
 def make_config(link: str) -> Config | None:
     """create a Config from a share link, or None if it is not valid."""
     try:
@@ -2242,703 +366,7 @@ def make_config(link: str) -> Config | None:
     )
 
 
-# xray configuration
-
-# (windows has no resolv.conf, but xray uses the system resolver there)
-NEEDS_BUILTIN_DNS: bool = (
-    not IS_WINDOWS and not os.path.exists("/etc/resolv.conf")
-)
-BUILTIN_DNS_SERVERS: list = ["1.1.1.1", "8.8.8.8"]
-DOMAIN_PREFIXES: tuple = (
-    "domain:",
-    "full:",
-    "keyword:",
-    "regexp:",
-    "geosite:",
-    "ext:",
-    "dotless:",
-)
-
-
-def convert_domain_line(line: str) -> str | None:
-    """convert a user domain line into an xray domain matcher."""
-    text = line.strip()
-    if not text or text.startswith("#"):
-        return None
-    if text.lower().startswith(DOMAIN_PREFIXES):
-        return text
-    if re.search(r"\s", text):
-        raise ValueError(f"invalid domain: {text}")
-    text = text.lower()
-    if text.startswith("*."):
-        text = text[1:]
-    if text.startswith("."):
-        # a leading period means the domain and all of its subdomains
-        if len(text) < 2:
-            raise ValueError(f"invalid domain: {line.strip()}")
-        return "domain:" + text[1:]
-    return "full:" + text
-
-
-def convert_ip_line(line: str) -> str | None:
-    """convert a user ip/cidr line into an xray ip matcher."""
-    text = line.strip()
-    if not text or text.startswith("#"):
-        return None
-    if text.lower().startswith(("geoip:", "ext:")):
-        return text
-    match = re.match(r"^\[([0-9a-fA-F:.]+)\](.*)$", text)
-    if match:
-        text = match.group(1) + match.group(2)
-    try:
-        ipaddress.ip_network(text, strict=False)
-    except ValueError:
-        raise ValueError(f"invalid ip or cidr: {line.strip()}") from None
-    return text
-
-
-def convert_lines(lines: list, converter: Callable) -> list:
-    """convert user lines, skipping invalid ones and duplicates."""
-    result: list = []
-    for line in lines:
-        try:
-            value = converter(line)
-        except ValueError as error:
-            LOG.warning("ignoring list entry (%s)", error)
-            continue
-        if value is not None:
-            result.append(value)
-    return list(dict.fromkeys(result))
-
-
-def guess_lan_ip() -> str:
-    """best effort local address, used for socks udp replies."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("192.0.2.1", 9))
-            return probe.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-
-
-def connect_host(listen_host: str) -> str:
-    """address to dial when probing a listening socket."""
-    if listen_host in ("0.0.0.0", ""):
-        return "127.0.0.1"
-    if listen_host == "::":
-        return "::1"
-    return listen_host
-
-
-def dns_parts() -> tuple:
-    """return (dns block, routing rules, outbounds) for hosts without dns."""
-    if not NEEDS_BUILTIN_DNS:
-        return None, [], []
-    dns = {"servers": list(BUILTIN_DNS_SERVERS), "queryStrategy": "UseIP"}
-    rules = [
-        {
-            "type": "field",
-            "ip": list(BUILTIN_DNS_SERVERS),
-            "port": "53",
-            "outboundTag": "direct",
-        }
-    ]
-    return dns, rules, [direct_outbound()]
-
-
-def direct_outbound() -> dict:
-    """outbound that connects directly, resolving names with xray's dns."""
-    return {
-        "tag": "direct",
-        "protocol": "freedom",
-        "settings": {},
-        "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
-    }
-
-
-def xray_log_level(level_name: str) -> str:
-    """map our log level onto xray's (xray 'info' logs every request)."""
-    return {"info": "warning"}.get(level_name, level_name)
-
-
-def apply_xray_extras(outbound: dict, cfg: Settings) -> dict:
-    """return a copy of an outbound with optional [xray] tweaks applied."""
-    result = copy.deepcopy(outbound)
-    extras = cfg.xray
-
-    if extras.mux_concurrency and result.get("protocol") in (
-        "vless", "vmess"
-    ):
-        settings_part = result.setdefault("settings", {})
-        settings_part["multiplex"] = {
-            "concurrency": extras.mux_concurrency,
-        }
-
-    stream = result.get("streamSettings")
-    if extras.fragment or extras.tcp_fast_open:
-        stream = result.setdefault("streamSettings", {})
-    if extras.tcp_fast_open:
-        sockopt = stream.setdefault("sockopt", {})
-        sockopt["tcpFastOpen"] = True
-    if extras.fragment:
-        finalmask = stream.setdefault("finalmask", {})
-        tcp_masks = finalmask.setdefault("tcp", [])
-        tcp_masks.append({
-            "type": "fragment",
-            "settings": {
-                "packets": extras.fragment_packets,
-                "length": extras.fragment_length,
-                "delay": extras.fragment_interval,
-            },
-        })
-    return result
-
-
-def outbound_from_link(link: str, cfg: Settings) -> dict:
-    """parse a share link and apply the optional client-side xray extras."""
-    return apply_xray_extras(parse_share_link(link).outbound, cfg)
-
-
-def build_main_config(
-    outbound: dict, cfg: Settings, lists: dict
-) -> dict:
-    """xray config for the long running process serving the socks port."""
-    dns, dns_rules, _unused = dns_parts()
-    inbound_settings: dict = {"udp": True}
-    if cfg.socks_username:
-        inbound_settings["auth"] = "password"
-        inbound_settings["accounts"] = [
-            {"user": cfg.socks_username, "pass": cfg.socks_password}
-        ]
-    else:
-        inbound_settings["auth"] = "noauth"
-    if cfg.socks_host in ("0.0.0.0", "::", ""):
-        inbound_settings["ip"] = guess_lan_ip()
-    else:
-        inbound_settings["ip"] = cfg.socks_host
-
-    # routing: blocked first, then direct, everything else uses the proxy
-    rules = list(dns_rules)
-    for tag, domain_key, ip_key in (
-        ("block", "blocked_domains", "blocked_ips"),
-        ("direct", "direct_domains", "direct_ips"),
-    ):
-        domains = convert_lines(lists[domain_key], convert_domain_line)
-        ips = convert_lines(lists[ip_key], convert_ip_line)
-        if domains:
-            rules.append(
-                {"type": "field", "domain": domains, "outboundTag": tag}
-            )
-        if ips:
-            rules.append({"type": "field", "ip": ips, "outboundTag": tag})
-
-    outbounds = [dict(outbound, tag="proxy")]
-    outbounds.append(direct_outbound())
-    outbounds.append({"tag": "block", "protocol": "blackhole", "settings": {}})
-    config: dict = {
-        "log": {"loglevel": xray_log_level(LOG_LEVEL)},
-        "inbounds": [
-            {
-                "tag": "socks-in",
-                "listen": cfg.socks_host,
-                "port": cfg.socks_port,
-                "protocol": "socks",
-                "settings": inbound_settings,
-                "sniffing": {
-                    "enabled": True,
-                    "destOverride": ["http", "tls"],
-                    "routeOnly": True,
-                },
-            }
-        ],
-        "outbounds": outbounds,
-        "routing": {"domainStrategy": "AsIs", "rules": rules},
-    }
-    if dns:
-        config["dns"] = dns
-    return config
-
-
-def build_test_config(outbound: dict, port: int) -> dict:
-    """xray config for a temporary process that only uses one config."""
-    dns, dns_rules, extra_outbounds = dns_parts()
-    config: dict = {
-        "log": {"loglevel": "error"},
-        "inbounds": [
-            {
-                "tag": "socks-in",
-                "listen": "127.0.0.1",
-                "port": port,
-                "protocol": "socks",
-                "settings": {"auth": "noauth", "udp": False},
-                "sniffing": {
-                    "enabled": True,
-                    "destOverride": ["http", "tls"],
-                    "routeOnly": True,
-                },
-            }
-        ],
-        "outbounds": [dict(outbound, tag="proxy")] + extra_outbounds,
-        "routing": {"domainStrategy": "AsIs", "rules": dns_rules},
-    }
-    if dns:
-        config["dns"] = dns
-    return config
-
-
-# xray processes
-
-LIVE_PROCESSES: set = set()
-LIVE_LOCK: threading.RLock = threading.RLock()
-
-
-def xray_env() -> dict:
-    """environment for xray: asset dir, plus a cert bundle on termux."""
-    env = dict(os.environ)
-    env["XRAY_LOCATION_ASSET"] = XRAY_DIR
-
-    # xray on windows reads the system certificate store by itself
-    if "SSL_CERT_FILE" not in env and not IS_WINDOWS:
-        for candidate in (
-            os.path.join(os.environ.get("PREFIX", ""), "etc/tls/cert.pem"),
-            "/etc/ssl/certs/ca-certificates.crt",
-        ):
-            if os.path.isfile(candidate):
-                env["SSL_CERT_FILE"] = candidate
-                break
-    return env
-
-
-class XrayProcess:
-    """one xray child process, fed its config through stdin."""
-
-    def __init__(self, config: dict, label: str, quiet: bool) -> None:
-        self.config: dict = config
-        self.label: str = label
-        self.quiet: bool = quiet
-        self.process: subprocess.Popen | None = None
-        self.stopping: bool = False
-        self.output: collections.deque = collections.deque(maxlen=30)
-
-    def read_output(self) -> None:
-        """forward xray output to the log until the process ends."""
-        stream = self.process.stdout if self.process else None
-        if stream is None:
-            return
-        for raw in iter(stream.readline, b""):
-            line = strip_xray_timestamp(
-                raw.decode("utf-8", "replace").rstrip()
-            )
-            self.output.append(line)
-            level, message = parse_xray_log_line(line)
-
-            # ignore annoying xray messages that are not useful to the user
-            if (
-                "infra/conf/serial: Reading config:" in message
-                or "common/errors: The feature" in message
-            ):
-                continue
-
-            if not self.quiet:
-                XRAY_LOG.log(level, "[xray] %s", message)
-            else:
-                LOG.log(logging.DEBUG, "[xray (%s)] %s", self.label, message)
-
-    def start(
-        self, host: str, port: int, timeout_s: float, settle_s: float = 0.0
-    ) -> str | None:
-        """spawn xray; return None when listening, else an error text."""
-        try:
-            self.process = subprocess.Popen(
-                [XRAY_PATH, "run", "-config", "stdin:"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                env=xray_env(),
-                **popen_platform_options(),
-            )
-        except OSError as error:
-            return f"cannot execute xray: {error}"
-        attach_to_windows_job(self.process.pid)
-        with LIVE_LOCK:
-            LIVE_PROCESSES.add(self)
-        try:
-            stdin = self.process.stdin
-            if stdin is None:
-                raise OSError("xray has no stdin")
-            stdin.write(json.dumps(self.config).encode("utf-8"))
-            stdin.close()
-        except OSError:
-            pass  # xray exits without a config, start() reports that
-        threading.Thread(target=self.read_output, daemon=True).start()
-
-        # wait until the socks port accepts connections or xray dies
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            code = self.process.poll()
-            if code is not None:
-                time.sleep(0.1)
-                return f"xray exited with code {code}: {self.failure_tail()}"
-            try:
-                socket.create_connection((host, port), timeout=0.3).close()
-            except OSError:
-                time.sleep(0.05)
-                continue
-
-            # the port may belong to someone else: make sure xray survives
-            settle_end = time.monotonic() + settle_s
-            while time.monotonic() < settle_end:
-                code = self.process.poll()
-                if code is not None:
-                    tail = self.failure_tail()
-                    return f"xray exited with code {code}: {tail}"
-                time.sleep(0.05)
-            return None
-        return "timed out waiting for xray to start listening"
-
-    def failure_tail(self) -> str:
-        """the most telling last output lines of a dead process."""
-        lines = list(self.output)
-        telling = [line for line in lines if "ailed" in line]
-        return " | ".join((telling or lines)[-2:])
-
-    def is_running(self) -> bool:
-        return self.process is not None and self.process.poll() is None
-
-    def stop(self) -> None:
-        """terminate the process (kill if it ignores the request)."""
-        self.stopping = True
-        process = self.process
-        if process is None:
-            return
-        if process.poll() is None:
-            try:
-                process.terminate()
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-            except OSError:
-                pass
-        for stream in (process.stdin, process.stdout):
-            try:
-                if stream:
-                    stream.close()
-            except OSError:
-                pass
-        with LIVE_LOCK:
-            LIVE_PROCESSES.discard(self)
-
-
-def kill_temporary_processes() -> None:
-    """stop every xray child except the main one (used on shutdown)."""
-    with LIVE_LOCK:
-        victims = [p for p in LIVE_PROCESSES if p.label != "main"]
-    for victim in victims:
-        victim.stop()
-
-
-def kill_all_processes() -> None:
-    with LIVE_LOCK:
-        victims = list(LIVE_PROCESSES)
-    for victim in victims:
-        victim.stop()
-
-
-atexit.register(kill_all_processes)
-
-
-def pick_free_port() -> int:
-    """ask the os for a free local tcp port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
-# http fetching, directly or through a socks5 proxy (remote dns)
-
-TLS_CONTEXTS: dict = {}
-TLS_LOCK: threading.Lock = threading.Lock()
-
-
-class FetchError(Exception):
-    """raised when a download fails for any reason."""
-
-
-@dataclass
-class FetchResult:
-    status: int
-    body: bytes
-    elapsed_s: float
-
-
-def get_tls_context(verify: bool) -> Any:
-    """cached client tls context, with or without certificate checks."""
-    with TLS_LOCK:
-        if verify not in TLS_CONTEXTS:
-            context = ssl.create_default_context()
-            extra_file = extra_ca_file() if verify else ""
-            if extra_file:
-                try:
-                    context.load_verify_locations(cafile=extra_file)
-                except (OSError, ssl.SSLError) as error:
-                    LOG.warning(
-                        "cannot load extra root certificates %s: %s",
-                        extra_file, error,
-                    )
-            if not verify:
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-            TLS_CONTEXTS[verify] = context
-        return TLS_CONTEXTS[verify]
-
-
-def recv_exact(sock: socket.socket, count: int, deadline: float) -> bytes:
-    """read exactly 'count' bytes before the deadline."""
-    data = b""
-    while len(data) < count:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise FetchError("timed out")
-        sock.settimeout(remaining)
-        chunk = sock.recv(count - len(data))
-        if not chunk:
-            raise FetchError("connection closed by proxy")
-        data += chunk
-    return data
-
-
-def socks5_connect(
-    proxy: tuple,
-    host: str,
-    port: int,
-    deadline: float,
-    auth: tuple | None,
-) -> socket.socket:
-    """open a tunnel through a socks5 proxy; the proxy resolves 'host'."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise FetchError("timed out")
-    sock = socket.create_connection(proxy, timeout=remaining)
-    try:
-        # method negotiation, with optional username/password
-        if auth:
-            sock.sendall(b"\x05\x02\x00\x02")
-        else:
-            sock.sendall(b"\x05\x01\x00")
-        version, method = recv_exact(sock, 2, deadline)
-        if version != 5 or method == 0xFF:
-            raise FetchError("socks5 negotiation rejected")
-        if method == 2:
-            if not auth:
-                raise FetchError("socks5 proxy wants a password")
-            user, secret = auth[0].encode(), auth[1].encode()
-            sock.sendall(
-                b"\x01" + bytes([len(user)]) + user
-                + bytes([len(secret)]) + secret
-            )
-            if recv_exact(sock, 2, deadline)[1] != 0:
-                raise FetchError("socks5 authentication failed")
-
-        # connect request: ip literals as such, names stay names
-        try:
-            address = b"\x01" + socket.inet_pton(socket.AF_INET, host)
-        except OSError:
-            try:
-                address = b"\x04" + socket.inet_pton(socket.AF_INET6, host)
-            except OSError:
-                name = host.encode("idna")
-                if len(name) > 255:
-                    raise FetchError("host name too long") from None
-                address = b"\x03" + bytes([len(name)]) + name
-        sock.sendall(b"\x05\x01\x00" + address + struct.pack("!H", port))
-
-        # reply: version, status, reserved, address type, address, port
-        _, status, _, atype = recv_exact(sock, 4, deadline)
-        if status != 0:
-            raise FetchError(f"proxy refused the connection ({status})")
-        if atype == 1:
-            recv_exact(sock, 6, deadline)
-        elif atype == 4:
-            recv_exact(sock, 18, deadline)
-        else:
-            length = recv_exact(sock, 1, deadline)[0]
-            recv_exact(sock, length + 2, deadline)
-        return sock
-    except BaseException:
-        sock.close()
-        raise
-
-
-class ProxyConnection(http.client.HTTPConnection):
-    """http(s) connection that may tunnel through a socks5 proxy."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        use_tls: bool,
-        proxy: tuple | None,
-        auth: tuple | None,
-        verify: bool,
-        deadline: float,
-    ) -> None:
-        super().__init__(host, port)
-        self.use_tls: bool = use_tls
-        self.proxy: tuple | None = proxy
-        self.auth: tuple | None = auth
-        self.verify: bool = verify
-        self.deadline: float = deadline
-        if use_tls:
-            self.default_port = 443  # keeps ':443' out of the host header
-
-    def connect(self) -> None:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise FetchError("timed out")
-        if self.proxy:
-            sock = socks5_connect(
-                self.proxy, self.host, self.port, self.deadline, self.auth
-            )
-        else:
-            sock = socket.create_connection(
-                (self.host, self.port), timeout=remaining
-            )
-        if self.use_tls:
-            try:
-                sock.settimeout(max(0.05, self.deadline - time.monotonic()))
-                sock = get_tls_context(self.verify).wrap_socket(
-                    sock, server_hostname=self.host
-                )
-            except BaseException:
-                sock.close()
-                raise
-        self.sock = sock
-
-
-def fetch(
-    url: str,
-    proxy: tuple | None,
-    auth: tuple | None,
-    timeout_s: float,
-    max_redirects: int,
-    verify_tls: bool,
-    max_bytes: int,
-    user_agent: str,
-) -> FetchResult:
-    """download a url (following redirects) within an overall timeout."""
-    started = time.monotonic()
-    deadline = started + timeout_s
-    current = url
-    for _hop in range(max_redirects + 1):
-        parts = urllib.parse.urlsplit(current)
-        scheme = parts.scheme.lower()
-        if scheme not in ("http", "https") or not parts.hostname:
-            raise FetchError(f"unsupported url: {current}")
-        use_tls = scheme == "https"
-        try:
-            port = parts.port or (443 if use_tls else 80)
-        except ValueError:
-            raise FetchError("bad port in url") from None
-        target = (parts.path or "/") + (
-            "?" + parts.query if parts.query else ""
-        )
-        connection = ProxyConnection(
-            parts.hostname, port, use_tls, proxy, auth, verify_tls, deadline
-        )
-        try:
-            connection.request(
-                "GET",
-                target,
-                headers={
-                    "User-Agent": user_agent,
-                    "Accept": "*/*",
-                    "Accept-Encoding": "identity",
-                    "Connection": "close",
-                },
-            )
-            # keep our own handle: http.client drops conn.sock on close
-            sock = connection.sock
-            sock.settimeout(max(0.05, deadline - time.monotonic()))
-            response = connection.getresponse()
-
-            # follow redirects ourselves so they can be counted
-            location = response.getheader("Location")
-            if response.status in (301, 302, 303, 307, 308) and location:
-                current = urllib.parse.urljoin(current, location)
-                continue
-
-            # read the body in chunks, honoring the overall deadline
-            chunks: list = []
-            total = 0
-            while not response.isclosed():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise FetchError("timed out")
-                try:
-                    sock.settimeout(remaining)
-                except OSError:
-                    pass  # http.client already closed it after the body
-                chunk = response.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise FetchError("response too large")
-                chunks.append(chunk)
-            return FetchResult(
-                response.status,
-                b"".join(chunks),
-                time.monotonic() - started,
-            )
-        except FetchError:
-            raise
-        except (OSError, http.client.HTTPException, ValueError) as error:
-            raise FetchError(f"{type(error).__name__}: {error}") from error
-        finally:
-            connection.close()
-    raise FetchError("too many redirects")
-
-
-def verify_response(item: CheckUrl, result: FetchResult) -> bool:
-    """apply the status_code / md5 rules of one check url."""
-    if item.status_code is None and item.md5 is None:
-        return 200 <= result.status <= 399
-    if item.status_code is not None and result.status != item.status_code:
-        return False
-    if item.md5 is not None:
-        if hashlib.md5(result.body).hexdigest() != item.md5:
-            return False
-    return True
-
-
-def check_direct_urls(urls: list, cfg: Settings) -> bool:
-    """check every URL directly, without starting Xray or using SOCKS."""
-    for item in urls:
-        try:
-            result = fetch(
-                item.url,
-                None,
-                None,
-                cfg.timeout_sec,
-                cfg.max_redirects,
-                cfg.verify_tls,
-                CHECK_MAX_BYTES,
-                cfg.user_agent,
-            )
-        except FetchError as error:
-            LOG.debug("direct check failed: %s", error)
-            return False
-        if not verify_response(item, result):
-            LOG.debug("direct check failed (verification): %s", item.url)
-            return False
-    return True
-
-
-# temporary xray processes and config checks
+# temporary Xray processes and config checks
 
 STOP: threading.Event = threading.Event()
 CANCEL_REFRESH: threading.Event = threading.Event()
@@ -2952,7 +380,7 @@ def aborted() -> bool:
 
 @contextlib.contextmanager
 def temporary_proxy(outbound: dict):
-    """run a throwaway xray for one outbound; yields its socks port."""
+    """run a throwaway Xray for one outbound; yields its SOCKS port."""
     process: XrayProcess | None = None
     error: str | None = "not started"
     for _attempt in range(2):
@@ -3013,7 +441,7 @@ def format_speed(speed: float) -> str:
 
 
 def speed_test_config(config: Config, cfg: Settings) -> bool:
-    """download every speed test url; return true when all succeed."""
+    """download every speed test URL; return true when all succeed."""
     try:
         outbound = outbound_from_link(config.share_link, cfg)
         speeds: list = []
@@ -3059,7 +487,7 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
 # persistent state (state.toml)
 
 def toml_text(value: Any) -> str:
-    """render a bool, number or string as a toml value."""
+    """render a bool, number or string as a TOML value."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
@@ -3131,7 +559,7 @@ def advance_config_window(
 
     completed = int(elapsed // interval_s)
     # the pending checks belong to the first elapsed window, which passed
-    # only if it had checks and none failed. later elapsed windows had no
+    # only if it had checks and none failed. later elapsed Windows had no
     # checks observed at all, so they count as failed.
     fresh = [config.window_checked and not config.window_failed]
     fresh.extend([False] * min(completed - 1, limit))
@@ -3147,7 +575,7 @@ def advance_config_window(
 def advance_all_check_windows(
     cfg: Settings, now_s: float | None = None
 ) -> bool:
-    """close elapsed refresh windows for all configs (hold STATE_LOCK)."""
+    """close elapsed refresh Windows for all configs (hold STATE_LOCK)."""
     now_s = stable_clock_s() if now_s is None else now_s
     changed = False
     for config in configs:
@@ -3177,7 +605,7 @@ def thaw_windows_locked() -> bool:
 def dump_state_locked() -> str:
     """serialize the persistent state (caller holds STATE_LOCK)."""
     lines = [
-        "# v2tired state, managed automatically",
+        f"# {APP_NAME} state, managed automatically",
         "version = 1",
         "auto_select = " + toml_text(auto_select),
         "active_key = " + toml_text(active_key or ""),
@@ -3256,7 +684,7 @@ def saver_loop() -> None:
 
 
 def migrate_state_routing_lists(data: dict) -> bool:
-    """move legacy routing lists from state.toml into [socks]."""
+    """move legacy routing lists from state.toml into [SOCKS]."""
     global settings
     if not any(name in data for name in ROUTING_LIST_NAMES):
         return False
@@ -3436,7 +864,7 @@ def load_state() -> None:
         flush_state(force=True)
 
 
-# the main xray process (serves the exposed socks proxy)
+# the main Xray process (serves the exposed SOCKS proxy)
 
 main_xray: XrayProcess | None = None
 # lock order: MAIN_XRAY_LOCK may be held while taking STATE_LOCK, never the
@@ -3444,7 +872,7 @@ main_xray: XrayProcess | None = None
 MAIN_XRAY_LOCK: threading.RLock = threading.RLock()
 crash_count: int = 0
 
-# key of the config that xray was last announced as serving (guarded by
+# key of the config that Xray was last announced as serving (guarded by
 # MAIN_XRAY_LOCK); restarts of the same config stay silent
 announced_key: str | None = None
 
@@ -3463,7 +891,7 @@ def main_xray_running() -> bool:
 
 
 def restart_main_xray(from_monitor: bool = False) -> bool:
-    """(re)start xray for the active config; false if it failed."""
+    """(re)start Xray for the active config; false if it failed."""
     global main_xray, crash_count, announced_key
     with MAIN_XRAY_LOCK:
         stop_main_xray()
@@ -3488,7 +916,7 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
             push_alert("error", f"active config is invalid: {error}")
             return False
         process = XrayProcess(
-            build_main_config(outbound, cfg, lists), "main", False
+            build_main_config(outbound, cfg, lists, LOG_LEVEL), "main", False
         )
         error_text = process.start(
             connect_host(cfg.socks_host), cfg.socks_port, 10.0, 0.6
@@ -3512,7 +940,7 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
 
 
 def monitor_loop() -> None:
-    """background thread: restart xray if it dies unexpectedly."""
+    """background thread: restart Xray if it dies unexpectedly."""
     global main_xray, crash_count
     while not STOP.wait(2.0):
         with MAIN_XRAY_LOCK:
@@ -3536,7 +964,7 @@ def monitor_loop() -> None:
 
 
 def activate_config(key: str) -> bool:
-    """make a config the active one; restart xray when it changed."""
+    """make a config the active one; restart Xray when it changed."""
     global active_key, active_name, active_link
     with STATE_LOCK:
         config = find_config(key)
@@ -3556,7 +984,7 @@ def activate_config(key: str) -> bool:
 
 
 def deactivate_config() -> None:
-    """clear the active config and stop xray."""
+    """clear the active config and stop Xray."""
     global active_key, active_name, active_link, announced_key
     with STATE_LOCK:
         active_key, active_name, active_link = None, "", ""
@@ -3684,15 +1112,24 @@ last_refresh_end: float | None = None  # stable_clock_s() value
 
 
 def cancel_refresh_for_network() -> bool:
-    """cancel the running refresh once when the device goes offline."""
-    global network_outage_reported
+    """cancel an offline refresh and preserve outage state."""
+    global network_outage_reported, refresh_network_cancelled
+    global windows_frozen_since_s, crisis_paused_since_s
     with STATE_LOCK:
-        if not refresh_running or network_outage_reported:
+        if (
+            not refresh_running or refresh_finalized
+            or network_outage_reported
+        ):
             return False
         network_outage_reported = True
-    LOG.warning(
-        "network is disconnected; cancelling the refresh"
-    )
+        refresh_network_cancelled = True
+        now_s = stable_clock_s()
+        if windows_frozen_since_s is None:
+            windows_frozen_since_s = now_s
+        if crisis_until_s is not None and crisis_paused_since_s is None:
+            crisis_paused_since_s = now_s
+        bump_rev()
+    LOG.warning("network is disconnected; cancelling the refresh as a crisis")
     push_alert("warning", "network disconnected; refresh cancelled")
     CANCEL_REFRESH.set()
     kill_temporary_processes()
@@ -3741,7 +1178,7 @@ def add_links(links: list, cfg: Settings | None = None) -> tuple:
 
 
 def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
-    """download a source; 'via' is a socks (host, port) or None."""
+    """download a source; 'via' is a SOCKS (host, port) or None."""
     result = fetch(
         url,
         via,
@@ -3787,7 +1224,7 @@ def load_source(
             return False
     else:
         # direct connection first, then through the active config
-        text: str | None = None  # type: ignore[no-redef]
+        text: str | None = None
         try:
             text = fetch_source_text(source.target, cfg, None)
         except FetchError as error:
@@ -3927,6 +1364,25 @@ def restore_config_window_state(config: Config, state: tuple) -> None:
     ) = state
 
 
+def restore_refresh_window_states_locked(
+    snapshot: list, previous_states: dict
+) -> None:
+    """roll back refresh-only window and failure updates (hold STATE_LOCK)."""
+    blocked = {item.key for item in blocked_configs}
+    for item in snapshot:
+        state = previous_states.get(id(item))
+        if state is None:
+            continue
+        restore_config_window_state(item, state)
+        if (
+            item not in configs
+            and item.key not in blocked
+            and find_config(item.key) is None
+        ):
+            configs.append(item)
+    bump_rev()
+
+
 def restore_if_crisis(
     snapshot: list, previous_states: dict
 ) -> bool:
@@ -3940,22 +1396,9 @@ def restore_if_crisis(
             f"window histories and failure counts, which stay frozen until a "
             f"refresh is not a crisis."
         )
-
-        # freeze now, so the saver loop cannot close windows meanwhile
         if windows_frozen_since_s is None:
             windows_frozen_since_s = stable_clock_s()
-        blocked = {item.key for item in blocked_configs}
-        for item in snapshot:
-            restore_config_window_state(item, previous_states[id(item)])
-
-            # failures may have removed it from the list, put it back
-            if (
-                item not in configs
-                and item.key not in blocked
-                and find_config(item.key) is None
-            ):
-                configs.append(item)
-        bump_rev()
+        restore_refresh_window_states_locked(snapshot, previous_states)
     LOG.warning(text)
     push_alert("info", text)
     return True
@@ -3969,7 +1412,7 @@ def run_checks(
     """check configs in parallel (pool size = max_concurrent_checks).
 
     when selected is omitted, max_checks_per_refresh may limit the sample.
-    returns (selected configs, whether the refresh became a crisis).
+    returns the sample, crisis status and pre-refresh window snapshots.
     """
     global refresh_phase, refresh_done, refresh_total
     with STATE_LOCK:
@@ -3992,7 +1435,7 @@ def run_checks(
     crisis = False
     if selected is None and snapshot and not aborted():
         crisis = restore_if_crisis(snapshot, previous_states)
-    return snapshot, crisis
+    return snapshot, crisis, previous_states
 
 
 def speed_task(config: Config, cfg: Settings) -> None:
@@ -4101,7 +1544,18 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
     """prune, sort and pick the active config."""
+    global refresh_network_cancelled, refresh_finalized
+    global network_outage_reported, windows_frozen_since_s
+    outage_alert = False
     with STATE_LOCK:
+        if network_is_disconnected():
+            refresh_network_cancelled = True
+            if not network_outage_reported:
+                network_outage_reported = True
+                outage_alert = True
+            if windows_frozen_since_s is None:
+                windows_frozen_since_s = stable_clock_s()
+        crisis = crisis or refresh_network_cancelled
         if not crisis and thaw_windows_locked():
             LOG.info("crisis is over, the window history resumes")
         advance_all_check_windows(cfg)
@@ -4115,7 +1569,15 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             (c for c in configs if c.checked and c.check_time < 999.0),
             None,
         )
+        refresh_finalized = True
         bump_rev()
+    if outage_alert:
+        LOG.warning(
+            "network is disconnected; cancelling the refresh as a crisis"
+        )
+        push_alert("warning", "network disconnected; refresh cancelled")
+        CANCEL_REFRESH.set()
+        kill_temporary_processes()
     switched = False
     if wanted and best is not None:
         try:
@@ -4147,7 +1609,13 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             else sum(1 for c in configs if c.check_time < 999.0)
         )
         total = len(configs)
-    LOG.info("refresh finished: %d configs, %d working", total, working)
+    if crisis:
+        LOG.warning(
+            "refresh ended as a crisis: %d configs, %d working",
+            total, working,
+        )
+    else:
+        LOG.info("refresh finished: %d configs, %d working", total, working)
 
 
 def run_refresh(recheck_triggered: bool = False) -> None:
@@ -4157,81 +1625,112 @@ def run_refresh(recheck_triggered: bool = False) -> None:
 
 
 def run_refresh_locked(recheck_triggered: bool = False) -> None:
-    """one full refresh: sources, checks, prune, select."""
+    """run a refresh while preserving its completed or crisis state.
+
+    a network-down cancellation is a crisis, not a successful refresh.
+    """
     global refresh_running, refresh_phase, refresh_done, refresh_total
-    global network_outage_reported
+    global network_outage_reported, refresh_network_cancelled
+    global refresh_finalized, windows_frozen_since_s
     CANCEL_REFRESH.clear()
     crisis_to_enter = False
     with STATE_LOCK:
         cfg = settings
         network_outage_reported = False
+        refresh_network_cancelled = False
+        refresh_finalized = False
         refresh_running = True
         refresh_phase = "reading sources"
         refresh_done = refresh_total = 0
         bump_rev()
-    if network_is_disconnected():
-        cancel_refresh_for_network()
-        with STATE_LOCK:
-            refresh_running = False
-            refresh_phase = ""
-            bump_rev()
-        if not STOP.is_set():
-            CANCEL_REFRESH.clear()
-        flush_state()
-        return
+
     watch_stop = threading.Event()
     threading.Thread(
         target=network_watch_loop, args=(watch_stop,), daemon=True
     ).start()
     LOG.info("refresh started")
+    snapshot: list = []
+    previous_states: dict = {}
     try:
-        # the local file is always included, then the listed sources
-        sources_read = [
-            load_source(
-                Source("file", LOCAL_CONFIGS_PATH), cfg, quiet=True
-            )
-        ]
-        for source in cfg.sources:
-            if aborted():
-                return
-            sources_read.append(load_source(source, cfg))
-        if aborted():
-            return
+        if network_is_disconnected():
+            cancel_refresh_for_network()
+
+        if not aborted():
+            sources_read = [
+                load_source(
+                    Source("file", LOCAL_CONFIGS_PATH), cfg, quiet=True
+                )
+            ]
+            for source in cfg.sources:
+                if aborted():
+                    break
+                sources_read.append(load_source(source, cfg))
+
+            if not aborted():
+                with STATE_LOCK:
+                    available = len(configs)
+                if not any(sources_read):
+                    if available:
+                        LOG.warning(
+                            "all refresh sources failed; continuing with %d "
+                            "existing configs",
+                            available,
+                        )
+                    else:
+                        LOG.warning(
+                            "all refresh sources failed and no configs are "
+                            "available"
+                        )
+
+                if not available:
+                    if network_is_disconnected():
+                        cancel_refresh_for_network()
+                    if not aborted():
+                        LOG.info(
+                            "no configs available; skipping checks and "
+                            "speed tests"
+                        )
+                        finish_refresh(cfg)
+                else:
+                    snapshot, crisis, previous_states = run_checks(cfg)
+                    if aborted():
+                        pass
+                    else:
+                        if not crisis:
+                            run_speed_tests(cfg, snapshot)
+                        if network_is_disconnected():
+                            cancel_refresh_for_network()
+                        if aborted():
+                            pass
+                        else:
+                            finish_refresh(cfg, crisis=crisis)
+                            crisis_to_enter = crisis and recheck_triggered
+
         with STATE_LOCK:
-            available = len(configs)
-        if not any(sources_read):
-            if available:
-                LOG.warning(
-                    "all refresh sources failed; continuing with %d "
-                    "existing configs",
-                    available,
-                )
-            else:
-                LOG.warning(
-                    "all refresh sources failed and no configs are available"
-                )
-        if not available:
-            LOG.info("no configs available; skipping checks and speed tests")
-            finish_refresh(cfg)
-            return
-        checked, crisis = run_checks(cfg)
-        if aborted():
-            return
-        if not crisis:
-            run_speed_tests(cfg, checked)
-            if aborted():
-                return
-        finish_refresh(cfg, crisis=crisis)
-        crisis_to_enter = crisis and recheck_triggered
+            network_cancelled = refresh_network_cancelled
+        if network_cancelled:
+            with STATE_LOCK:
+                if windows_frozen_since_s is None:
+                    windows_frozen_since_s = stable_clock_s()
+                if snapshot and previous_states:
+                    restore_refresh_window_states_locked(
+                        snapshot, previous_states
+                    )
+            crisis_to_enter = True
     finally:
         watch_stop.set()
         with STATE_LOCK:
+            network_cancelled = refresh_network_cancelled
             refresh_running = False
+            refresh_finalized = False
             refresh_phase = ""
             bump_rev()
         if not STOP.is_set():
             CANCEL_REFRESH.clear()
         flush_state()
+
+    if network_cancelled:
+        crisis_to_enter = True
     if crisis_to_enter:
         enter_crisis(cfg)
 
@@ -4266,7 +1765,7 @@ def cancel_refresh() -> bool:
         if not refresh_running:
             return False
         CANCEL_REFRESH.set()
-    # kill temporary xray processes so in-flight checks end right away
+    # kill temporary Xray processes so in-flight checks end right away
     kill_temporary_processes()
     return True
 
@@ -4277,13 +1776,22 @@ def clear_failing_configs() -> int:
 
 
 def expire_crisis_if_needed() -> bool:
-    """end crisis mode once its boot-time deadline has passed."""
-    global crisis_until_s
+    """end crisis mode after its deadline, excluding network outages."""
+    global crisis_until_s, crisis_paused_since_s
     now_s = stable_clock_s()
+    offline = network_is_disconnected()
     with STATE_LOCK:
-        expired = (
-            crisis_until_s is not None and now_s >= crisis_until_s
-        )
+        if crisis_until_s is None:
+            crisis_paused_since_s = None
+            return False
+        if offline:
+            if crisis_paused_since_s is None:
+                crisis_paused_since_s = now_s
+            return False
+        if crisis_paused_since_s is not None:
+            crisis_until_s += max(0.0, now_s - crisis_paused_since_s)
+            crisis_paused_since_s = None
+        expired = now_s >= crisis_until_s
         if expired:
             crisis_until_s = None
     if expired:
@@ -4292,14 +1800,14 @@ def expire_crisis_if_needed() -> bool:
 
 
 def enter_crisis(cfg: Settings) -> None:
-    """mark a recheck-triggered all-failing refresh as a crisis."""
-    global crisis_until_s
+    """start or extend crisis mode after an outage or all-failing refresh."""
+    global crisis_until_s, crisis_paused_since_s
+    now_s = stable_clock_s()
     timeout_min = cfg.crisis_timeout_min
     with STATE_LOCK:
-        crisis_until_s = stable_clock_s() + timeout_min * SEC_PER_MIN
-    LOG.warning(
-        "entering crisis mode for %g minutes", timeout_min
-    )
+        crisis_until_s = now_s + timeout_min * SEC_PER_MIN
+        crisis_paused_since_s = now_s if network_is_disconnected() else None
+    LOG.warning("entering crisis mode for %g minutes", timeout_min)
 
 
 def recheck_active() -> None:
@@ -4345,6 +1853,7 @@ def recheck_active() -> None:
                 was_in_crisis = crisis_until_s is not None
                 if was_in_crisis:
                     crisis_until_s = None
+                    crisis_paused_since_s = None
                 already_running = refresh_running
             if was_in_crisis:
                 LOG.info("crisis is over")
@@ -4469,7 +1978,7 @@ def recheck_loop() -> None:
         last_s = stable_clock_s()
 
 
-# a blocking wait is not interrupted by ctrl+c on windows, so the main
+# a blocking wait is not interrupted by ctrl+c on Windows, so the main
 # thread wakes up more often there to notice the signal quickly
 MAIN_WAIT_MAX_S: float = 0.5 if IS_WINDOWS else 5.0
 
@@ -4510,7 +2019,7 @@ def scheduler_loop() -> None:
         WAKE.clear()
 
 
-# control panel http server and api (step 5 and 8)
+# control panel HTTP server and API (step 5 and 8)
 
 README_PATH: str = os.path.join(SCRIPT_DIR, "README.md")
 # images that README.md refers to by a relative path are served from here
@@ -4524,7 +2033,7 @@ README_IMAGE_TYPES: dict = {
     ".avif": "image/avif",
     ".svg": "image/svg+xml",
 }
-SESSION_COOKIE: str = "v2tired_session"
+SESSION_COOKIE: str = f"{APP_NAME}_session"
 MAX_SESSIONS: int = 64
 sessions: dict = {}  # login token -> login time, oldest first
 SESSIONS_LOCK: threading.Lock = threading.Lock()
@@ -4532,7 +2041,7 @@ panel_server: http.server.ThreadingHTTPServer | None = None
 
 
 class ApiError(Exception):
-    """an error reported to the browser as json."""
+    """an error reported to the browser as JSON."""
 
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
@@ -4557,7 +2066,7 @@ def keys_from_body(body: dict) -> list:
 
 
 def socks_share_link(cfg: Settings) -> str:
-    """a share link of the exposed socks proxy, e.g. socks://h:p#v2tired."""
+    """a share link of the exposed SOCKS proxy, e.g. SOCKS://h:p#{APP_NAME}."""
     host = cfg.socks_host
     if host in ("0.0.0.0", "::", ""):
         host = guess_lan_ip()
@@ -4865,7 +2374,7 @@ def api_readme(_query: dict) -> dict:
         with open(README_PATH, encoding="utf-8", errors="replace") as handle:
             text = handle.read()
     except OSError:
-        raise ApiError("README.md not found next to v2tired.py", 404) from None
+        raise ApiError("README.md not found", 404) from None
     return {"name": os.path.basename(README_PATH), "text": text}
 
 
@@ -4892,7 +2401,7 @@ def make_panel_server(cfg: Settings) -> http.server.ThreadingHTTPServer:
 
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
-        # on windows SO_REUSEADDR would let a second instance bind the
+        # on Windows SO_REUSEADDR would let a second instance bind the
         # same port instead of failing, so it stays off there
         allow_reuse_address = not IS_WINDOWS
         address_family = (
@@ -4925,7 +2434,7 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
             if current_token and new.panel_password:
                 sessions[current_token] = time.monotonic()
 
-    # proxy settings changed: restart xray
+    # proxy settings changed: restart Xray
     proxy_changed = (
         new.socks_host, new.socks_port, new.socks_username,
         new.socks_password, new.direct_domains, new.direct_ips,
@@ -5259,17 +2768,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
         description=(
-            "keep a SOCKS proxy running through the best working V2Ray "
-            "config. v2tired gathers share links from files and URLs, "
-            "checks and scores them, switches configs when needed, and "
-            "provides a web control panel."
+            f"keep a SOCKS proxy running through the best working V2Ray "
+            f"config. {APP_NAME} gathers share links from files and URLs, "
+            f"checks and scores them, switches configs when needed, and "
+            f"provides a web control panel."
         ),
         epilog=(
-            "IMPORTANT NOTICE: if you want to route this device's traffic through v2tired, "
-            "make sure v2tired is excluded and not routed through itself! for "
-            "example, use direct connections for 'python', 'python3', 'py', "
-            "and 'xray' (with .exe on Windows). on Android, tell your VPN to "
-            "bypass the Termux app."
+            f"IMPORTANT NOTICE: if you want to route this device's traffic "
+            f"through {APP_NAME}, make sure it is excluded and not routed "
+            f"through itself! for example, use direct connections for "
+            f"the python, python3, py and xray processes (with .exe on "
+            f"Windows). on Android, tell your VPN to bypass the Termux app."
         ),
     )
     parser.add_argument(
@@ -5306,7 +2815,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--update-xray",
         action="store_true",
-        help="force download and install the latest Xray release before starting",
+        help=("force download and install the latest Xray release "
+              "before starting"),
     )
     return parser
 
@@ -5316,15 +2826,18 @@ def main(argv: list[str] | None = None) -> int:
     args = build_argument_parser().parse_args(argv)
     CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
     check_environment()  # step 0
-    settings = load_settings_file()  # step 3
+    settings = load_settings_file(CONFIG_PATH)  # step 3
     log_file = (
         None if args.log_file.lower() == "none"
         else os.path.abspath(os.path.expanduser(args.log_file))
     )
     setup_logging(args.log_level, log_file, args.log_lines)
-    ensure_xray(force=args.update_xray)  # step 1
-    ensure_ca_bundle()
-    ensure_fonts()
+    ensure_xray(force=args.update_xray, user_agent=settings.user_agent)
+    if ensure_ca_bundle(
+        settings.verify_tls, settings.user_agent
+    ):
+        clear_tls_contexts()
+    ensure_fonts(settings.user_agent)
     load_state()
     warn_about_exposure(settings)
 
@@ -5340,10 +2853,10 @@ def main(argv: list[str] | None = None) -> int:
         settings.panel_port,
     )
 
-    # background threads, signals, and the xray process of the saved config
+    # background threads, signals, and the Xray process of the saved config
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
-    if hasattr(signal, "SIGBREAK"):  # ctrl+break on windows
+    if hasattr(signal, "SIGBREAK"):  # ctrl+break on Windows
         signal.signal(signal.SIGBREAK, handle_signal)
     threading.Thread(target=saver_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
@@ -5369,14 +2882,20 @@ def main(argv: list[str] | None = None) -> int:
 # control panel favicon
 
 FAVICON_SVG: str = """<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64">
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  xmlns:xlink="http://www.w3.org/1999/xlink"
+  width="64" height="64" viewBox="0 0 64 64">
   <g id="Layer_1" data-name="Layer 1">
     <rect x="0" y="0" width="64" height="64" fill="#000000"/>
     <circle cx="32" cy="32" r="32" fill="#ffffff"/>
     <circle cx="18" cy="21" r="6" fill="#000000"/>
     <circle cx="46" cy="21" r="6" fill="#000000"/>
     <circle cx="32" cy="49" r="6" fill="#000000"/>
-    <polygon points="18,21 46,21 32,49" fill="none" stroke="#000000" stroke-width="3" stroke-miterlimit="10"/>
+    <polygon
+      points="18,21 46,21 32,49"
+      fill="none" stroke="#000000" stroke-width="3"
+      stroke-miterlimit="10"/>
   </g>
 </svg>"""
 
