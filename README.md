@@ -479,7 +479,8 @@ survives a restart.
 
 - Sorting: at the end of a refresh configs are sorted by score, highest first.
   Ties are broken by the latest average response time, lowest first. The panel
-  table can also be sorted by name, average check time or speed. When sorting
+  table can also be sorted by name, average check time, speed or
+  credibility. When sorting
   by speed, measured speeds come first, then `N/A` (never tested), then
   `failed`.
 - Choosing the active config: after a refresh, the first config in that order
@@ -493,7 +494,9 @@ survives a restart.
 
 Log in with the panel password, then:
 
-- The home page lists configs with name, score, check time and speed. Search
+- The home page lists configs with name, score, check time, speed and
+  credibility. Credibility is the score bonus as a percentage (a bonus of
+  0.79 shows as `79%`), and `N/A` when `n_recorded_windows` is `0`. Search
   by name or share link (see "Search" below). 100 rows are shown first and
   "show more" adds 200 each time. Each row can be activated, pinned to the
   top, removed, blocked (removed and never added again), copied, checked or

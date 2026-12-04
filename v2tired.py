@@ -269,9 +269,24 @@ class Config:
     protocol: str = ""
     address: str = ""  # server as host:port, IPv6 as [host]:port
 
+    def bonus(self) -> float:
+        """the share of recorded windows that were fully successful.
+
+        a window is successful when the config had at least one check in
+        it and all of its checks passed. the count is divided by
+        n_recorded_windows, so a young config with fewer completed windows
+        earns only a partial bonus. 0 when n_recorded_windows is 0.
+        """
+        count = settings.n_recorded_windows
+        if count <= 0:
+            return 0.0
+
+        # only the latest n_recorded_windows windows are counted
+        passed = sum(1 for ok in self.recent_checks[-count:] if ok)
+        return passed / count
+
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
-        cfg = settings
         check_score = 0.0
         if self.checked and self.check_time < 999.0:
             check_score = 1.0 / (self.check_time + 1.0)
@@ -281,13 +296,7 @@ class Config:
             speed_mib = self.speed / 1048576.0
             speed_score = speed_mib / (speed_mib + 2.0)
 
-        bonus = 0.0
-        count = cfg.n_recorded_windows
-        if count > 0:
-            passed = sum(self.recent_checks[-count:])
-            bonus = passed / count
-
-        return check_score + speed_score + bonus
+        return check_score + speed_score + self.bonus()
 
 
 @dataclass
@@ -2131,6 +2140,10 @@ def api_configs(_query: dict) -> dict:
                 "name": item.name,
                 "share_link": item.share_link,
                 "score": round(item.score(), 4),
+                "bonus": (
+                    round(item.bonus(), 4)
+                    if settings.n_recorded_windows > 0 else None
+                ),
                 "check_time": round(item.check_time, 3),
                 "speed": round(item.speed, 1),
                 "speed_test_passed": item.speed_test_passed,

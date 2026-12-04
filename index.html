@@ -173,7 +173,8 @@
     col.w-name { width: auto; }
     col.w-select { width: 42px; }
     col.w-score { width: 84px; } col.w-time { width: 104px; }
-    col.w-speed { width: 112px; } col.w-act { width: 282px; }
+    col.w-speed { width: 112px; } col.w-cred { width: 124px; }
+    col.w-act { width: 282px; }
     col.w-lact { width: 170px; }
     .narrow-only { display: none; }
     .acts { display: inline-flex; gap: 8px; justify-content: flex-end; }
@@ -383,9 +384,10 @@
       col.w-act { width: 56px; } col.w-score { width: 70px; }
       col.w-lact { width: 56px; } .narrow-only { display: inline-flex; }
       col.w-time { width: 90px; } col.w-speed { width: 96px; }
+      col.w-cred { width: 108px; }
       td, th { padding: 8px; }
-      table.main-table { min-width: 462px; }
-      table.main-table.selecting { min-width: 504px; }
+      table.main-table { min-width: 570px; }
+      table.main-table.selecting { min-width: 612px; }
     }
     @media (max-width: 560px) {
       .wide-only { display: none !important; }
@@ -1088,6 +1090,14 @@ function fmt_time(config) {
     return Math.round(config.check_time * 1000) + " ms";
 }
 
+// the score bonus as a percentage, "N/A" when the bonus is disabled
+function fmt_credibility(config) {
+    if (config.bonus === null || config.bonus === undefined) {
+        return "N/A";
+    }
+    return Math.round(config.bonus * 100) + "%";
+}
+
 function speed_status(config) {
     const check_failed = config.checked && config.check_time >= 999;
     const speed_failed = config.speed_test_attempted &&
@@ -1126,6 +1136,10 @@ function sort_value(config) {
             return config.speed;
         }
         return state === "na" ? 0 : -1;
+    }
+    if (S.sort_key === "cred") {
+        return config.bonus === null || config.bonus === undefined ?
+            -1 : config.bonus;
     }
     if (S.sort_key === "name") {
         return config.name.toLowerCase();
@@ -1336,6 +1350,7 @@ function row_html(config) {
     const time = fmt_time(config);
     const speed = fmt_speed(config);
     const speed_state = speed_status(config);
+    const credibility = fmt_credibility(config);
     const classes = [
         active ? "active" : "",
         selected ? "selected" : ""
@@ -1354,6 +1369,8 @@ function row_html(config) {
         '<span>' + time + "</span></td>" +
         '<td class="num' + (speed_state === "na" ? " muted" : "") + '">' +
         '<span>' + speed + "</span></td>" +
+        '<td class="num' + (credibility === "N/A" ? " muted" : "") + '">' +
+        "<span>" + credibility + "</span></td>" +
         '<td class="act-col"><div class="act-cell"><div class="acts">' +
         btn("copy", "copy", "copy share link") +
         btn("activate", active ? "toggle_on" : "toggle_off",
@@ -1393,11 +1410,12 @@ function render_table() {
             (S.selecting ? '<col class="w-select">' : "") +
             '<col class="w-name"><col class="w-score">' +
             '<col class="w-time"><col class="w-speed">' +
-            '<col class="w-act"></colgroup>' +
+            '<col class="w-cred"><col class="w-act"></colgroup>' +
             "<thead><tr>" +
             (S.selecting ? select_head_html(SCOPES.main, rows) : "") +
             head_html("name", "name") + head_html("score", "score") +
             head_html("time", "check time") + head_html("speed", "speed") +
+            head_html("cred", "credibility") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
             shown.map(row_html).join("") + "</tbody></table></div>";
         if (rows.length > shown.length) {
@@ -1750,6 +1768,12 @@ async function make_local(mode) {
     if (data) {
         toast(data.added + " of " + data.total +
             " configs added to local configs");
+
+        // the local configs table of the settings page (if it is open)
+        // must show the new entries without a manual page refresh
+        if (S.view === "settings") {
+            await load_local();
+        }
     }
 }
 

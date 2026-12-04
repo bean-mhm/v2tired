@@ -81,6 +81,23 @@ ROUTING_LIST_NAMES: tuple = (
     "blocked_ips",
 )
 
+# defaults shared by the default config.toml text below and by
+# OPTIONAL_KEYS (used when a key is missing from config.toml). each value
+# is defined only here, so the two can never drift apart.
+DEFAULT_SOURCE_TIMEOUT_SEC: float = 60.0
+DEFAULT_SOCKS_USERNAME: str = ""
+DEFAULT_SOCKS_PASSWORD: str = ""
+DEFAULT_BLOCKED_DOMAINS: list = []
+DEFAULT_BLOCKED_IPS: list = []
+DEFAULT_RECHECK_INTERVAL_MIN: int = 1
+DEFAULT_CRISIS_TIMEOUT_MIN: int = 15
+DEFAULT_CRISIS_CHECK_URL: str = "https://www.google.com/generate_204"
+DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
+DEFAULT_MAX_CHECKS_PER_REFRESH: int = 300
+DEFAULT_N_RECORDED_WINDOWS: int = 24
+DEFAULT_MAX_CONSECUTIVE_FAILS: int = 2
+DEFAULT_TOP_CONFIGS_TO_SPEED_TEST: int = 0
+
 
 DEFAULT_CONFIG_TEXT: str = "\n".join(
     [
@@ -88,7 +105,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         'user_agent = "%s"' % DEFAULT_USER_AGENT,
         "verify_tls = true",
         "timeout_sec = 10.0",
-        "source_timeout_sec = 60.0",
+        f"source_timeout_sec = {DEFAULT_SOURCE_TIMEOUT_SEC}",
         "max_redirects = 10",
         "",
         "[control_panel]",
@@ -98,8 +115,9 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "[socks]",
         'listen_addr = "127.0.0.1:10505"  # 127.0.0.1: only this device, ',
         "                                 # 0.0.0.0: everything on LAN",
-        'username = ""  # optional authentication for the exposed proxy',
-        'password = ""',
+        f'username = "{DEFAULT_SOCKS_USERNAME}"  '
+        "# optional authentication for the exposed proxy",
+        f'password = "{DEFAULT_SOCKS_PASSWORD}"',
         "# a leading period (.example.com) matches the domain and all of its",
         "# subdomains. without it only the exact domain matches.",
         "direct_domains = [",
@@ -111,20 +129,21 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         *[f'  {json.dumps(item, ensure_ascii=False)},'
           for item in DEFAULT_DIRECT_IPS],
         "]",
-        "blocked_domains = []",
-        "blocked_ips = []",
+        f"blocked_domains = {json.dumps(DEFAULT_BLOCKED_DOMAINS)}",
+        f"blocked_ips = {json.dumps(DEFAULT_BLOCKED_IPS)}",
         "",
         "[configs]",
         "refresh_interval_min = 60",
-        "recheck_interval_min = 1  # 0 disables rechecks",
-        "crisis_timeout_min = 15",
+        f"recheck_interval_min = {DEFAULT_RECHECK_INTERVAL_MIN}"
+        "  # 0 disables rechecks",
+        f"crisis_timeout_min = {DEFAULT_CRISIS_TIMEOUT_MIN}",
         "crisis_check_urls = [",
-        '  { url = "https://www.google.com/generate_204", '
-        "status_code = 204 },",
+        f'  {{ url = "{DEFAULT_CRISIS_CHECK_URL}", '
+        f"status_code = {DEFAULT_CRISIS_CHECK_STATUS_CODE} }},",
         "]",
-        "max_checks_per_refresh = 300",
-        "n_recorded_windows = 24",
-        "max_consecutive_fails = 2",
+        f"max_checks_per_refresh = {DEFAULT_MAX_CHECKS_PER_REFRESH}",
+        f"n_recorded_windows = {DEFAULT_N_RECORDED_WINDOWS}",
+        f"max_consecutive_fails = {DEFAULT_MAX_CONSECUTIVE_FAILS}",
         "check_urls = [",
         '  { url = "https://www.youtube.com/generate_204", '
         "status_code = 204 },",
@@ -132,7 +151,8 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "speed_test_urls = [",
         '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
         "]",
-        "top_configs_to_speed_test_after_refresh = 0",
+        "top_configs_to_speed_test_after_refresh = "
+        f"{DEFAULT_TOP_CONFIGS_TO_SPEED_TEST}",
         "max_concurrent_checks = 8",
         "sources = [",
         '  # { type = "file", path = "./configs.txt" },  '
@@ -282,30 +302,32 @@ KNOWN_KEYS: dict = {
 OPTIONAL_KEYS: dict = {
     "general": {
         "user_agent": DEFAULT_USER_AGENT,
-        "source_timeout_sec": 60.0,
+        "source_timeout_sec": DEFAULT_SOURCE_TIMEOUT_SEC,
     },
     "control_panel": {"password": ""},
     "socks": {
-        "username": "",
-        "password": "",
+        "username": DEFAULT_SOCKS_USERNAME,
+        "password": DEFAULT_SOCKS_PASSWORD,
         "direct_domains": DEFAULT_DIRECT_DOMAINS,
         "direct_ips": DEFAULT_DIRECT_IPS,
-        "blocked_domains": [],
-        "blocked_ips": [],
+        "blocked_domains": DEFAULT_BLOCKED_DOMAINS,
+        "blocked_ips": DEFAULT_BLOCKED_IPS,
     },
     "configs": {
-        "recheck_interval_min": 1,
-        "crisis_timeout_min": 15,
+        "recheck_interval_min": DEFAULT_RECHECK_INTERVAL_MIN,
+        "crisis_timeout_min": DEFAULT_CRISIS_TIMEOUT_MIN,
         "crisis_check_urls": [
             {
-                "url": "https://www.google.com/generate_204",
-                "status_code": 204,
+                "url": DEFAULT_CRISIS_CHECK_URL,
+                "status_code": DEFAULT_CRISIS_CHECK_STATUS_CODE,
             },
         ],
-        "max_checks_per_refresh": 300,
-        "n_recorded_windows": 24,
-        "max_consecutive_fails": 2,
-        "top_configs_to_speed_test_after_refresh": 0,
+        "max_checks_per_refresh": DEFAULT_MAX_CHECKS_PER_REFRESH,
+        "n_recorded_windows": DEFAULT_N_RECORDED_WINDOWS,
+        "max_consecutive_fails": DEFAULT_MAX_CONSECUTIVE_FAILS,
+        "top_configs_to_speed_test_after_refresh": (
+            DEFAULT_TOP_CONFIGS_TO_SPEED_TEST
+        ),
     },
     "xray": {
         "mux_concurrency": 0,
