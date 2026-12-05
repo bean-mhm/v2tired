@@ -248,7 +248,7 @@ def setup_logging(
 
 
 
-# config model and global state (step 6)
+# config model and global state
 
 @dataclass(eq=False)
 class Config:
@@ -1121,7 +1121,7 @@ def activate_local(key: str) -> bool:
     raise KeyError(key)
 
 
-# refresh (step 7)
+# refresh
 
 REFRESH_LOCK: threading.Lock = threading.Lock()
 refresh_requested: bool = True
@@ -2041,7 +2041,7 @@ def scheduler_loop() -> None:
         WAKE.clear()
 
 
-# control panel HTTP server and API (step 5 and 8)
+# control panel HTTP server and API
 
 README_PATH: str = os.path.join(SCRIPT_DIR, "README.md")
 # images that README.md refers to by a relative path are served from here
@@ -2860,8 +2860,8 @@ def main(argv: list[str] | None = None) -> int:
         None if args.log_file.lower() == "none"
         else os.path.abspath(os.path.expanduser(args.log_file))
     )
-    check_environment()  # step 0
-    settings = load_settings_file(CONFIG_PATH)  # step 3
+    check_environment()
+    settings = load_settings_file(CONFIG_PATH)
     setup_logging(args.log_level, log_file, args.log_lines)
     ensure_xray(force=args.update_xray, user_agent=settings.user_agent)
     if ensure_ca_bundle(
@@ -2872,7 +2872,7 @@ def main(argv: list[str] | None = None) -> int:
     load_state()
     warn_about_exposure(settings)
 
-    # control panel (step 5)
+    # control panel
     try:
         panel_server = make_panel_server(settings)
     except OSError as error:
@@ -2894,7 +2894,7 @@ def main(argv: list[str] | None = None) -> int:
     threading.Thread(target=recheck_loop, daemon=True).start()
     restart_main_xray()
 
-    # step 2: run until stopped
+    # run until stopped
     try:
         scheduler_loop()
     except KeyboardInterrupt:

@@ -249,7 +249,7 @@ def attach_to_windows_job(pid: int) -> None:
         LOG.debug("could not add xray (pid %d) to the job object", pid)
 
 
-# step 0: environment detection and dependency checks
+# environment detection and dependency checks
 
 def is_termux() -> bool:
     """true when running inside Termux on Android."""
@@ -468,7 +468,7 @@ def check_environment() -> None:
         sys.exit(1)
 
 
-# step 1: Xray binary
+# Xray binary
 
 def xray_asset_name() -> str:
     """return the release asset name for this CPU, or '' if unknown."""

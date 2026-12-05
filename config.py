@@ -24,7 +24,7 @@ def toml_loads(text: str) -> dict:
     return tomllib.loads(text)
 
 
-# step 3: config.toml
+# config.toml
 
 ADOBE_URL: str = (
     "https://blog.adobe.com/en/publish/2026/11/10/"
