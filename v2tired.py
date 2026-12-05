@@ -42,6 +42,8 @@ from utils import (
     IS_WINDOWS,
     FONT_FILES,
     FONTS_DIR,
+    LOCAL_CONFIGS_PATH,
+    LOG_PATH,
     SCRIPT_DIR,
     SEC_PER_MIN,
     SOURCE_MAX_BYTES,
@@ -141,6 +143,11 @@ class FileLineHandler(logging.Handler):
         self.batch: int = max(1, max_lines // 10)
         self.stream: Any = None
         self.count: int = 0
+        os.makedirs(
+            os.path.dirname(os.path.abspath(self.path)),
+            mode=0o700,
+            exist_ok=True,
+        )
         self._trim(self.max_lines)
         atexit.register(self.close)
 
@@ -737,7 +744,9 @@ def migrate_state_routing_lists(data: dict) -> bool:
             additions.extend(["]", ""])
         lines[section_end:section_end] = additions
         updated = "\n".join(lines).rstrip() + "\n"
-        new_settings = parse_settings_text(updated)
+        new_settings = parse_settings_text(
+            updated, os.path.dirname(CONFIG_PATH)
+        )
         write_text_atomic(CONFIG_PATH, updated)
         settings = new_settings
         LOG.info("migrated routing rules from state.toml to config.toml")
@@ -1028,7 +1037,6 @@ def remove_config(key: str, block: bool) -> bool:
 
 # local configs (local-configs.txt, always part of every refresh)
 
-LOCAL_CONFIGS_PATH: str = os.path.join(SCRIPT_DIR, "local-configs.txt")
 LOCAL_LOCK: threading.RLock = threading.RLock()
 
 
@@ -2485,7 +2493,7 @@ def api_settings_config(body: dict, token: str) -> dict:
     """validate and apply a new config.toml text."""
     text = str(body.get("text", ""))
     try:
-        new = parse_settings_text(text)
+        new = parse_settings_text(text, os.path.dirname(CONFIG_PATH))
     except ConfigError as error:
         raise ApiError(str(error)) from error
     new_server = None
@@ -2804,7 +2812,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--config",
         metavar="FILE",
         default=CONFIG_PATH,
-        help="use FILE instead of the default config.toml",
+        help=(
+            "use FILE instead of the default var/config.toml "
+            "(relative to the current directory)"
+        ),
     )
     parser.add_argument(
         "-l",
@@ -2818,9 +2829,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "-L",
         "--log-file",
         metavar="FILE",
-        default="./log.txt",
-        help=("write logs to FILE, or use none to disable file logging "
-              "(default: ./log.txt)"),
+        default=LOG_PATH,
+        help=(
+            "write logs to FILE, or use none to disable file logging "
+            "(default: var/log.txt next to the script)"
+        ),
     )
     parser.add_argument(
         "-m",
@@ -2843,12 +2856,12 @@ def main(argv: list[str] | None = None) -> int:
     global settings, panel_server, CONFIG_PATH
     args = build_argument_parser().parse_args(argv)
     CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
-    check_environment()  # step 0
-    settings = load_settings_file(CONFIG_PATH)  # step 3
     log_file = (
         None if args.log_file.lower() == "none"
         else os.path.abspath(os.path.expanduser(args.log_file))
     )
+    check_environment()  # step 0
+    settings = load_settings_file(CONFIG_PATH)  # step 3
     setup_logging(args.log_level, log_file, args.log_lines)
     ensure_xray(force=args.update_xray, user_agent=settings.user_agent)
     if ensure_ca_bundle(

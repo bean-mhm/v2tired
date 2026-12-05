@@ -43,17 +43,21 @@ with `winget install Python.Python.3.13`):
 py v2tired.py
 ```
 
-On the first run a default `config.toml` is created next to the script. Then
-open the control panel at `http://127.0.0.1:7344/` (default password: `admin`)
-and point your applications at the SOCKS proxy `127.0.0.1:10505`.
+On the first run a default `var/config.toml` is created inside a `var/`
+directory next to the script. The same directory stores `state.toml`,
+`local-configs.txt`, and the default `log.txt`. Then open the control panel at
+`http://127.0.0.1:7344/` (default password: `admin`) and point your
+applications at the SOCKS proxy `127.0.0.1:10505`.
 
 Command line options:
 
-- `-c FILE`, `--config FILE`: use FILE instead of the default `config.toml`.
+- `-c FILE`, `--config FILE`: use FILE instead of the default
+  `var/config.toml` (relative to the current working directory when supplied).
 - `-l LEVEL`, `--log-level LEVEL`: log verbosity, one of `error`, `warn`,
   `info`, `debug`. Default: `info`.
 - `-L FILE`, `--log-file FILE`: also write the logs to FILE. Default:
-  `./log.txt`. Use `none` (in any letter case) to disable file logging.
+  `var/log.txt` next to the script. A supplied path takes priority. Use `none`
+  (in any letter case) to disable file logging.
 - `-m N`, `--log-lines N`: keep at most N lines in the log file, the oldest
   lines are dropped. Default: `2048`.
 - `--update-xray`: force download and install the latest Xray release before
@@ -68,14 +72,20 @@ Files required next to the script:
 - `proxy.py`: Xray process management and SOCKS/HTTP transport.
 - `index.html`: the control panel page.
 
-Optional files next to the script:
+The `var/` directory is created automatically next to the script. It holds:
 
-- `config.toml`: your settings (described below).
-- `state.toml`: V2Ray configs, scores, window history, blocked configs and the
-  active config. Managed automatically, saved a few seconds after every change.
-- `local-configs.txt`: your own list of share links, one per line. It is read
-  on every refresh.
-- `geosite-ir.txt`: optional routing list used by the default config. It can
+- `var/config.toml`: your settings (described below). `--config FILE` can put
+  this file at a different path.
+- `var/state.toml`: V2Ray configs, scores, window history, blocked configs and
+  the active config. Managed automatically, saved a few seconds after every
+  change. This path is fixed under `var/`.
+- `var/local-configs.txt`: your own list of share links, one per line. It is
+  read on every refresh and is always kept under `var/`.
+- `var/log.txt`: the default log file. `--log-file FILE` can put it at a
+  different path, or `--log-file none` disables file logging.
+- `var/geosite-ir.txt`: optional routing list used by the default config.
+  Relative paths in config files are resolved from that config file's directory,
+  so this file is beside the default `var/config.toml`. It can
   contain domains, subdomains, IPv4 addresses/CIDRs and IPv6 addresses/CIDRs.
 - `xray-bin/`, `fonts/`: downloaded Xray release (`xray` or `xray.exe`) and
   panel fonts.
@@ -225,7 +235,7 @@ Keys marked "required" must be present. All others have the default shown.
   works. Default: `[]`.
 - `direct_geosites`: paths to files whose entries bypass the proxy. Each item
   is an absolute path or a path relative to the directory containing the
-  script. The special item `"[local]"` adds common local-network ranges and
+  config file. The special item `"[local]"` adds common local-network ranges and
   `localhost` without needing a file. Default:
   `["[local]", "./geosite-ir.txt"]`.
 - `blocked_domains`, `blocked_ips`: same formats as their `direct_` versions,
@@ -255,8 +265,10 @@ google.com
 The built-in `[local]` list includes `localhost` and its subdomains, the
 `.local` and `.home.arpa` local-name suffixes, loopback, private IPv4,
 link-local, IPv4 shared-address (CGNAT), IPv4/IPv6 multicast, IPv6 unique-local,
-and unspecified addresses. A missing or unreadable geosite file is logged and
-skipped; invalid individual lines are logged and ignored.
+and unspecified addresses. IPv4-mapped IPv6 ranges are not included because
+Xray interprets them as IPv4 while parsing CIDR prefixes. A missing or
+unreadable geosite file is logged and skipped; invalid individual lines are
+logged and ignored.
 
 ### [configs]
 
@@ -305,9 +317,9 @@ skipped; invalid individual lines are logged and ignored.
 - `max_concurrent_checks` (required): size of the parallel check pool.
   Default file: `8`.
 - `sources` (required): list of `{ type = "file", path = "..." }` or
-  `{ type = "url", url = "..." }`. In paths, a relative path is relative to the
-  script's directory. On Windows, write paths with forward slashes
-  (`"C:/configs/list.txt"`) or as single-quoted TOML strings
+  `{ type = "url", url = "..." }`. A relative file path is relative to the
+  directory containing the config file. On Windows, write paths with
+  forward slashes (`"C:/configs/list.txt"`) or as single-quoted TOML strings
   (`'C:\configs\list.txt'`), because backslashes are escapes in `"..."`.
   `local-configs.txt` is always included on top of this list.
 

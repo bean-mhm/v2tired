@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from utils import (
-    APP_NAME, CONFIG_PATH, DEFAULT_USER_AGENT, SCRIPT_DIR, replace_file,
+    APP_NAME, CONFIG_PATH, DEFAULT_USER_AGENT, replace_file,
 )
 
 def toml_loads(text: str) -> dict:
@@ -129,7 +129,7 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "max_concurrent_checks = 8",
         "sources = [",
         '  # { type = "file", path = "./configs.txt" },  '
-        "# `.` is the script's parent directory",
+        "# relative paths are based on this config file's directory",
         '  { type = "url", url = "%s" }' % SOURCE_URL,
         "]",
         "",
@@ -443,8 +443,10 @@ def read_string_list(table: dict, key: str) -> list:
     return list(value)
 
 
-def read_geosite_paths(table: dict, key: str) -> list:
-    """read geosite paths, resolving relative paths beside the script."""
+def read_geosite_paths(
+    table: dict, key: str, config_dir: str
+) -> list:
+    """read geosite paths relative to the config file directory."""
     value = read_value(table, "socks", key, "list")
     if not all(isinstance(item, str) for item in value):
         raise ConfigError(f"[socks] '{key}' must contain only strings")
@@ -454,7 +456,8 @@ def read_geosite_paths(table: dict, key: str) -> list:
         if not path:
             raise ConfigError(f"[socks] '{key}' must not contain empty paths")
         paths.append(
-            "[local]" if path == "[local]" else resolve_script_path(path)
+            "[local]" if path == "[local]"
+            else resolve_config_path(path, config_dir)
         )
     return list(dict.fromkeys(paths))
 
@@ -476,11 +479,11 @@ def parse_listen_addr(text: str, where: str) -> tuple:
     return host, port
 
 
-def resolve_script_path(path: str) -> str:
-    """resolve a path from config.toml; '.' is the script's directory."""
+def resolve_config_path(path: str, config_dir: str) -> str:
+    """resolve a config path relative to its containing directory."""
     path = os.path.expanduser(path)
     if not os.path.isabs(path):
-        path = os.path.join(SCRIPT_DIR, path)
+        path = os.path.join(config_dir, path)
     return os.path.normpath(path)
 
 
@@ -644,8 +647,14 @@ def parse_add_filter(configs: dict, attribute: str) -> AddFilter:
     return AddFilter(**rules)
 
 
-def parse_settings_text(text: str) -> Settings:
-    """parse and validate config.toml text, raising ConfigError."""
+def parse_settings_text(
+    text: str, config_dir: str | None = None
+) -> Settings:
+    """parse and validate config text, resolving paths beside the file."""
+    if config_dir is None:
+        config_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
+    else:
+        config_dir = os.path.abspath(os.path.expanduser(config_dir))
     try:
         data = toml_loads(text)
     except ValueError as error:
@@ -710,10 +719,14 @@ def parse_settings_text(text: str) -> Settings:
     password = read_value(socks, "socks", "password", "str")
     direct_domains = read_string_list(socks, "direct_domains")
     direct_ips = read_string_list(socks, "direct_ips")
-    direct_geosites = read_geosite_paths(socks, "direct_geosites")
+    direct_geosites = read_geosite_paths(
+        socks, "direct_geosites", config_dir
+    )
     blocked_domains = read_string_list(socks, "blocked_domains")
     blocked_ips = read_string_list(socks, "blocked_ips")
-    blocked_geosites = read_geosite_paths(socks, "blocked_geosites")
+    blocked_geosites = read_geosite_paths(
+        socks, "blocked_geosites", config_dir
+    )
     if bool(username) != bool(password):
         raise ConfigError(
             "[socks] 'username' and 'password' must both be set or empty"
@@ -796,7 +809,9 @@ def parse_settings_text(text: str) -> Settings:
             raise ConfigError(f"{where} must be a table")
         kind = item.get("type")
         if kind == "file" and isinstance(item.get("path"), str):
-            sources.append(Source("file", resolve_script_path(item["path"])))
+            sources.append(Source(
+                "file", resolve_config_path(item["path"], config_dir)
+            ))
         elif kind == "url" and isinstance(item.get("url"), str):
             if not re.match(r"^https?://[^/\s]+", item["url"]):
                 raise ConfigError(f"{where} has an invalid url")
@@ -852,6 +867,8 @@ def write_text_atomic(path: str, text: str) -> None:
     the file is private (0600) from the first byte, because config.toml,
     state.toml and local-configs.txt hold passwords and share links.
     """
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent_dir, mode=0o700, exist_ok=True)
     temp_path = path + ".part"
     with FILE_WRITE_LOCK:  # writers must not share the temp file
         fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -866,12 +883,15 @@ def write_text_atomic(path: str, text: str) -> None:
 def load_settings_file(path: str | None = None) -> Settings:
     """read config.toml (creating the default on first run) or exit."""
     path = CONFIG_PATH if path is None else path
+    path = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(path):
         write_text_atomic(path, DEFAULT_CONFIG_TEXT)
         print(f"{APP_NAME}: created default {path}")
     try:
         with open(path, encoding="utf-8") as handle:
-            return parse_settings_text(handle.read())
+            return parse_settings_text(
+                handle.read(), os.path.dirname(path)
+            )
     except (ConfigError, OSError, UnicodeDecodeError) as error:
         print(f"{APP_NAME}: invalid {path}: {error}")
         sys.exit(1)
