@@ -255,9 +255,8 @@ google.com
 The built-in `[local]` list includes `localhost` and its subdomains, the
 `.local` and `.home.arpa` local-name suffixes, loopback, private IPv4,
 link-local, IPv4 shared-address (CGNAT), IPv4/IPv6 multicast, IPv6 unique-local,
-IPv4-mapped IPv6 and unspecified addresses. A missing or unreadable
-geosite file is logged and skipped; invalid individual lines are logged and
-ignored.
+and unspecified addresses. A missing or unreadable geosite file is logged and
+skipped; invalid individual lines are logged and ignored.
 
 ### [configs]
 
