@@ -38,22 +38,6 @@ SOURCE_URL: str = (
 
 DEFAULT_DIRECT_DOMAINS: list = [
     "localhost",
-    "google.com",
-    ".ir",
-    ".digikala.com",
-    ".eitaa.com",
-    ".wikishia.net",
-    ".utwente.nl",
-    ".par30games.net",
-    ".digikala.com",
-    ".gaplication.com",
-    ".snapp.taxi",
-    ".eitaa.com",
-    ".bale.ai",
-    ".thecaferobot.com",
-    ".parsimap.com",
-    ".cafearz.com",
-    ".torob.com",
 ]
 DEFAULT_DIRECT_IPS: list = [
     "10.0.0.0/8",
@@ -64,15 +48,6 @@ DEFAULT_DIRECT_IPS: list = [
     "[::1]",
     "[fc00::]/7",
     "[fe80::]/10",
-    "185.166.104.30",
-    "2.189.68.106",
-    "185.166.104.6",
-    "2.188.186.84",
-    "2.189.58.63",
-    "198.18.0.2",
-    "2.188.186.88",
-    "198.18.0.2",
-    "185.38.109.201",
 ]
 ROUTING_LIST_NAMES: tuple = (
     "direct_domains",
@@ -173,6 +148,7 @@ class CheckUrl:
     url: str
     status_code: int | None = None
     md5: str | None = None
+    response_text: str | None = None
 
 
 @dataclass
@@ -475,13 +451,15 @@ def resolve_script_path(path: str) -> str:
 
 
 def parse_check_url(item: dict, where: str) -> CheckUrl:
-    """parse one { URL, status_code?, MD5? } table."""
+    """parse one { url, status_code?, md5?, response_text? } table."""
     if not isinstance(item.get("url"), str):
         raise ConfigError(f"{where} needs a 'url' string")
     if not re.match(r"^https?://[^/\s]+", item["url"]):
         raise ConfigError(f"{where} has an invalid url")
     for field_name in item:
-        if field_name not in ("url", "status_code", "md5"):
+        if field_name not in (
+            "url", "status_code", "md5", "response_text"
+        ):
             raise ConfigError(f"{where} has unknown key '{field_name}'")
     status = item.get("status_code")
     if status is not None and (
@@ -493,7 +471,14 @@ def parse_check_url(item: dict, where: str) -> CheckUrl:
         isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{32}", digest)
     ):
         raise ConfigError(f"{where} 'md5' must be 32 hex digits")
-    return CheckUrl(item["url"], status, digest.lower() if digest else None)
+    text = item.get("response_text")
+    if text is not None and not (isinstance(text, str) and text.strip()):
+        raise ConfigError(
+            f"{where} 'response_text' must be a non-empty string"
+        )
+    return CheckUrl(
+        item["url"], status, digest.lower() if digest else None, text
+    )
 
 
 def parse_check_urls(configs: dict, key: str) -> list:

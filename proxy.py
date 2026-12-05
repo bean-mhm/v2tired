@@ -683,13 +683,26 @@ def fetch(
 
 
 def verify_response(item: CheckUrl, result: FetchResult) -> bool:
-    """apply the status_code / MD5 rules of one check URL."""
-    if item.status_code is None and item.md5 is None:
+    """apply the status_code / md5 / response_text rules of a check URL."""
+    if (
+        item.status_code is None
+        and item.md5 is None
+        and item.response_text is None
+    ):
         return 200 <= result.status <= 399
     if item.status_code is not None and result.status != item.status_code:
         return False
     if item.md5 is not None:
         if hashlib.md5(result.body).hexdigest() != item.md5:
+            return False
+    if item.response_text is not None:
+        # the body is plain text: compare it without surrounding
+        # whitespace, so a trailing newline does not matter
+        try:
+            body_text = result.body.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        if body_text.strip() != item.response_text.strip():
             return False
     return True
 

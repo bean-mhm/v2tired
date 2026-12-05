@@ -817,9 +817,12 @@ def load_state() -> None:
                 pass
             config.window_failed = bool(item.get("window_failed", False))
 
-            # old state files have no window_checked: treat their open
-            # window as checked, like the old "empty window passes" rule
-            config.window_checked = bool(item.get("window_checked", True))
+            # old state files have no window_checked: a failed window
+            # must have had a check, otherwise no check is known, and a
+            # window without checks is never successful
+            config.window_checked = bool(
+                item.get("window_checked", config.window_failed)
+            )
             try:
                 config.consecutive_fails = max(
                     0, int(item.get("consecutive_fails", 0))

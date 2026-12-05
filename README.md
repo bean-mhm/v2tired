@@ -185,6 +185,10 @@ Keys marked "required" must be present. All others have the default shown.
 
 ### [general]
 
+- `user_agent`: the `User-Agent` header sent by checks, speed tests and
+  source downloads. Default: a Chrome-on-Windows string
+  (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
+  like Gecko) Chrome/158.0.0.0 Safari/537.36`).
 - `verify_tls` (required): verify TLS certificates of checks, speed tests and
   source downloads. Default file: `true`.
 - `timeout_sec` (required): overall time limit in seconds for config checks
@@ -193,7 +197,7 @@ Keys marked "required" must be present. All others have the default shown.
 - `source_timeout_sec`: overall time limit in seconds for downloading URL
   sources, including redirects and the whole body. This is separate from
   `timeout_sec` because subscription files can be much larger than checks.
-  Default: `30.0`.
+  Default: `60.0`.
 - `max_redirects` (required): how many HTTP redirects to follow.
   Default file: `10`.
 
@@ -214,9 +218,11 @@ Keys marked "required" must be present. All others have the default shown.
 - `direct_domains`: domains that bypass the proxy. A leading period
   (`.example.com`) matches the domain and all of its subdomains, without it
   only the exact domain matches. Xray prefixes such as `geosite:` also work.
-  Default: a built-in list (localhost and some Iranian sites).
+  Default: a built-in list (`localhost`, `google.com`, `.ir` and a number
+  of other Iranian sites).
 - `direct_ips`: IPs and CIDRs that bypass the proxy, `geoip:` also works.
-  Default: private and loopback ranges and a few addresses.
+  Default: private, loopback and link-local ranges and a few other
+  addresses.
 - `blocked_domains`, `blocked_ips`: same formats, but these are dropped.
   Default: `[]`.
 
@@ -227,13 +233,14 @@ Keys marked "required" must be present. All others have the default shown.
 - `recheck_interval_min`: minutes between rechecks of the active config.
   `0` disables periodic rechecks. Default: `1`.
 - `crisis_timeout_min`: minutes before crisis mode ends automatically.
-  Default: `10`.
-- `crisis_check_urls`: a non-empty list of `{ url, status_code?, md5? }`
-  tables, checked directly during crisis mode. The same response rules as
+  Default: `15`.
+- `crisis_check_urls`: a non-empty list of
+  `{ url, status_code?, md5?, response_text? }` tables, checked directly
+  during crisis mode. The same response rules as
   `check_urls` apply. Default: `https://www.google.com/generate_204` with
   `status_code = 204`.
 - `max_checks_per_refresh`: check at most this many randomly chosen configs
-  per refresh. `0` means no limit. Default: `1000`.
+  per refresh. `0` means no limit. Default: `300`.
 - `n_recorded_windows`: how many of the latest `refresh_interval_min`-minute
   windows are remembered. A window is successful when it has at least one check
   and none of its checks failed. A window with no checks at all counts as
@@ -243,12 +250,17 @@ Keys marked "required" must be present. All others have the default shown.
 - `max_consecutive_fails`: remove a config after this many consecutive failed
   checks (individual checks, not windows). Must be `0` or greater. `0`
   disables automatic removal. The active and pinned configs are exempt.
-  Default: `3`.
-- `check_urls` (required): a non-empty list of `{ url, status_code?, md5? }`
-  tables. A check passes only when every table passes. One table passes when
-  the status code equals `status_code` (if given) and the MD5 of the body
-  equals `md5` (if given). If neither is given, any status from 200 to 399
-  passes. The config's check time is the average request time across the list.
+  Default: `2`.
+- `check_urls` (required): a non-empty list of
+  `{ url, status_code?, md5?, response_text? }` tables. A check passes only
+  when every table passes. One table passes when the status code equals
+  `status_code` (if given), the MD5 of the body equals `md5` (if given) and
+  the body, read as UTF-8 plain text, equals `response_text` (if given;
+  leading and trailing whitespace is ignored on both sides, so a trailing
+  newline does not matter). If none of the three is given, any status from
+  200 to 399 passes. For example, `{ url =
+  "http://detectportal.firefox.com/success.txt", response_text =
+  "success" }`. The config's check time is the average request time across the list.
   Default file: the YouTube `generate_204` URL with `status_code = 204`.
 - `speed_test_urls` (required): a non-empty list in the same format. Every
   response must match its own rules, so a truncated download does not count.
