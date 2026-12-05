@@ -23,7 +23,8 @@ from typing import Any, Callable
 
 from utils import APP_NAME
 from config import (
-    CheckUrl, Settings, convert_domain_line, convert_ip_line,
+    CheckUrl, Settings, convert_domain_line, convert_geosite_line,
+    convert_ip_line,
 )
 from share_links import parse_share_link
 from utils import (
@@ -90,6 +91,65 @@ def convert_lines(lines: list, converter: Callable) -> list:
         if value is not None:
             result.append(value)
     return list(dict.fromkeys(result))
+
+
+LOCAL_GEOSITE_LINES: tuple = (
+    "localhost",
+    ".localhost",
+    ".local",
+    ".home.arpa",
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "[::]",
+    "[::1]",
+    "[::ffff:0:0]/96",
+    "[fc00::]/7",
+    "[fe80::]/10",
+    "[ff00::]/8",
+)
+
+
+def load_geosite_entries(paths: list) -> tuple:
+    """load geosite files and return deduplicated domain and IP matchers."""
+    domains: list = []
+    ips: list = []
+    for path in paths:
+        if path == "[local]":
+            lines = LOCAL_GEOSITE_LINES
+            source = "[local]"
+        else:
+            source = path
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    lines = handle.readlines()
+            except (OSError, UnicodeError) as error:
+                LOG.warning("cannot read geosite file %s: %s", path, error)
+                continue
+
+        for line_number, line in enumerate(lines, 1):
+            try:
+                domain, ip = convert_geosite_line(line)
+            except ValueError as error:
+                LOG.warning(
+                    "ignoring geosite entry %s:%d (%s)",
+                    source, line_number, error,
+                )
+                continue
+            if domain is not None:
+                domains.append(domain)
+            if ip is not None:
+                ips.append(ip)
+
+    return (
+        list(dict.fromkeys(domains)),
+        list(dict.fromkeys(ips)),
+    )
 
 
 def guess_lan_ip() -> str:
@@ -201,12 +261,25 @@ def build_main_config(
 
     # routing: blocked first, then direct, everything else uses the proxy
     rules = list(dns_rules)
-    for tag, domain_key, ip_key in (
-        ("block", "blocked_domains", "blocked_ips"),
-        ("direct", "direct_domains", "direct_ips"),
+    for tag, domain_key, ip_key, geosite_key in (
+        (
+            "block", "blocked_domains", "blocked_ips",
+            "blocked_geosites",
+        ),
+        (
+            "direct", "direct_domains", "direct_ips",
+            "direct_geosites",
+        ),
     ):
-        domains = convert_lines(lists[domain_key], convert_domain_line)
-        ips = convert_lines(lists[ip_key], convert_ip_line)
+        domains = convert_lines(
+            lists.get(domain_key, []), convert_domain_line
+        )
+        ips = convert_lines(lists.get(ip_key, []), convert_ip_line)
+        geosite_domains, geosite_ips = load_geosite_entries(
+            lists.get(geosite_key, [])
+        )
+        domains = list(dict.fromkeys(domains + geosite_domains))
+        ips = list(dict.fromkeys(ips + geosite_ips))
         if domains:
             rules.append(
                 {"type": "field", "domain": domains, "outboundTag": tag}

@@ -36,24 +36,17 @@ SOURCE_URL: str = (
     "refs/heads/main/All_Configs_Sub.txt"
 )
 
-DEFAULT_DIRECT_DOMAINS: list = [
-    "localhost",
-]
-DEFAULT_DIRECT_IPS: list = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "[::1]",
-    "[fc00::]/7",
-    "[fe80::]/10",
-]
+DEFAULT_DIRECT_DOMAINS: list = []
+DEFAULT_DIRECT_IPS: list = []
+DEFAULT_DIRECT_GEOSITES: list = ["[local]", "./geosite-ir.txt"]
+DEFAULT_BLOCKED_GEOSITES: list = []
 ROUTING_LIST_NAMES: tuple = (
     "direct_domains",
     "direct_ips",
+    "direct_geosites",
     "blocked_domains",
     "blocked_ips",
+    "blocked_geosites",
 )
 
 # defaults shared by the default config.toml text below and by
@@ -95,17 +88,15 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         f'password = "{DEFAULT_SOCKS_PASSWORD}"',
         "# a leading period (.example.com) matches the domain and all of its",
         "# subdomains. without it only the exact domain matches.",
-        "direct_domains = [",
-        *[f'  {json.dumps(item, ensure_ascii=False)},'
-          for item in DEFAULT_DIRECT_DOMAINS],
-        "]",
+        f"direct_domains = {json.dumps(DEFAULT_DIRECT_DOMAINS)}",
         "# also accepts CIDRs",
-        "direct_ips = [",
-        *[f'  {json.dumps(item, ensure_ascii=False)},'
-          for item in DEFAULT_DIRECT_IPS],
-        "]",
+        f"direct_ips = {json.dumps(DEFAULT_DIRECT_IPS)}",
+        f"direct_geosites = "
+        f"{json.dumps(DEFAULT_DIRECT_GEOSITES, ensure_ascii=False)}",
         f"blocked_domains = {json.dumps(DEFAULT_BLOCKED_DOMAINS)}",
         f"blocked_ips = {json.dumps(DEFAULT_BLOCKED_IPS)}",
+        f"blocked_geosites = "
+        f"{json.dumps(DEFAULT_BLOCKED_GEOSITES, ensure_ascii=False)}",
         "",
         "[configs]",
         "refresh_interval_min = 60",
@@ -122,6 +113,13 @@ DEFAULT_CONFIG_TEXT: str = "\n".join(
         "check_urls = [",
         '  { url = "https://www.youtube.com/generate_204", '
         "status_code = 204 },",
+        '  { url = "http://detectportal.firefox.com/success.txt", '
+        'response_text = "success" },',
+        '  { url = "http://www.msftconnecttest.com/connecttest.txt", '
+        'response_text = "Microsoft Connect Test" },',
+        '  { url = "http://captive.apple.com/hotspot-detect.html", '
+        'response_text = "<HTML><HEAD><TITLE>Success</TITLE></HEAD>'
+        '<BODY>Success</BODY></HTML>" },',
         "]",
         "speed_test_urls = [",
         '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
@@ -220,8 +218,10 @@ class Settings:
     socks_password: str
     direct_domains: list
     direct_ips: list
+    direct_geosites: list
     blocked_domains: list
     blocked_ips: list
+    blocked_geosites: list
     refresh_interval_min: float
     recheck_interval_min: float
     crisis_timeout_min: float
@@ -286,8 +286,10 @@ OPTIONAL_KEYS: dict = {
         "password": DEFAULT_SOCKS_PASSWORD,
         "direct_domains": DEFAULT_DIRECT_DOMAINS,
         "direct_ips": DEFAULT_DIRECT_IPS,
+        "direct_geosites": DEFAULT_DIRECT_GEOSITES,
         "blocked_domains": DEFAULT_BLOCKED_DOMAINS,
         "blocked_ips": DEFAULT_BLOCKED_IPS,
+        "blocked_geosites": DEFAULT_BLOCKED_GEOSITES,
     },
     "configs": {
         "recheck_interval_min": DEFAULT_RECHECK_INTERVAL_MIN,
@@ -410,6 +412,22 @@ def convert_ip_line(line: str) -> str | None:
     return text
 
 
+def convert_geosite_line(line: str) -> tuple:
+    """convert one mixed geosite line into an Xray domain or IP matcher."""
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None, None
+
+    looks_like_ip = (
+        text.startswith("[")
+        or ":" in text
+        or re.fullmatch(r"\d+(?:\.\d+){3}(?:/\d+)?", text)
+        is not None
+    )
+    if looks_like_ip:
+        return None, convert_ip_line(text)
+    return convert_domain_line(text), None
+
 
 def read_string_list(table: dict, key: str) -> list:
     """read a list of strings from [SOCKS]."""
@@ -423,6 +441,22 @@ def read_string_list(table: dict, key: str) -> list:
         except ValueError as error:
             raise ConfigError(f"[socks] '{key}': {error}") from error
     return list(value)
+
+
+def read_geosite_paths(table: dict, key: str) -> list:
+    """read geosite paths, resolving relative paths beside the script."""
+    value = read_value(table, "socks", key, "list")
+    if not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"[socks] '{key}' must contain only strings")
+    paths: list = []
+    for item in value:
+        path = item.strip()
+        if not path:
+            raise ConfigError(f"[socks] '{key}' must not contain empty paths")
+        paths.append(
+            "[local]" if path == "[local]" else resolve_script_path(path)
+        )
+    return list(dict.fromkeys(paths))
 
 
 def parse_listen_addr(text: str, where: str) -> tuple:
@@ -676,8 +710,10 @@ def parse_settings_text(text: str) -> Settings:
     password = read_value(socks, "socks", "password", "str")
     direct_domains = read_string_list(socks, "direct_domains")
     direct_ips = read_string_list(socks, "direct_ips")
+    direct_geosites = read_geosite_paths(socks, "direct_geosites")
     blocked_domains = read_string_list(socks, "blocked_domains")
     blocked_ips = read_string_list(socks, "blocked_ips")
+    blocked_geosites = read_geosite_paths(socks, "blocked_geosites")
     if bool(username) != bool(password):
         raise ConfigError(
             "[socks] 'username' and 'password' must both be set or empty"
@@ -786,8 +822,10 @@ def parse_settings_text(text: str) -> Settings:
         socks_password=password,
         direct_domains=direct_domains,
         direct_ips=direct_ips,
+        direct_geosites=direct_geosites,
         blocked_domains=blocked_domains,
         blocked_ips=blocked_ips,
+        blocked_geosites=blocked_geosites,
         refresh_interval_min=interval,
         recheck_interval_min=recheck,
         crisis_timeout_min=crisis_timeout,

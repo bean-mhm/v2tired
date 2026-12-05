@@ -915,8 +915,10 @@ def restart_main_xray(from_monitor: bool = False) -> bool:
             lists = {
                 "direct_domains": list(cfg.direct_domains),
                 "direct_ips": list(cfg.direct_ips),
+                "direct_geosites": list(cfg.direct_geosites),
                 "blocked_domains": list(cfg.blocked_domains),
                 "blocked_ips": list(cfg.blocked_ips),
+                "blocked_geosites": list(cfg.blocked_geosites),
             }
         if not link:
             return True
@@ -2454,13 +2456,13 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     proxy_changed = (
         new.socks_host, new.socks_port, new.socks_username,
         new.socks_password, new.direct_domains, new.direct_ips,
-        new.blocked_domains, new.blocked_ips,
-        new.xray,
+        new.direct_geosites, new.blocked_domains, new.blocked_ips,
+        new.blocked_geosites, new.xray,
     ) != (
         old.socks_host, old.socks_port, old.socks_username,
         old.socks_password, old.direct_domains, old.direct_ips,
-        old.blocked_domains, old.blocked_ips,
-        old.xray,
+        old.direct_geosites, old.blocked_domains, old.blocked_ips,
+        old.blocked_geosites, old.xray,
     )
     if proxy_changed and not restart_main_xray():
         notes.append("xray could not restart, check the logs")

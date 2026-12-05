@@ -13,7 +13,7 @@ that config fails, it falls back to the next best config or starts a refresh.
 
 A built-in web control panel works on desktop and mobile. From it you can
 browse and manage configs, edit settings and routing rules (direct and blocked
-domains and IPs), keep a list of local configs, and view logs.
+domains, IPs and geosite files), keep a list of local configs, and view logs.
 
 > [!WARNING]
 > If you want to route your device's traffic through v2tired which is also
@@ -68,13 +68,15 @@ Files required next to the script:
 - `proxy.py`: Xray process management and SOCKS/HTTP transport.
 - `index.html`: the control panel page.
 
-Optional files next to the script (auto-created when needed):
+Optional files next to the script:
 
 - `config.toml`: your settings (described below).
 - `state.toml`: V2Ray configs, scores, window history, blocked configs and the
   active config. Managed automatically, saved a few seconds after every change.
 - `local-configs.txt`: your own list of share links, one per line. It is read
   on every refresh.
+- `geosite-ir.txt`: optional routing list used by the default config. It can
+  contain domains, subdomains, IPv4 addresses/CIDRs and IPv6 addresses/CIDRs.
 - `xray-bin/`, `fonts/`: downloaded Xray release (`xray` or `xray.exe`) and
   panel fonts.
 - `cacert.pem`: Windows only, an extra bundle of root certificates (TLS may be
@@ -218,13 +220,44 @@ Keys marked "required" must be present. All others have the default shown.
 - `direct_domains`: domains that bypass the proxy. A leading period
   (`.example.com`) matches the domain and all of its subdomains, without it
   only the exact domain matches. Xray prefixes such as `geosite:` also work.
-  Default: a built-in list (`localhost`, `google.com`, `.ir` and a number
-  of other Iranian sites).
-- `direct_ips`: IPs and CIDRs that bypass the proxy, `geoip:` also works.
-  Default: private, loopback and link-local ranges and a few other
-  addresses.
-- `blocked_domains`, `blocked_ips`: same formats, but these are dropped.
   Default: `[]`.
+- `direct_ips`: IP addresses and CIDRs that bypass the proxy. `geoip:` also
+  works. Default: `[]`.
+- `direct_geosites`: paths to files whose entries bypass the proxy. Each item
+  is an absolute path or a path relative to the directory containing the
+  script. The special item `"[local]"` adds common local-network ranges and
+  `localhost` without needing a file. Default:
+  `["[local]", "./geosite-ir.txt"]`.
+- `blocked_domains`, `blocked_ips`: same formats as their `direct_` versions,
+  but matching traffic is dropped. Default: `[]`.
+- `blocked_geosites`: geosite file paths with entries to drop. It uses the
+  same path rules and `[local]` option as `direct_geosites`. Default: `[]`.
+
+A geosite file is UTF-8 text with one entry per line. Blank lines and lines
+starting with `#` are ignored. IPv4 and IPv6 addresses may include CIDR
+prefixes; they must not include ports. A plain domain is an exact match, so
+`google.com` matches only `google.com`. A leading period includes the domain
+and its subdomains, so `.google.com` also matches `www.google.com` and
+`accounts.google.com`, but not `google.com.test.org`. For example:
+
+```text
+# exact domain
+google.com
+# domain and all subdomains
+.google.com
+# IPv4 and IPv6 networks or individual addresses
+2.57.3.0/24
+185.38.109.201
+2a13:9540::/29
+[fc00::]/7
+```
+
+The built-in `[local]` list includes `localhost` and its subdomains, the
+`.local` and `.home.arpa` local-name suffixes, loopback, private IPv4,
+link-local, IPv4 shared-address (CGNAT), IPv4/IPv6 multicast, IPv6 unique-local,
+IPv4-mapped IPv6 and unspecified addresses. A missing or unreadable
+geosite file is logged and skipped; invalid individual lines are logged and
+ignored.
 
 ### [configs]
 
@@ -261,7 +294,9 @@ Keys marked "required" must be present. All others have the default shown.
   200 to 399 passes. For example, `{ url =
   "http://detectportal.firefox.com/success.txt", response_text =
   "success" }`. The config's check time is the average request time across the list.
-  Default file: the YouTube `generate_204` URL with `status_code = 204`.
+  Default file: four connectivity checks using YouTube's `generate_204`,
+  Firefox's captive-portal success text, Microsoft's connectivity-test text
+  and Apple's hotspot-detection success page.
 - `speed_test_urls` (required): a non-empty list in the same format. Every
   response must match its own rules, so a truncated download does not count.
   The config's speed is the average of the download speeds for the list.
