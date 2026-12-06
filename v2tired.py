@@ -3,7 +3,7 @@
 
 it gathers share links from files and URLs, tests and scores configs,
 switches the proxy to a working config, and provides a web control panel.
-settings live in config.toml and persistent config data in state.toml.
+settings live in settings.toml and persistent config data in state.toml.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from typing import Any, Callable
 from utils import (
     APP_NAME,
     CHECK_MAX_BYTES,
-    CONFIG_PATH,
+    SETTINGS_PATH,
     INDEX_PATH,
     IS_WINDOWS,
     FONT_FILES,
@@ -57,9 +57,9 @@ from utils import (
     replace_file,
     stable_clock_s,
 )
-from config import (
-    ConfigError,
-    DEFAULT_CONFIG_TEXT,
+from settings import (
+    SettingsError,
+    DEFAULT_SETTINGS_TEXT,
     Settings,
     Source,
     ROUTING_LIST_NAMES,
@@ -326,7 +326,7 @@ settings: Settings = None
 alerts: list = []  # recent (id, kind, text) shown as toasts
 alert_counter: int = 0
 network_outage_reported: bool = False
-refresh_network_cancelled: bool = False
+refresh_network_canceled: bool = False
 refresh_finalized: bool = False
 active_link: str = ""
 crisis_until_s: float | None = None
@@ -390,7 +390,7 @@ WAKE: threading.Event = threading.Event()
 
 
 def aborted() -> bool:
-    """true when the program is stopping or a refresh was cancelled."""
+    """true when the program is stopping or a refresh was canceled."""
     return STOP.is_set() or CANCEL_REFRESH.is_set()
 
 
@@ -705,7 +705,7 @@ def migrate_state_routing_lists(data: dict) -> bool:
     if not any(name in data for name in ROUTING_LIST_NAMES):
         return False
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as handle:
+        with open(SETTINGS_PATH, encoding="utf-8") as handle:
             text = handle.read()
         parsed = toml_loads(text)
         socks = parsed.get("socks", {})
@@ -745,12 +745,12 @@ def migrate_state_routing_lists(data: dict) -> bool:
         lines[section_end:section_end] = additions
         updated = "\n".join(lines).rstrip() + "\n"
         new_settings = parse_settings_text(
-            updated, os.path.dirname(CONFIG_PATH)
+            updated, os.path.dirname(SETTINGS_PATH)
         )
-        write_text_atomic(CONFIG_PATH, updated)
+        write_text_atomic(SETTINGS_PATH, updated)
         settings = new_settings
-        LOG.info("migrated routing rules from state.toml to config.toml")
-    except (OSError, ValueError, ConfigError, StopIteration) as error:
+        LOG.info("migrated routing rules from state.toml to settings.toml")
+    except (OSError, ValueError, SettingsError, StopIteration) as error:
         LOG.warning(
             "could not migrate routing rules from state.toml: %s", error
         )
@@ -1135,7 +1135,7 @@ last_refresh_end: float | None = None  # stable_clock_s() value
 
 def cancel_refresh_for_network() -> bool:
     """cancel an offline refresh and preserve outage state."""
-    global network_outage_reported, refresh_network_cancelled
+    global network_outage_reported, refresh_network_canceled
     global windows_frozen_since_s, crisis_paused_since_s
     with STATE_LOCK:
         if (
@@ -1144,7 +1144,7 @@ def cancel_refresh_for_network() -> bool:
         ):
             return False
         network_outage_reported = True
-        refresh_network_cancelled = True
+        refresh_network_canceled = True
         now_s = stable_clock_s()
         if windows_frozen_since_s is None:
             windows_frozen_since_s = now_s
@@ -1152,7 +1152,7 @@ def cancel_refresh_for_network() -> bool:
             crisis_paused_since_s = now_s
         bump_rev()
     LOG.warning("network is disconnected; cancelling the refresh as a crisis")
-    push_alert("warning", "network disconnected; refresh cancelled")
+    push_alert("warning", "network disconnected; refresh canceled")
     CANCEL_REFRESH.set()
     kill_temporary_processes()
     return True
@@ -1566,18 +1566,18 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
     """prune, sort and pick the active config."""
-    global refresh_network_cancelled, refresh_finalized
+    global refresh_network_canceled, refresh_finalized
     global network_outage_reported, windows_frozen_since_s
     outage_alert = False
     with STATE_LOCK:
         if network_is_disconnected():
-            refresh_network_cancelled = True
+            refresh_network_canceled = True
             if not network_outage_reported:
                 network_outage_reported = True
                 outage_alert = True
             if windows_frozen_since_s is None:
                 windows_frozen_since_s = stable_clock_s()
-        crisis = crisis or refresh_network_cancelled
+        crisis = crisis or refresh_network_canceled
         if not crisis and thaw_windows_locked():
             LOG.info("crisis is over, the window history resumes")
         advance_all_check_windows(cfg)
@@ -1597,7 +1597,7 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         LOG.warning(
             "network is disconnected; cancelling the refresh as a crisis"
         )
-        push_alert("warning", "network disconnected; refresh cancelled")
+        push_alert("warning", "network disconnected; refresh canceled")
         CANCEL_REFRESH.set()
         kill_temporary_processes()
     switched = False
@@ -1633,8 +1633,9 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         total = len(configs)
     if crisis:
         LOG.warning(
-            "refresh ended as a crisis: %d configs, %d working",
-            total, working,
+            "refresh finished: %d configs, %d working (crisis)",
+            total,
+            working
         )
     else:
         LOG.info("refresh finished: %d configs, %d working", total, working)
@@ -1652,14 +1653,14 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
     a network-down cancellation is a crisis, not a successful refresh.
     """
     global refresh_running, refresh_phase, refresh_done, refresh_total
-    global network_outage_reported, refresh_network_cancelled
+    global network_outage_reported, refresh_network_canceled
     global refresh_finalized, windows_frozen_since_s
     CANCEL_REFRESH.clear()
     crisis_to_enter = False
     with STATE_LOCK:
         cfg = settings
         network_outage_reported = False
-        refresh_network_cancelled = False
+        refresh_network_canceled = False
         refresh_finalized = False
         refresh_running = True
         refresh_phase = "reading sources"
@@ -1729,8 +1730,8 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
                             crisis_to_enter = crisis and recheck_triggered
 
         with STATE_LOCK:
-            network_cancelled = refresh_network_cancelled
-        if network_cancelled:
+            network_canceled = refresh_network_canceled
+        if network_canceled:
             with STATE_LOCK:
                 if windows_frozen_since_s is None:
                     windows_frozen_since_s = stable_clock_s()
@@ -1742,7 +1743,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
     finally:
         watch_stop.set()
         with STATE_LOCK:
-            network_cancelled = refresh_network_cancelled
+            network_canceled = refresh_network_canceled
             refresh_running = False
             refresh_finalized = False
             refresh_phase = ""
@@ -1751,7 +1752,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             CANCEL_REFRESH.clear()
         flush_state()
 
-    if network_cancelled:
+    if network_canceled:
         crisis_to_enter = True
     if crisis_to_enter:
         enter_crisis(cfg)
@@ -1943,9 +1944,9 @@ def recheck_active() -> None:
             )
             bump_rev()
         if outcome[0]:
-            LOG.info("the active config '%s' is still working", name)
+            LOG.info("active config still working", name)
             return
-        LOG.warning("the active config '%s' has stopped working", name)
+        LOG.warning("active config '%s' no longer working", name)
         others = [
             item
             for item in configs
@@ -2406,14 +2407,14 @@ def api_readme(_query: dict) -> dict:
 
 def api_settings_get(_query: dict) -> dict:
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as handle:
-            config_text = handle.read()
+        with open(SETTINGS_PATH, encoding="utf-8") as handle:
+            settings_text = handle.read()
     except OSError:
-        config_text = DEFAULT_CONFIG_TEXT
+        settings_text = DEFAULT_SETTINGS_TEXT
     with STATE_LOCK:
         return {
-            "config_toml": config_text,
-            "config_name": os.path.basename(CONFIG_PATH),
+            "settings_toml": settings_text,
+            "settings_name": os.path.basename(SETTINGS_PATH),
             "version": VERSION,
             "blocked": [
                 {"key": b.key, "name": b.name, "share_link": b.share_link}
@@ -2489,12 +2490,12 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     return "; ".join(notes)
 
 
-def api_settings_config(body: dict, token: str) -> dict:
-    """validate and apply a new config.toml text."""
+def api_settings_save(body: dict, token: str) -> dict:
+    """validate and apply a new settings.toml text."""
     text = str(body.get("text", ""))
     try:
-        new = parse_settings_text(text, os.path.dirname(CONFIG_PATH))
-    except ConfigError as error:
+        new = parse_settings_text(text, os.path.dirname(SETTINGS_PATH))
+    except SettingsError as error:
         raise ApiError(str(error)) from error
     new_server = None
     old = settings
@@ -2506,9 +2507,9 @@ def api_settings_config(body: dict, token: str) -> dict:
                 f"cannot listen on the new panel address: {error}"
             ) from error
     try:
-        write_text_atomic(CONFIG_PATH, text)
+        write_text_atomic(SETTINGS_PATH, text)
     except OSError as error:
-        raise ApiError(f"cannot write config.toml: {error}") from error
+        raise ApiError(f"cannot write settings.toml: {error}") from error
     note = apply_settings(new, new_server, token)
     return {"ok": True, "note": note}
 
@@ -2709,8 +2710,8 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(401, {"error": "login required"})
             return
         try:
-            if path == "/api/settings/config":
-                result = api_settings_config(body, self.session_token())
+            if path == "/api/settings":
+                result = api_settings_save(body, self.session_token())
             elif path in POST_ROUTES:
                 result = POST_ROUTES[path](body)
             else:
@@ -2767,7 +2768,7 @@ def warn_about_exposure(cfg: Settings) -> None:
     if exposed and cfg.panel_password in ("", "admin"):
         LOG.warning(
             "the control panel listens on %s with a default or empty "
-            "password, change it in config.toml",
+            "password, change it in settings.toml",
             cfg.panel_host,
         )
     exposed = cfg.socks_host not in ("127.0.0.1", "::1", "localhost")
@@ -2808,12 +2809,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "-c",
-        "--config",
+        "-s",
+        "--settings",
         metavar="FILE",
-        default=CONFIG_PATH,
+        default=SETTINGS_PATH,
         help=(
-            "use FILE instead of the default var/config.toml "
+            "use FILE instead of the default var/settings.toml "
             "(relative to the current directory)"
         ),
     )
@@ -2853,15 +2854,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global settings, panel_server, CONFIG_PATH
+    global settings, panel_server, SETTINGS_PATH
     args = build_argument_parser().parse_args(argv)
-    CONFIG_PATH = os.path.abspath(os.path.expanduser(args.config))
+    SETTINGS_PATH = os.path.abspath(os.path.expanduser(args.settings))
     log_file = (
         None if args.log_file.lower() == "none"
         else os.path.abspath(os.path.expanduser(args.log_file))
     )
     check_environment()
-    settings = load_settings_file(CONFIG_PATH)
+    settings = load_settings_file(SETTINGS_PATH)
     setup_logging(args.log_level, log_file, args.log_lines)
     ensure_xray(force=args.update_xray, user_agent=settings.user_agent)
     if ensure_ca_bundle(

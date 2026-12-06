@@ -1153,7 +1153,7 @@ function sort_value(config) {
 // builds the search test for a config row (name or share link). plain
 // mode is a case-insensitive substring search. regex mode is evaluated by
 // the server (api_search) with the same engine as the filters in
-// config.toml, and the rows it returned are shown. state is S or S.local.
+// settings.toml, and the rows it returned are shown. state is S or S.local.
 function make_matcher(state) {
     const text = state.regex ? state.query : state.query.trim();
     if (!text) {
@@ -1533,8 +1533,8 @@ function highlight_toml(text) {
 }
 
 function setup_editor() {
-    const area = $("#cfg-text");
-    const pre = $("#cfg-hl");
+    const area = $("#settings-text");
+    const pre = $("#settings-highlight");
     const sync = () => {
         pre.scrollTop = area.scrollTop;
         pre.scrollLeft = area.scrollLeft;
@@ -1599,15 +1599,15 @@ async function show_settings() {
         regex_button_html("local-toggle-regex", false) + "</div>" +
         '<div id="local-box"></div></section>' +
         '<section class="card"><div class="card-head"><h2>' +
-        esc(data.config_name) + "</h2>" +
-        btn("save-config", "save", "save " + data.config_name) + "</div>" +
+        esc(data.settings_name) + "</h2>" +
+        btn("save-settings", "save", "save " + data.settings_name) + "</div>" +
         '<p class="hint">routing rules are under [socks]. changes apply ' +
         'immediately. invalid files are not saved.</p>' +
-        '<div class="editor"><pre id="cfg-hl" ' +
-        'aria-hidden="true"></pre><textarea id="cfg-text" ' +
+        '<div class="editor"><pre id="settings-highlight" ' +
+        'aria-hidden="true"></pre><textarea id="settings-text" ' +
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
-        '<div id="cfg-error" class="error" hidden></div></section>' +
+        '<div id="settings-error" class="error" hidden></div></section>' +
         "<div style=\"height:22px\"></div>";
     html += '<details class="card"><summary>blocked configs (' +
         data.blocked.length + ")</summary><div style=" +
@@ -1624,7 +1624,7 @@ async function show_settings() {
     S.local.selected = new Set();
     S.local.selecting = false;
     $("#view").innerHTML = html;
-    $("#cfg-text").value = data.config_toml;
+    $("#settings-text").value = data.settings_toml;
     setup_editor();
     $("#local-query").addEventListener("input", (event) => {
         S.local.query = event.target.value;
@@ -1751,7 +1751,7 @@ function show_add_dialog() {
             close_overlay();
             toast("added " + data.added + " of " + data.found + " links" +
                 (data.filtered ? ", " + data.filtered +
-                " skipped by the add filters in config.toml" : ""));
+                " skipped by the add filters in settings.toml" : ""));
             load_local();
             poll();
         } catch (error) {
@@ -1786,12 +1786,12 @@ function show_table() {
     render_strip();
 }
 
-async function save_config() {
-    const error_box = $("#cfg-error");
+async function save_settings() {
+    const error_box = $("#settings-error");
     error_box.hidden = true;
     try {
-        const data = await api("settings/config",
-            {text: $("#cfg-text").value});
+        const data = await api("settings",
+            {text: $("#settings-text").value});
         toast("saved, changes applied" + (data.note ? ": " + data.note : ""));
         poll();
     } catch (error) {
@@ -2788,7 +2788,7 @@ const ACTIONS = {
         document.querySelectorAll("[data-action=palette]").forEach((item) =>
             item.classList.toggle("on", item === el));
     },
-    "save-config": save_config,
+    "save-settings": save_settings,
     "unblock": async (el) => {
         await act("unblock", {key: el.dataset.key});
         show_settings();

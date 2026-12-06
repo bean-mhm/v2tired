@@ -1,0 +1,51 @@
+[general]
+user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+verify_tls = true
+timeout_sec = 10.0
+source_timeout_sec = 60.0
+max_redirects = 10
+
+[control_panel]
+listen_addr = "127.0.0.1:7344"
+password = "admin"
+
+[socks]
+listen_addr = "127.0.0.1:10505"  # 127.0.0.1: only this device, 
+                                 # 0.0.0.0: everything on LAN
+username = ""  # optional authentication for the exposed proxy
+password = ""
+# a leading period (.example.com) matches the domain and all of its
+# subdomains. without it only the exact domain matches.
+direct_domains = []
+# also accepts CIDRs
+direct_ips = []
+direct_geosites = ["[local]", "./geosite-ir.txt"]
+blocked_domains = []
+blocked_ips = []
+blocked_geosites = []
+
+[configs]
+refresh_interval_min = 60
+recheck_interval_min = 1  # 0 disables rechecks
+crisis_timeout_min = 15
+crisis_check_urls = [
+  { url = "https://www.google.com/generate_204", status_code = 204 },
+]
+max_checks_per_refresh = 500
+n_recorded_windows = 24
+max_consecutive_fails = 2
+check_urls = [
+  { url = "https://www.youtube.com/generate_204", status_code = 204 },
+  { url = "http://detectportal.firefox.com/success.txt", response_text = "success" },
+  { url = "http://www.msftconnecttest.com/connecttest.txt", response_text = "Microsoft Connect Test" },
+  { url = "http://captive.apple.com/hotspot-detect.html", response_text = "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>" },
+]
+speed_test_urls = [
+  { url = "https://blog.adobe.com/en/publish/2026/11/10/media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg", md5 = "b547945fe30320ce3dfb2b65b85e8285" },
+]
+top_configs_to_speed_test_after_refresh = 0
+max_concurrent_checks = 8
+sources = [
+  # { type = "file", path = "./configs.txt" },  # relative paths are based on this settings file's directory
+  { type = "url", url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt" }
+]

@@ -11,6 +11,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -27,7 +29,7 @@ MIN_PYTHON: tuple = (3, 8)
 SCRIPT_DIR: str = os.path.dirname(os.path.abspath(__file__))
 VAR_DIR: str = os.path.join(SCRIPT_DIR, "var")
 INDEX_PATH: str = os.path.join(SCRIPT_DIR, "index.html")
-CONFIG_PATH: str = os.path.join(VAR_DIR, "config.toml")
+SETTINGS_PATH: str = os.path.join(VAR_DIR, "settings.toml")
 STATE_PATH: str = os.path.join(VAR_DIR, "state.toml")
 LOCAL_CONFIGS_PATH: str = os.path.join(VAR_DIR, "local-configs.txt")
 LOG_PATH: str = os.path.join(VAR_DIR, "log.txt")
@@ -82,7 +84,7 @@ def replace_file(source: str, target: str) -> None:
     """OS.replace that retries briefly on Windows.
 
     Windows refuses to replace a file while another handle holds it open
-    (a reader of config.toml, an antivirus scan), so give it a few tries.
+    (a reader of settings.toml, an antivirus scan), so give it a few tries.
     """
     attempts = 20 if IS_WINDOWS else 1
     for attempt in range(attempts):
@@ -266,18 +268,140 @@ def is_android() -> bool:
     )
 
 
+def _android_network_is_disconnected() -> bool:
+    """inspect interface flags using Android's unprivileged socket ioctl."""
+    try:
+        import fcntl
+
+        interfaces = socket.if_nameindex()
+        if not interfaces:
+            return True
+
+        SIOCGIFFLAGS: int = 0x8913
+        IFF_UP: int = 0x1
+        IFF_LOOPBACK: int = 0x8
+        IFF_RUNNING: int = 0x40
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for _index, name in interfaces:
+                request = struct.pack(
+                    "16sH22x", name.encode("ascii")[:15], 0
+                )
+                try:
+                    response = fcntl.ioctl(
+                        probe.fileno(), SIOCGIFFLAGS, request
+                    )
+                except OSError:
+                    return False
+                flags = struct.unpack_from("H", response, 16)[0]
+                if flags & IFF_LOOPBACK:
+                    continue
+                if flags & IFF_UP and flags & IFF_RUNNING:
+                    return False
+        return True
+    except (ImportError, OSError, struct.error, UnicodeError):
+        # inability to inspect an interface must not cancel a refresh
+        return False
+
+
+def _windows_network_is_disconnected() -> bool:
+    """inspect adapter operational state through the Windows IP Helper API."""
+    try:
+        import ctypes
+
+        class IpAdapterAddresses(ctypes.Structure):
+            pass
+
+        IpAdapterAddressesPointer = ctypes.POINTER(IpAdapterAddresses)
+        IpAdapterAddresses._fields_ = [
+            ("length", ctypes.c_uint32),
+            ("if_index", ctypes.c_uint32),
+            ("next", IpAdapterAddressesPointer),
+            ("adapter_name", ctypes.c_void_p),
+            ("first_unicast_address", ctypes.c_void_p),
+            ("first_anycast_address", ctypes.c_void_p),
+            ("first_multicast_address", ctypes.c_void_p),
+            ("first_dns_server_address", ctypes.c_void_p),
+            ("dns_suffix", ctypes.c_void_p),
+            ("description", ctypes.c_void_p),
+            ("friendly_name", ctypes.c_void_p),
+            ("physical_address", ctypes.c_ubyte * 8),
+            ("physical_address_length", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("mtu", ctypes.c_uint32),
+            ("if_type", ctypes.c_uint32),
+            ("oper_status", ctypes.c_uint32),
+        ]
+
+        iphlpapi = ctypes.WinDLL("iphlpapi.dll", use_last_error=True)
+        get_adapters = iphlpapi.GetAdaptersAddresses
+        get_adapters.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        get_adapters.restype = ctypes.c_uint32
+
+        # GAA_FLAG_INCLUDE_ALL_INTERFACES also returns adapters without an
+        # address-family binding. 15 KiB is Microsoft's recommended buffer.
+        GAA_FLAG_INCLUDE_ALL_INTERFACES: int = 0x0100
+        ERROR_BUFFER_OVERFLOW: int = 111
+        ERROR_NO_DATA: int = 232
+        IF_TYPE_SOFTWARE_LOOPBACK: int = 24
+        IF_OPER_STATUS_UP: int = 1
+        buffer_size: int = 15 * 1024
+        buffer = ctypes.create_string_buffer(buffer_size)
+        size = ctypes.c_uint32(buffer_size)
+        result: int = get_adapters(
+            0, GAA_FLAG_INCLUDE_ALL_INTERFACES, None,
+            ctypes.cast(buffer, ctypes.c_void_p),
+            ctypes.byref(size),
+        )
+        if result == ERROR_BUFFER_OVERFLOW:
+            if size.value == 0:
+                return False
+            buffer = ctypes.create_string_buffer(size.value)
+            result = get_adapters(
+                0, GAA_FLAG_INCLUDE_ALL_INTERFACES, None,
+                ctypes.cast(buffer, ctypes.c_void_p),
+                ctypes.byref(size),
+            )
+        if result == ERROR_NO_DATA:
+            return True
+        if result != 0:
+            return False
+
+        adapter = ctypes.cast(
+            buffer, IpAdapterAddressesPointer
+        )
+        while adapter:
+            current = adapter.contents
+            if current.length < ctypes.sizeof(IpAdapterAddresses):
+                return False
+            if current.if_type != IF_TYPE_SOFTWARE_LOOPBACK:
+                if current.oper_status == IF_OPER_STATUS_UP:
+                    return False
+            adapter = current.next
+        return True
+    except Exception:
+        # unsupported or unavailable API: skip the outage check safely
+        return False
+
+
 def network_is_disconnected(net_dir: str = "/sys/class/net") -> bool:
     """detect a device with every non-loopback network interface down.
 
-    /sys/class/net is readable without special permissions on Linux and
-    Termux/Android. when it is unavailable, return false instead of risking
-    a false cancellation.
-
-    Windows has no such directory and no permission-free equivalent, so
-    it is never reported as disconnected there.
+    Linux reads interface operational state from sysfs. Android uses
+    SIOCGIFFLAGS, which Android permits to unprivileged apps. Windows uses
+    GetAdaptersAddresses and its adapter operational status. These checks
+    need no extra permissions; inspection failures return false.
     """
     if IS_WINDOWS:
-        return False
+        return _windows_network_is_disconnected()
+    if is_android():
+        return _android_network_is_disconnected()
+
     try:
         names = [
             name for name in os.listdir(net_dir)

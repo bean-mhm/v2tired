@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from utils import APP_NAME
-from config import (
+from settings import (
     CheckUrl, Settings, convert_domain_line, convert_geosite_line,
     convert_ip_line,
 )
@@ -389,10 +389,12 @@ class XrayProcess:
             ):
                 continue
 
-            if not self.quiet:
-                XRAY_LOG.log(level, "[xray] %s", message)
+            if self.quiet:
+                LOG.log(
+                    logging.DEBUG, "[xray (%s)] %s", self.label, message
+                )
             else:
-                LOG.log(logging.DEBUG, "[xray (%s)] %s", self.label, message)
+                XRAY_LOG.log(level, "[xray] %s", message)
 
     def start(
         self, host: str, port: int, timeout_s: float, settle_s: float = 0.0
