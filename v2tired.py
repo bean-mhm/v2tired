@@ -250,6 +250,44 @@ def setup_logging(
 
 # config model and global state
 
+
+def window_bonus(recent_checks: list) -> float:
+    """the share of recorded windows that were fully successful.
+
+    a window is successful when the config had at least one check in it
+    and all of its checks passed. the count is divided by
+    n_recorded_windows, so a young config with fewer completed windows
+    earns only a partial bonus. 0 when n_recorded_windows is 0.
+    """
+    count = settings.n_recorded_windows if settings is not None else 0
+    if count <= 0:
+        return 0.0
+
+    # only the latest n_recorded_windows windows are counted
+    passed = sum(1 for ok in recent_checks[-count:] if ok)
+    return passed / count
+
+
+def score_value(
+    checked: bool,
+    check_time: float,
+    speed: float,
+    speed_test_passed: bool,
+    recent_checks: list,
+) -> float:
+    """the score used for display, sorting and picking the best."""
+    check_score = 0.0
+    if checked and check_time < 999.0:
+        check_score = 1.0 / (check_time + 1.0)
+
+    speed_score = 0.0
+    if speed_test_passed:
+        speed_mib = speed / 1048576.0
+        speed_score = speed_mib / (speed_mib + 2.0)
+
+    return check_score + speed_score + window_bonus(recent_checks)
+
+
 @dataclass(eq=False)
 class Config:
     name: str
@@ -277,33 +315,18 @@ class Config:
     address: str = ""  # server as host:port, IPv6 as [host]:port
 
     def bonus(self) -> float:
-        """the share of recorded windows that were fully successful.
-
-        a window is successful when the config had at least one check in
-        it and all of its checks passed. the count is divided by
-        n_recorded_windows, so a young config with fewer completed windows
-        earns only a partial bonus. 0 when n_recorded_windows is 0.
-        """
-        count = settings.n_recorded_windows
-        if count <= 0:
-            return 0.0
-
-        # only the latest n_recorded_windows windows are counted
-        passed = sum(1 for ok in self.recent_checks[-count:] if ok)
-        return passed / count
+        """the share of recorded windows that were fully successful."""
+        return window_bonus(self.recent_checks)
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
-        check_score = 0.0
-        if self.checked and self.check_time < 999.0:
-            check_score = 1.0 / (self.check_time + 1.0)
-
-        speed_score = 0.0
-        if self.speed_test_passed:
-            speed_mib = self.speed / 1048576.0
-            speed_score = speed_mib / (speed_mib + 2.0)
-
-        return check_score + speed_score + self.bonus()
+        return score_value(
+            self.checked,
+            self.check_time,
+            self.speed,
+            self.speed_test_passed,
+            self.recent_checks,
+        )
 
 
 @dataclass
@@ -317,6 +340,20 @@ class BlockedConfig:
     speed_test_passed: bool = False
     speed_test_attempted: bool = False
     recent_checks: list = field(default_factory=list)
+
+    def bonus(self) -> float:
+        """the share of recorded windows that were fully successful."""
+        return window_bonus(self.recent_checks)
+
+    def score(self) -> float:
+        """the score used for display, sorting and picking the best."""
+        return score_value(
+            self.checked,
+            self.check_time,
+            self.speed,
+            self.speed_test_passed,
+            self.recent_checks,
+        )
 
 
 @dataclass
@@ -752,7 +789,6 @@ def saver_loop() -> None:
         with STATE_LOCK:
             expired = expire_deprived_locked()
             if settings is not None and advance_all_check_windows(settings):
-                prune_failed_configs(settings)
                 bump_rev()
             if expired:
                 bump_rev()
@@ -991,14 +1027,13 @@ def load_state() -> None:
                 frozen_s = now_s
             windows_frozen_since_s = frozen_s
         advance_all_check_windows(settings)
-        removed = prune_failed_configs(settings)
     LOG.info(
         "loaded %d configs, %d blocked and %d deprived configs",
         len(configs),
         len(blocked_configs),
         len(deprived_configs),
     )
-    if legacy_routing_lists or removed or state_changed:
+    if legacy_routing_lists or state_changed:
         flush_state(force=True)
 
 
@@ -1119,7 +1154,6 @@ def activate_config(key: str) -> bool:
         started = restart_main_xray()
     else:
         started = True
-    prune_failed_configs(settings)
     return started
 
 
@@ -1443,6 +1477,10 @@ def update_config_score(
     during an outage the window history and failure count are frozen, so
     only checks of a refresh are recorded there. if that refresh is a
     crisis too, they are restored afterwards.
+
+    pruning is not done here: refresh pruning happens when the refresh
+    ends, recheck pruning when a recheck fails, and check pruning when the
+    user asks for checks.
     """
     if check_result is not None:
         ok, check_time = check_result
@@ -1459,7 +1497,6 @@ def update_config_score(
         config.check_time = check_time if ok else 999.0
         # A failed connectivity check is not a speed-test result. Keep the
         # latest real speed-test result; an untested config remains N/A.
-        prune_failed_configs(cfg)
 
     if speed_test_passed is not None:
         config.speed_test_attempted = True
@@ -1660,6 +1697,8 @@ def manual_check(
             update_config_score(
                 config, cfg, check_result=(ok, seconds)
             )
+            # the user asked for this check, so this is a pruning point
+            prune_failed_configs(cfg)
             bump_rev()
         if not ok:
             if notify:
@@ -1936,8 +1975,27 @@ def cancel_refresh() -> bool:
 
 
 def clear_failing_configs() -> int:
-    """remove configs at the configured consecutive-failure limit."""
-    return prune_failed_configs(settings)
+    """remove every config whose latest check failed.
+
+    unlike pruning, this ignores consecutive-failure counts and the
+    active/pinned exemptions: the user explicitly asked to clear them.
+    """
+    with STATE_LOCK:
+        doomed = [
+            item for item in configs
+            if item.checked and item.check_time >= 999.0
+        ]
+        if not doomed:
+            return 0
+        was_active = any(item.key == active_key for item in doomed)
+        doomed_ids = {id(item) for item in doomed}
+        configs[:] = [
+            item for item in configs if id(item) not in doomed_ids
+        ]
+        bump_rev()
+    if was_active:
+        deactivate_config()
+    return len(doomed)
 
 
 def expire_crisis_if_needed() -> bool:
@@ -2052,6 +2110,8 @@ def recheck_active() -> None:
                 return
             with STATE_LOCK:
                 update_config_score(best, cfg, check_result=result)
+                if not result[0]:
+                    prune_failed_configs(cfg)
                 bump_rev()
             if result[0]:
                 try:
@@ -2084,9 +2144,11 @@ def recheck_active() -> None:
             update_config_score(
                 active_config, cfg, check_result=outcome
             )
+            if not outcome[0]:
+                prune_failed_configs(cfg)
             bump_rev()
         if outcome[0]:
-            LOG.info("active config still working", name)
+            LOG.info("active config still working: '%s'", name)
             return
         LOG.warning("active config '%s' no longer working", name)
         others = [
@@ -2106,6 +2168,8 @@ def recheck_active() -> None:
             return
         with STATE_LOCK:
             update_config_score(best, cfg, check_result=result)
+            if not result[0]:
+                prune_failed_configs(cfg)
             bump_rev()
         if result[0]:
             try:
@@ -2113,8 +2177,6 @@ def recheck_active() -> None:
             except KeyError:
                 started = False
             if started:
-                with STATE_LOCK:
-                    prune_failed_configs(cfg)
                 return
             deactivate_config()
             LOG.warning("could not activate replacement config '%s'", best.name)
@@ -2351,6 +2413,7 @@ def api_config_details(body: dict) -> dict:
             "speed_test_attempted": config.speed_test_attempted,
             "recent_checks": list(config.recent_checks),
             "n_recorded_windows": settings.n_recorded_windows,
+            "score": config.score(),
         }
 
     try:
@@ -2384,6 +2447,7 @@ def api_config_details(body: dict) -> dict:
         "protocol": parsed.protocol.upper(),
         "transport": str(stream.get("network", "raw")).lower(),
         "tls": str(stream.get("security", "none")).lower(),
+        "score": f'{snapshot["score"]:.2f}',
         "check_time": check_text,
         "speed_result": speed_text,
         "credibility": credibility,
@@ -2733,7 +2797,6 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
                 del config.recent_checks[:-new.n_recorded_windows]
             else:
                 config.recent_checks.clear()
-        prune_failed_configs(new)
         bump_rev()
     notes: list = []
 

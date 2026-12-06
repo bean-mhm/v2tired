@@ -526,8 +526,9 @@ in `state.toml`, so it also survives a restart.
   whose latest check passed becomes active, if "auto select" is on.
 - Speed tests: only configs that passed a check in the same refresh are
   candidates, highest score first.
-- Pruning: the consecutive-failure rule is checked after checks and at the end
-  of a refresh. The active and pinned configs are exempt.
+- Pruning: the consecutive-failure rule is checked at the end of a refresh,
+  when a config fails during a recheck, and after checks requested from the
+  control panel. The active and pinned configs are exempt.
 
 ## Control panel
 
@@ -551,7 +552,7 @@ Log in with the panel password, then:
   Clearing the selection hides the checkboxes.
 
 - The main menu can start or cancel a refresh, show logs, clear everything
-  and refresh, clear configs at the consecutive-failure limit, copy working
+  and refresh, clear every config whose latest check failed, copy working
   or all configs into `local-configs.txt`, toggle "auto select highest score",
   show this README.md, open the settings, or shut v2tired down.
 
@@ -662,7 +663,7 @@ configs also accept `{"all":true}`.
 | `/api/refresh` | `{}` | Start a refresh. |
 | `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |
 | `/api/cancel_refresh` | `{}` | Cancel a running refresh. |
-| `/api/clear_failing` | `{}` | Remove configs currently at the consecutive-failure limit. |
+| `/api/clear_failing` | `{}` | Remove every config whose latest check failed, regardless of consecutive failures. |
 | `/api/auto_select` | `{"value":true}` | Enable or disable automatic selection of the highest-scoring working config. |
 | `/api/quit` | `{}` | Shut down v2tired and its proxy process. |
 | `/api/local/add` | `{"text":"...share links or pasted text..."}` | Extract valid share links and append them to `local-configs.txt`. |

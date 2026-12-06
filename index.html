@@ -986,6 +986,7 @@ async function show_config_details(key) {
         detail_copy_row("protocol", data.protocol) +
         detail_copy_row("transport", data.transport) +
         detail_copy_row("TLS", data.tls) +
+        detail_copy_row("score", data.score) +
         detail_copy_row("last check time", data.check_time) +
         detail_copy_row("last speed test result", data.speed_result) +
         detail_copy_row("credibility", data.credibility) +
@@ -3069,19 +3070,15 @@ const ACTIONS = {
         }
     },
     "clear-failing": () => {
-        const limit = S.status && S.status.max_consecutive_fails || 0;
-        const active_key = S.status && S.status.active_key;
-        const count = limit ? S.configs.filter((item) =>
-            item.consecutive_fails >= limit &&
-            item.key !== active_key).length : 0;
+        const count = S.configs.filter((item) =>
+            item.checked && item.check_time >= 999).length;
         if (!count) {
-            toast(limit ? "no configs at the failure limit" :
-                "consecutive-failure removal is disabled");
+            toast("no configs with a failed latest check");
             return;
         }
-        confirm_box("remove " + count + " configs with " + limit +
-            " consecutive failed checks? the active config stays.",
-            "remove", async () => {
+        confirm_box("remove " + count +
+            " configs whose latest check failed? the active and pinned " +
+            "configs are included.", "remove", async () => {
                 const data = await act("clear_failing", {});
                 if (data) {
                     toast("removed " + data.removed + " failing configs");
