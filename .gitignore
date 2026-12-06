@@ -1,6 +1,6 @@
 __pycache__/
 /xray-bin/**
 /var/state.toml
-/var/config.toml
+/var/settings.toml
 /var/log.txt
 /*.zip
