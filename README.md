@@ -39,8 +39,9 @@ It then rechecks the active config regularly (by default, every minute). If it
 stops working, we switch to the next best-scoring config that still works. If
 that replacement fails too, we start a new refresh.
 
-If a config fails twice (by default) in a row, it is deleted (although, the next
-refresh might add it again from sources).
+If a config fails `max_consecutive_fails` times in a row, it is removed and
+"deprived" for `deprive_timeout_min` minutes. Deprived configs are not re-added
+from sources when a refresh runs.
 
 By default, LAN addresses and (most) Iranian services bypass the proxy, so you
 don't need to turn off your VPN to access your banking app (for example) and
@@ -100,7 +101,7 @@ then turn it back on to use YouTube.
 | File | Description |
 |-|-|
 | `var/settings.toml` | Your settings (described below). `--settings FILE` can put this file at a different path. |
-| `var/state.toml` | V2Ray configs, scores, window history, blocked configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
+| `var/state.toml` | V2Ray configs, scores, window history, blocked configs, deprived configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
 | `var/local-configs.txt` | Your own list of share links, one per line. It is read on every refresh and is always kept under `var/`. |
 | `var/log.txt` | The default log file. `--log-file FILE` can put it at a different path, and `--log-file none` disables file logging. |
 | `var/geosite-ir.txt`| Optional list of Iranian IP and domain patterns used by the default config's direct routing list. |
@@ -121,7 +122,7 @@ when a refresh finishes). It has these phases:
    first and, if that fails, through the currently active config. A source can
    be plain text or a base64 subscription. Lines and share links that cannot be
    parsed are ignored, the valid ones are kept. New links are added unless they
-   are duplicates, blocked, or rejected by the add filters (see
+   are duplicates, blocked, deprived, or rejected by the add filters (see
    [Filtering new configs](#filtering-new-configs)).
 2. **Check.** Every config (or a random sample of `max_checks_per_refresh`) is
    checked in parallel (at most `max_concurrent_checks` at a time). A check
@@ -133,17 +134,21 @@ when a refresh finishes). It has these phases:
    that passed in this refresh download every entry in `speed_test_urls`. Their
    speed is the average of the individual download speeds. The default is 0,
    which disables automatic speed tests to save traffic.
-4. **Finish.** When `max_consecutive_fails` is greater than 0, configs whose
-   last `max_consecutive_fails` checks all failed are removed, except the active
-   config. The list is then sorted, and when "auto select" is on, the proxy
-   switches to the best config whose latest check passed.
+4. **Finish.** When `max_consecutive_fails` is greater than 0, configs that
+   reach that many consecutive failed checks are removed, except the active
+   and pinned configs. When `deprive_timeout_min` is greater than 0, each
+   removed config is kept in the deprived list and skipped by future source
+   imports until its timeout expires. The list is then sorted, and when
+   "auto select" is on, the proxy switches to the best config whose latest
+   check passed.
 
 A refresh is a **crisis** when every sampled config fails its checks. v2tired
 assumes the problem is the connection rather than all configs: it restores
 their previous window histories and consecutive-failure counts, so a
 connection-wide outage does not trigger config removal or fill the histories
-with failures. Their check times and speed-test results are kept (they show as
-failed), but a crisis never switches the active config. The window histories
+with failures. Their check times are kept as failed, while speed-test results
+are left unchanged because a failed connectivity check is not a speed test.
+A crisis never switches the active config. The window histories
 and failure counts then stay frozen until a refresh is not a crisis (see
 [Consecutive-failure removal](#consecutive-failure-removal)).
 
@@ -215,30 +220,30 @@ Keys marked "required" must be present. All others have the default shown.
 
 | Field | Description |
 |-|-|
-| `user_agent` | the `User-Agent` header sent by checks, speed tests and source downloads. Default: a Chrome-on-Windows string (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36`). |
-| `verify_tls` (required) | verify TLS certificates of checks, speed tests and source downloads. Default file: `true`. |
-| `timeout_sec` (required) | overall time limit in seconds for config checks and speed tests (connecting, redirects and the whole download). Default file: `10.0`. |
-| `source_timeout_sec` | overall time limit in seconds for downloading URL sources, including redirects and the whole body. This is separate from `timeout_sec` because subscription files can be much larger than checks. Default: `60.0`. |
-| `max_redirects` (required) | how many HTTP redirects to follow. Default file: `10`. |
+| `user_agent` | The `User-Agent` header sent by checks, speed tests and source downloads. Default: a Chrome-on-Windows string (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36`). |
+| `verify_tls` (required) | Verify TLS certificates of checks, speed tests and source downloads. Default file: `true`. |
+| `timeout_sec` (required) | Overall time limit in seconds for config checks and speed tests (connecting, redirects and the whole download). Default file: `10.0`. |
+| `source_timeout_sec` | Overall time limit in seconds for downloading URL sources, including redirects and the whole body. This is separate from `timeout_sec` because subscription files can be much larger than checks. Default: `60.0`. |
+| `max_redirects` (required) | How many HTTP redirects to follow. Default file: `10`. |
 
 ### [control_panel]
 
 | Field | Description |
 |-|-|
 | `listen_addr` (required) | `"host:port"` of the web panel, IPv6 as `"[::1]:port"`. Default file: `"127.0.0.1:7344"`. |
-| `password` | panel password. Default: `""`. An empty password turns the login check off. The default file sets `"admin"`, change it. |
+| `password` | Panel password. Default: `""`. An empty password turns the login check off. The default file sets `"admin"`, change it. |
 
 ### [socks]
 
 | Field | Description |
 |-|-|
 | `listen_addr` (required) | `"host:port"` of the SOCKS proxy. Use `127.0.0.1` for this device only, `0.0.0.0` for everything on the LAN. Default file: `"127.0.0.1:10505"`. |
-| `username`, `password` | optional SOCKS authentication. Default: `""`. Either set both or leave both empty. |
-| `direct_domains` | domains that bypass the proxy. A leading period (`.example.com`) matches the domain and all of its subdomains, without it only the exact domain matches. Xray prefixes such as `geosite:` also work. Default: `[]`. |
+| `username`, `password` | Optional SOCKS authentication. Default: `""`. Either set both or leave both empty. |
+| `direct_domains` | Domains that bypass the proxy. A leading period (`.example.com`) matches the domain and all of its subdomains, without it only the exact domain matches. Xray prefixes such as `geosite:` also work. Default: `[]`. |
 | `direct_ips` | IP addresses and CIDRs that bypass the proxy. `geoip:` also works. Default: `[]`. |
-| `direct_geosites` | paths to files whose entries bypass the proxy. Each item is an absolute path or a path relative to the directory containing the settings file. The special item `"[local]"` adds common local-network ranges and `localhost` without needing a file. Default: `["[local]", "./geosite-ir.txt"]`. |
-| `blocked_domains`, `blocked_ips` | same formats as their `direct_` versions, but matching traffic is dropped. Default: `[]`. |
-| `blocked_geosites` | geosite file paths with entries to drop. It uses the same path rules and `[local]` option as `direct_geosites`. Default: `[]`. |
+| `direct_geosites` | Paths to files whose entries bypass the proxy. Each item is an absolute path or a path relative to the directory containing the settings file. The special item `"[local]"` adds common local-network ranges and `localhost` without needing a file. Default: `["[local]", "./geosite-ir.txt"]`. |
+| `blocked_domains`, `blocked_ips` | Same formats as their `direct_` versions, but matching traffic is dropped. Default: `[]`. |
+| `blocked_geosites` | Geosite file paths with entries to drop. It uses the same path rules and `[local]` option as `direct_geosites`. Default: `[]`. |
 
 A geosite file is UTF-8 text with one entry per line. Blank lines and lines
 starting with `#` are ignored. IPv4 and IPv6 addresses may include CIDR
@@ -273,18 +278,19 @@ ignored.
 
 | Field | Description |
 |-|-|
-| `refresh_interval_min` (required) | minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
-| `recheck_interval_min` | minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
-| `crisis_timeout_min` | minutes before crisis mode ends automatically. Default: `15`. |
-| `crisis_check_urls` | a non-empty list of `{ url, status_code?, md5?, response_text? }` tables, checked directly during crisis mode. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
-| `max_checks_per_refresh` | check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `300`. |
-| `n_recorded_windows` | how many of the latest `refresh_interval_min`-minute windows are remembered. A window is successful when it has at least one check and none of its checks failed. A window with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Consecutive-failure removal](#consecutive-failure-removal)). Default: `24`. |
-| `max_consecutive_fails` | remove a config after this many consecutive failed checks (individual checks, not windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
-| `check_urls` (required) | a non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
-| `speed_test_urls` (required) | a non-empty list in the same format. Every response must match its own rules, so a truncated download does not count. The config's speed is the average of the download speeds for the list. Default file: an image from the Adobe blog with its MD5. |
-| `top_configs_to_speed_test_after_refresh` | how many configs get a speed test after each refresh. `0` disables automatic speed tests. Default: `0`. |
-| `max_concurrent_checks` (required) | size of the parallel check pool. Default file: `8`. |
-| `sources` (required) | list of `{ type = "file", path = "..." }` or `{ type = "url", url = "..." }`. A relative file path is relative to the directory containing the settings file. On Windows, write paths with forward slashes (`"C:/configs/list.txt"`) or as single-quoted TOML strings (`'C:\configs\list.txt'`), because backslashes are escapes in `"..."`. `local-configs.txt` is always included on top of this list. |
+| `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
+| `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
+| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `15`. |
+| `crisis_check_urls` | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables, checked directly during crisis mode. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `300`. |
+| `n_recorded_windows` | How many of the latest `refresh_interval_min`-minute windows are remembered. A window is successful when it has at least one check and none of its checks failed. A window with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Consecutive-failure removal](#consecutive-failure-removal)). Default: `24`. |
+| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
+| `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for this many minutes. Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `60`. |
+| `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
+| `speed_test_urls` (required) | A non-empty list in the same format. Every response must match its own rules, so a truncated download does not count. The config's speed is the average of the download speeds for the list. Default file: an image from the Adobe blog with its MD5. |
+| `top_configs_to_speed_test_after_refresh` | How many configs get a speed test after each refresh. `0` disables automatic speed tests. Default: `0`. |
+| `max_concurrent_checks` (required) | Size of the parallel check pool. Default file: `8`. |
+| `sources` (required) | List of `{ type = "file", path = "..." }` or `{ type = "url", url = "..." }`. A relative file path is relative to the directory containing the settings file. On Windows, write paths with forward slashes (`"C:/configs/list.txt"`) or as single-quoted TOML strings (`'C:\configs\list.txt'`), because backslashes are escapes in `"..."`. `local-configs.txt` is always included on top of this list. |
 
 #### Filtering new configs
 
@@ -348,7 +354,9 @@ A pattern matches if it is found anywhere in the text (`re.search`), so use
 `^` and `$` to match the start and the end. Matching is case-sensitive. To
 ignore case, start the pattern with `(?i)`. The full syntax is in the Python
 documentation:
-<https://docs.python.org/3/library/re.html#regular-expression-syntax>.
+
+- <https://docs.python.org/3/library/re.html#regular-expression-syntax>.
+
 Patterns are checked when `settings.toml` is read, and an invalid one is an
 error.
 
@@ -385,12 +393,12 @@ tcp_fast_open = true
 
 | Field | Description |
 |-|-|
-| `mux_concurrency` | enable Xray multiplexing with this many concurrent streams. `0` (the default) disables it. It is applied only to VLESS and VMess outbounds; some flows and servers do not support multiplexing. |
-| `fragment` | enable TCP fragmentation for the configured outbound. Default: `false`. The remaining fragment fields are ignored when this is `false`. |
+| `mux_concurrency` | Enable Xray multiplexing with this many concurrent streams. `0` (the default) disables it. It is applied only to VLESS and VMess outbounds; some flows and servers do not support multiplexing. |
+| `fragment` | Enable TCP fragmentation for the configured outbound. Default: `false`. The remaining fragment fields are ignored when this is `false`. |
 | `fragment_packets` | `"tlshello"` to fragment only the TLS ClientHello, or a positive packet number/range such as `"1-3"`. Default: `"tlshello"`. |
-| `fragment_length` | byte length or range used for each fragment. Default: `"100-200"`. |
-| `fragment_interval` | delay or delay range between fragments in milliseconds. Default: `"10-20"`. |
-| `tcp_fast_open` | request TCP Fast Open for the outbound connection. Default: `false`. |
+| `fragment_length` | Byte length or range used for each fragment. Default: `"100-200"`. |
+| `fragment_interval` | Delay or delay range between fragments in milliseconds. Default: `"10-20"`. |
+| `tcp_fast_open` | Request TCP Fast Open for the outbound connection. Default: `false`. |
 
 ## Scoring
 
@@ -438,9 +446,10 @@ or a failed latest check contributes 0.
 
 The speed component rewards a fast download and is less than 1. For example, a
 successful speed test at 4 MiB/s (32 Mbps) contributes `4 / 6 = 0.6667`. A
-failed check or speed test resets the recorded speed and contributes 0. The
-component is based on the latest speed-test attempt, not on an earlier
-successful test.
+failed speed-test attempt contributes 0. A failed connectivity check does not
+change the stored speed-test result; when no speed test has ever run, the speed
+component is 0. The component is based on the latest speed-test attempt, not on
+an earlier successful test.
 
 The bonus is between 0 and 1. With the default history of 24 windows, each
 successful window contributes `1 / 24` to the bonus until it leaves the
@@ -476,16 +485,22 @@ rechecks of the active config and the check actions in the panel, and every
 check counts.
 
 When the count reaches `max_consecutive_fails`, the config is removed. The
-active and pinned configs are exempt. Set `max_consecutive_fails = 0` to disable
-this removal rule.
+active and pinned configs are exempt. With `deprive_timeout_min` greater than
+zero, the removed config is also recorded as deprived and is skipped when
+links are imported from local files or URLs. The timeout starts when the
+config is removed and survives restarts. It expires automatically, or you
+can undeprive one config or all of them in Settings. Setting
+`deprive_timeout_min = 0` disables this temporary source exclusion. Set
+`max_consecutive_fails = 0` to disable automatic removal altogether.
 
 A refresh that fails every sampled check, or is canceled because the network
 is down, is a **crisis**. v2tired restores the window histories and
 consecutive-failure counts of the sampled configs because it assumes the
 connection may be down. Those failed checks therefore neither count towards
 removal nor enter the window history, and the refresh does not switch the
-active config. The check times (all "failed") and speed-test results (also
-"failed") from the crisis are kept, though.
+active config. The check times (all "failed") from the crisis are kept.
+Speed-test results remain the last actual speed-test results; a failed
+connectivity check does not mark an unattempted speed test as failed.
 
 ### Outage freeze during consecutive crises
 
@@ -525,8 +540,9 @@ Log in with the panel password, then:
   "show more" adds 200 each time. Each row can be activated, pinned to the
   top, removed, blocked (removed and never added again), copied, checked or
   checked with a speed test, or have its details shown in a popup. The speed
-  column shows `N/A` until a speed test has run, and `failed` when the latest
-  check or speed test failed.
+  column shows `N/A` until a speed test has actually been attempted, and
+  `failed` only when that speed test itself failed. A failed connectivity
+  check does not turn an untested speed result into `failed`.
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
@@ -541,9 +557,14 @@ Log in with the panel password, then:
 
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`
-  editor (including routing rules) and the list of blocked configs. The logs
-  window is opened from the home page three-dots menu. Clicking its dimmed
-  background closes it.
+  editor (including routing rules), the blocked configs and the deprived
+  configs. Both archive tables show their entry counts, support row selection
+  and bulk actions, and offer per-entry actions. Deprived configs show a live
+  remaining-time countdown and can be undeprived individually or all at once.
+  The log-level selector takes effect immediately for Python and Xray; the
+  command-line setting is used again on the next restart. The logs window is
+  opened from the home page three-dots menu. Clicking its dimmed background
+  closes it.
 
 - Local configs are the share links in `local-configs.txt`. The list shows 3
   entries first and "show more" adds 200 each time. The add button takes any
@@ -574,3 +595,85 @@ each config (not at the server address).
   `settings.toml` filters, so you can try a filter pattern here before putting
   it into `settings.toml`. An invalid expression shows the error and matches
   nothing.
+
+## Control panel API
+
+The control panel communicates with the Python process through a small JSON
+HTTP API under `/api/`. The API is also available to scripts, so you can
+automate refreshes, config management and runtime settings without scraping
+the HTML page. It listens on the same address and port as the control panel.
+
+### Authentication and request format
+
+Except for login, API routes require a panel session. Send a JSON object in the
+body of each `POST` request and read a JSON object from the response. `GET`
+requests have no body. A successful login sets an HTTP-only session cookie;
+keep and send that cookie on later requests. An unauthenticated request returns
+HTTP `401`, an unknown route returns `404`, and invalid request data returns
+`400`. API errors have an `error` field.
+
+For example, with the default local panel address and password:
+
+```sh
+curl -c cookies.txt \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"admin"}' \
+  http://127.0.0.1:7344/api/login
+
+curl -b cookies.txt http://127.0.0.1:7344/api/status
+
+curl -b cookies.txt \
+  -H 'Content-Type: application/json' \
+  -d '{"level":"debug"}' \
+  http://127.0.0.1:7344/api/log_level
+```
+
+### Read-only routes
+
+| Method and route | Purpose |
+|-|-|
+| `GET /api/status` | Runtime summary: refresh state, active config, SOCKS address, config count, next refresh time and alerts. |
+| `GET /api/configs` | Current config rows and their score, check, speed-test, credibility and selection data. Returns `rev` and `configs`. |
+| `GET /api/logs?after=N` | Log lines newer than sequence number `N`, plus the latest sequence number. Omit `after` to read from the beginning of the retained ring buffer. |
+| `GET /api/settings` | Current `settings.toml` text, version, active log level, blocked entries and deprived entries with absolute expiry and remaining seconds. |
+| `GET /api/local` | Entries in `local-configs.txt`, each with `key`, `name` and `share_link`. |
+| `GET /api/readme` | Current README text. |
+
+### Actions
+
+All action routes below use `POST` with a JSON object. A config can be named
+with a single `key` or a `keys` array. Operations on blocked and deprived
+configs also accept `{"all":true}`.
+
+| Route | Body | Purpose |
+|-|-|-|
+| `/api/login` | `{"password":"..."}` | Create a session cookie. |
+| `/api/settings` | `{"text":"...settings.toml contents..."}` | Validate, save and apply settings. |
+| `/api/log_level` | `{"level":"error"}`, `warning`, `info` or `debug` | Change Python and Xray log verbosity at runtime. It is not written into `settings.toml`; the command-line level applies after restart. |
+| `/api/details` | `{"key":"..."}` | Return parsed connection details and the latest check, speed-test and credibility values for a config in any panel list. |
+| `/api/activate` | `{"key":"..."}` | Activate a config from the main list. |
+| `/api/pin` | `{"key":"...","pinned":true}` or `{"keys":[...],"pinned":false}` | Pin or unpin configs. Omit `pinned` to toggle each selected config. |
+| `/api/remove` | `{"key":"..."}` or `{"keys":[...]}` | Remove configs from the current list. |
+| `/api/block` | `{"key":"..."}` or `{"keys":[...]}` | Remove configs and prevent source imports from adding them again. |
+| `/api/unblock` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | Unblock one, several or all blocked configs. |
+| `/api/undeprive` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | End the temporary source exclusion for one, several or all deprived configs. |
+| `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs. Set `speed` to `true` to also run speed tests. |
+| `/api/search` | `{"pattern":"...","scope":"configs"}` or `{"scope":"local"}` | Regex-search names and share links; returns matching config keys. |
+| `/api/refresh` | `{}` | Start a refresh. |
+| `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |
+| `/api/cancel_refresh` | `{}` | Cancel a running refresh. |
+| `/api/clear_failing` | `{}` | Remove configs currently at the consecutive-failure limit. |
+| `/api/auto_select` | `{"value":true}` | Enable or disable automatic selection of the highest-scoring working config. |
+| `/api/quit` | `{}` | Shut down v2tired and its proxy process. |
+| `/api/local/add` | `{"text":"...share links or pasted text..."}` | Extract valid share links and append them to `local-configs.txt`. |
+| `/api/local/remove` | `{"key":"..."}` or `{"keys":[...]}` | Remove local share links. |
+| `/api/local/check` | `{"keys":[...],"speed":true}` | Add selected local configs to the current list if needed, then check them. |
+| `/api/local/activate` | `{"key":"..."}` | Activate a config from `local-configs.txt`. |
+| `/api/local/from_configs` | `{"mode":"working"}` or `{"mode":"all"}` | Copy working configs, or every current config, into `local-configs.txt`. |
+
+Most state-changing actions return `{"ok":true}` and often a `count` or
+`note`. Checks and refreshes run asynchronously; poll `/api/status` and
+`/api/configs` to observe their progress and results. The `rev` field changes
+when config state changes and can be used to avoid re-fetching the config list
+unnecessarily. Treat config keys as opaque identifiers and pass share links
+back only to endpoints that explicitly accept text or links.

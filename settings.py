@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import json
 import os
 import re
@@ -64,6 +65,7 @@ DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
 DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
 DEFAULT_N_RECORDED_WINDOWS: int = 24
 DEFAULT_MAX_CONSECUTIVE_FAILS: int = 2
+DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 720.0
 DEFAULT_TOP_CONFIGS_TO_SPEED_TEST: int = 0
 
 
@@ -110,6 +112,8 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f"max_checks_per_refresh = {DEFAULT_MAX_CHECKS_PER_REFRESH}",
         f"n_recorded_windows = {DEFAULT_N_RECORDED_WINDOWS}",
         f"max_consecutive_fails = {DEFAULT_MAX_CONSECUTIVE_FAILS}",
+        f"deprive_timeout_min = {DEFAULT_DEPRIVE_TIMEOUT_MIN}  "
+        "# 0 disables deprivation",
         "check_urls = [",
         '  { url = "https://www.youtube.com/generate_204", '
         "status_code = 204 },",
@@ -229,6 +233,7 @@ class Settings:
     max_checks_per_refresh: int
     n_recorded_windows: int
     max_consecutive_fails: int
+    deprive_timeout_min: float
     check_urls: list
     speed_test_urls: list
     top_configs_to_speed_test_after_refresh: int
@@ -255,6 +260,7 @@ KNOWN_KEYS: dict = {
         "max_checks_per_refresh",
         "n_recorded_windows",
         "max_consecutive_fails",
+        "deprive_timeout_min",
         "check_urls",
         "speed_test_urls",
         "top_configs_to_speed_test_after_refresh",
@@ -303,6 +309,7 @@ OPTIONAL_KEYS: dict = {
         "max_checks_per_refresh": DEFAULT_MAX_CHECKS_PER_REFRESH,
         "n_recorded_windows": DEFAULT_N_RECORDED_WINDOWS,
         "max_consecutive_fails": DEFAULT_MAX_CONSECUTIVE_FAILS,
+        "deprive_timeout_min": DEFAULT_DEPRIVE_TIMEOUT_MIN,
         "top_configs_to_speed_test_after_refresh": (
             DEFAULT_TOP_CONFIGS_TO_SPEED_TEST
         ),
@@ -742,6 +749,9 @@ def parse_settings_text(
     max_consecutive_fails = read_value(
         configs, "configs", "max_consecutive_fails", "int"
     )
+    deprive_timeout = read_value(
+        configs, "configs", "deprive_timeout_min", "float"
+    )
     workers = read_value(configs, "configs", "max_concurrent_checks", "int")
     top_n = read_value(
         configs,
@@ -780,6 +790,11 @@ def parse_settings_text(
     if max_consecutive_fails < 0:
         raise SettingsError(
             "[configs] 'max_consecutive_fails' must be >= 0"
+        )
+    if not math.isfinite(deprive_timeout) or deprive_timeout < 0:
+        raise SettingsError(
+            "[configs] 'deprive_timeout_min' must be finite and >= 0 "
+            "(0 disables deprivation)"
         )
     if workers < 1:
         raise SettingsError("[configs] 'max_concurrent_checks' must be >= 1")
@@ -850,6 +865,7 @@ def parse_settings_text(
         max_checks_per_refresh=max_checks,
         n_recorded_windows=recorded_windows,
         max_consecutive_fails=max_consecutive_fails,
+        deprive_timeout_min=deprive_timeout,
         check_urls=check_urls,
         speed_test_urls=speed_test_urls,
         top_configs_to_speed_test_after_refresh=top_n,

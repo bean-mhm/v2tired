@@ -311,12 +311,24 @@ class BlockedConfig:
     name: str
     share_link: str
     key: str
+    checked: bool = False
+    check_time: float = 999.0
+    speed: float = 0.0
+    speed_test_passed: bool = False
+    speed_test_attempted: bool = False
+    recent_checks: list = field(default_factory=list)
+
+
+@dataclass
+class DeprivedConfig(BlockedConfig):
+    expires_at: float = 0.0
 
 
 # all mutable state below is guarded by STATE_LOCK
 STATE_LOCK: threading.RLock = threading.RLock()
 configs: list = []  # list[Config], the global config list
 blocked_configs: list = []  # list[BlockedConfig]
+deprived_configs: list = []  # list[DeprivedConfig]
 auto_select: bool = True
 active_key: str | None = None
 active_name: str = ""
@@ -380,6 +392,31 @@ def make_config(link: str) -> Config | None:
         protocol=parsed.protocol,
         address=parsed.address,
     )
+
+
+def archive_config(config: Config, archive_type: Any = BlockedConfig) -> Any:
+    """copy the fields needed to manage and inspect a removed config."""
+    return archive_type(
+        name=config.name,
+        share_link=config.share_link,
+        key=config.key,
+        checked=config.checked,
+        check_time=config.check_time,
+        speed=config.speed,
+        speed_test_passed=config.speed_test_passed,
+        speed_test_attempted=config.speed_test_attempted,
+        recent_checks=list(config.recent_checks),
+    )
+
+
+def expire_deprived_locked(now_ts: float | None = None) -> int:
+    """drop expired deprivation records (caller holds STATE_LOCK)."""
+    now = time.time() if now_ts is None else now_ts
+    before = len(deprived_configs)
+    deprived_configs[:] = [
+        item for item in deprived_configs if item.expires_at > now
+    ]
+    return before - len(deprived_configs)
 
 
 # temporary Xray processes and config checks
@@ -538,6 +575,28 @@ def repair_toml_surrogates(text: str) -> str:
     return lone.sub(lambda _match: "\\uFFFD", text)
 
 
+def archive_state_lines(section: str, item: BlockedConfig) -> list:
+    """serialize a blocked or deprived config table."""
+    lines = [
+        "",
+        f"[[{section}]]",
+        "share_link = " + toml_text(item.share_link),
+        "checked = " + toml_text(item.checked),
+        "check_time = " + toml_text(float(item.check_time)),
+        "speed = " + toml_text(float(item.speed)),
+        "speed_test_passed = " + toml_text(item.speed_test_passed),
+        "speed_test_attempted = " + toml_text(
+            item.speed_test_attempted
+        ),
+        "recent_checks = " + toml_text(
+            "".join("1" if ok else "0" for ok in item.recent_checks)
+        ),
+    ]
+    if isinstance(item, DeprivedConfig):
+        lines.append("expires_at = " + toml_text(float(item.expires_at)))
+    return lines
+
+
 def advance_config_window(
     config: Config, cfg: Settings, now_s: float | None = None
 ) -> bool:
@@ -658,11 +717,9 @@ def dump_state_locked() -> str:
             "pinned = " + toml_text(config.pinned),
         ]
     for blocked in blocked_configs:
-        lines += [
-            "",
-            "[[blocked]]",
-            "share_link = " + toml_text(blocked.share_link),
-        ]
+        lines.extend(archive_state_lines("blocked", blocked))
+    for deprived in deprived_configs:
+        lines.extend(archive_state_lines("deprived", deprived))
     return "\n".join(lines) + "\n"
 
 
@@ -693,8 +750,11 @@ def saver_loop() -> None:
     """background thread saving the state a few seconds after changes."""
     while not STOP.wait(3.0):
         with STATE_LOCK:
+            expired = expire_deprived_locked()
             if settings is not None and advance_all_check_windows(settings):
                 prune_failed_configs(settings)
+                bump_rev()
+            if expired:
                 bump_rev()
         flush_state()
 
@@ -758,8 +818,55 @@ def migrate_state_routing_lists(data: dict) -> bool:
     return True
 
 
+def restore_archive_item(
+    item: dict, archive_type: Any = BlockedConfig
+) -> BlockedConfig | None:
+    """restore the inspectable fields of a blocked or deprived config."""
+    config = make_config(str(item.get("share_link", "")))
+    if config is None:
+        return None
+    try:
+        check_time = float(item.get("check_time", 999.0))
+        speed = float(item.get("speed", 0.0))
+    except (TypeError, ValueError):
+        check_time, speed = 999.0, 0.0
+    history = item.get("recent_checks", "")
+    if isinstance(history, str):
+        recorded = [char == "1" for char in history if char in "01"]
+        limit = settings.n_recorded_windows
+        recent_checks = recorded[-limit:] if limit else []
+    else:
+        recent_checks = []
+    values = {
+        "name": config.name,
+        "share_link": config.share_link,
+        "key": config.key,
+        "checked": bool(item.get("checked", False)),
+        "check_time": check_time,
+        "speed": speed,
+        "speed_test_passed": bool(
+            item.get("speed_test_passed", False)
+        ),
+        "speed_test_attempted": bool(
+            item.get(
+                "speed_test_attempted",
+                bool(item.get("speed_test_passed", False)) or speed > 0,
+            )
+        ),
+        "recent_checks": recent_checks,
+    }
+    if not values["speed_test_passed"]:
+        values["speed"] = 0.0
+    if archive_type is DeprivedConfig:
+        try:
+            values["expires_at"] = float(item.get("expires_at", 0.0))
+        except (TypeError, ValueError):
+            values["expires_at"] = 0.0
+    return archive_type(**values)
+
+
 def load_state() -> None:
-    """restore configs and blocked configs from state.toml."""
+    """restore configs, blocked configs and deprivation records."""
     global auto_select, active_key, active_name, active_link
     global windows_frozen_since_s
     if not os.path.exists(STATE_PATH):
@@ -784,6 +891,7 @@ def load_state() -> None:
             LOG.warning("could not rewrite repaired state.toml: %s", error)
 
     legacy_routing_lists = migrate_state_routing_lists(data)
+    state_changed = False
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
 
@@ -814,7 +922,8 @@ def load_state() -> None:
             if config.checked and config.check_time >= 999.0:
                 config.speed = 0.0
                 config.speed_test_passed = False
-                config.speed_test_attempted = True
+                # older versions marked failed checks as speed-test attempts
+                config.speed_test_attempted = False
             config.pinned = bool(
                 item.get("pinned", item.get("never_remove", False))
             )
@@ -850,11 +959,18 @@ def load_state() -> None:
                 config.recent_checks = recorded[-limit:] if limit else []
             configs.append(config)
         for item in data.get("blocked", []):
-            config = make_config(str(item.get("share_link", "")))
-            if config is not None:
-                blocked_configs.append(
-                    BlockedConfig(config.name, config.share_link, config.key)
-                )
+            archived = restore_archive_item(item, BlockedConfig)
+            if archived is not None and all(
+                row.key != archived.key for row in blocked_configs
+            ):
+                blocked_configs.append(archived)
+        for item in data.get("deprived", []):
+            archived = restore_archive_item(item, DeprivedConfig)
+            if archived is not None and all(
+                row.key != archived.key for row in deprived_configs
+            ):
+                deprived_configs.append(archived)
+        state_changed = bool(expire_deprived_locked())
         link = str(data.get("active_link", ""))
         restored = make_config(link) if link else None
         if restored is not None:
@@ -877,11 +993,12 @@ def load_state() -> None:
         advance_all_check_windows(settings)
         removed = prune_failed_configs(settings)
     LOG.info(
-        "loaded %d configs and %d blocked configs",
+        "loaded %d configs, %d blocked and %d deprived configs",
         len(configs),
         len(blocked_configs),
+        len(deprived_configs),
     )
-    if legacy_routing_lists or removed:
+    if legacy_routing_lists or removed or state_changed:
         flush_state(force=True)
 
 
@@ -1025,9 +1142,7 @@ def remove_config(key: str, block: bool) -> bool:
             return False
         configs.remove(config)
         if block:
-            blocked_configs.append(
-                BlockedConfig(config.name, config.share_link, config.key)
-            )
+            blocked_configs.append(archive_config(config))
         was_active = key == active_key
         bump_rev()
     if was_active:
@@ -1176,14 +1291,21 @@ def add_links(links: list, cfg: Settings | None = None) -> tuple:
     filtered = 0
     with STATE_LOCK:
         rules = (cfg or settings).add_filters
+        if expire_deprived_locked():
+            bump_rev()
         existing = {config.key for config in configs}
         blocked = {item.key for item in blocked_configs}
+        deprived = {item.key for item in deprived_configs}
         rejected: set = set()  # filtered keys, so duplicates count once
         for link in links:
             config = make_config(link)
             if config is None:
                 continue
-            if config.key in existing or config.key in blocked:
+            if (
+                config.key in existing
+                or config.key in blocked
+                or config.key in deprived
+            ):
                 continue
             if config.key in rejected:
                 continue
@@ -1266,11 +1388,6 @@ def load_source(
     return True
 
 
-def consecutive_failures(config: Config) -> int:
-    """count the failed checks in a row, newest first."""
-    return config.consecutive_fails
-
-
 def should_prune_config(config: Config, cfg: Settings) -> bool:
     """true when a config reached the failure limit and is not protected."""
     limit = cfg.max_consecutive_fails
@@ -1278,7 +1395,7 @@ def should_prune_config(config: Config, cfg: Settings) -> bool:
         limit > 0
         and config.key != active_key
         and not config.pinned
-        and consecutive_failures(config) >= limit
+        and config.consecutive_fails >= limit
     )
 
 
@@ -1287,11 +1404,29 @@ def prune_failed_configs(cfg: Settings) -> int:
     with STATE_LOCK:
         doomed = [item for item in configs if should_prune_config(item, cfg)]
         if doomed:
+            timeout_s = cfg.deprive_timeout_min * SEC_PER_MIN
+            if timeout_s > 0:
+                expires_at = time.time() + timeout_s
+                for config in doomed:
+                    deprived_configs[:] = [
+                        item for item in deprived_configs
+                        if item.key != config.key
+                    ]
+                    deprived = archive_config(config, DeprivedConfig)
+                    deprived.expires_at = expires_at
+                    deprived_configs.append(deprived)
             doomed_ids = {id(item) for item in doomed}
             configs[:] = [
                 item for item in configs if id(item) not in doomed_ids
             ]
             bump_rev()
+            if timeout_s > 0:
+                LOG.info(
+                    "deprived %d configs for %.2f minutes after "
+                    "consecutive failures",
+                    len(doomed),
+                    cfg.deprive_timeout_min,
+                )
         return len(doomed)
 
 
@@ -1322,10 +1457,8 @@ def update_config_score(
                 config.consecutive_fails += 1
 
         config.check_time = check_time if ok else 999.0
-        if not ok:
-            config.speed = 0.0
-            config.speed_test_passed = False
-            config.speed_test_attempted = True
+        # A failed connectivity check is not a speed-test result. Keep the
+        # latest real speed-test result; an untested config remains N/A.
         prune_failed_configs(cfg)
 
     if speed_test_passed is not None:
@@ -1391,6 +1524,7 @@ def restore_refresh_window_states_locked(
 ) -> None:
     """roll back refresh-only window and failure updates (hold STATE_LOCK)."""
     blocked = {item.key for item in blocked_configs}
+    restored_keys: set = set()
     for item in snapshot:
         state = previous_states.get(id(item))
         if state is None:
@@ -1402,6 +1536,14 @@ def restore_refresh_window_states_locked(
             and find_config(item.key) is None
         ):
             configs.append(item)
+            restored_keys.add(item.key)
+    if restored_keys:
+        # a config removed during this refresh may have been deprived before
+        # the refresh was recognized as a connection-wide crisis.
+        deprived_configs[:] = [
+            item for item in deprived_configs
+            if item.key not in restored_keys
+        ]
     bump_rev()
 
 
@@ -2162,13 +2304,113 @@ def api_configs(_query: dict) -> dict:
                 "speed": round(item.speed, 1),
                 "speed_test_passed": item.speed_test_passed,
                 "speed_test_attempted": item.speed_test_attempted,
-                "consecutive_fails": consecutive_failures(item),
+                "consecutive_fails": item.consecutive_fails,
                 "checked": item.checked,
                 "pinned": item.pinned,
             }
             for item in configs
         ]
         return {"rev": state_rev, "configs": rows}
+
+
+def api_config_details(body: dict) -> dict:
+    """return safe-to-display metadata for a config in any panel list."""
+    key = str(body.get("key", ""))
+    if not key:
+        raise ApiError("config key is required")
+    with STATE_LOCK:
+        config = find_config(key)
+        if config is None:
+            config = next(
+                (item for item in blocked_configs if item.key == key), None
+            )
+        if config is None:
+            config = next(
+                (item for item in deprived_configs if item.key == key), None
+            )
+        if config is None:
+            link = next(
+                (
+                    item["share_link"] for item in local_entries()
+                    if item["key"] == key
+                ),
+                "",
+            )
+            if not link:
+                raise ApiError("config not found", 404)
+            config = make_config(link)
+        if config is None:
+            raise ApiError("config not found", 404)
+        snapshot = {
+            "share_link": config.share_link,
+            "name": config.name,
+            "checked": config.checked,
+            "check_time": config.check_time,
+            "speed": config.speed,
+            "speed_test_passed": config.speed_test_passed,
+            "speed_test_attempted": config.speed_test_attempted,
+            "recent_checks": list(config.recent_checks),
+            "n_recorded_windows": settings.n_recorded_windows,
+        }
+
+    try:
+        parsed = parse_share_link(snapshot["share_link"])
+    except ShareLinkError as error:
+        raise ApiError(f"cannot parse config details: {error}", 400) from error
+    stream = parsed.outbound.get("streamSettings", {})
+    check_time = snapshot["check_time"]
+    if not snapshot["checked"]:
+        check_text = "N/A"
+    elif check_time >= 999.0:
+        check_text = "failed"
+    else:
+        check_text = f"{check_time * 1000:.0f} ms"
+    if not snapshot["speed_test_attempted"]:
+        speed_text = "N/A"
+    elif not snapshot["speed_test_passed"] or snapshot["speed"] <= 0:
+        speed_text = "failed"
+    else:
+        speed_text = format_speed(snapshot["speed"])
+    total = snapshot["n_recorded_windows"]
+    if total > 0:
+        passed = sum(snapshot["recent_checks"][-total:])
+        credibility = f"{round(passed / total * 100)}% ({passed}/{total})"
+    else:
+        credibility = "N/A"
+    return {
+        "name": snapshot["name"],
+        "share_link": snapshot["share_link"],
+        "address": parsed.address,
+        "protocol": parsed.protocol.upper(),
+        "transport": str(stream.get("network", "raw")).lower(),
+        "tls": str(stream.get("security", "none")).lower(),
+        "check_time": check_text,
+        "speed_result": speed_text,
+        "credibility": credibility,
+    }
+
+
+def api_log_level(body: dict) -> dict:
+    """change Python and Xray log verbosity without restarting Python."""
+    global LOG_LEVEL
+    level = str(body.get("level", "")).strip().lower()
+    if level == "warn":
+        level = "warning"
+    if level not in ("error", "warning", "info", "debug"):
+        raise ApiError("log level must be error, warning, info or debug")
+    if level == LOG_LEVEL:
+        return {"ok": True, "level": level}
+    LOG_LEVEL = level
+    LOG.setLevel(LOG_LEVELS[level])
+    with STATE_LOCK:
+        has_active = bool(active_link)
+    if has_active and not restart_main_xray():
+        return {
+            "ok": True,
+            "level": level,
+            "note": "log level changed, but Xray could not be restarted",
+        }
+    return {"ok": True, "level": level}
 
 
 
@@ -2260,12 +2502,35 @@ def api_quit(_body: dict) -> dict:
 def api_unblock(body: dict) -> dict:
     with STATE_LOCK:
         if body.get("all"):
+            count = len(blocked_configs)
             blocked_configs.clear()
         else:
-            key = str(body.get("key", ""))
-            blocked_configs[:] = [b for b in blocked_configs if b.key != key]
-        bump_rev()
-    return {"ok": True}
+            keys = set(keys_from_body(body))
+            before = len(blocked_configs)
+            blocked_configs[:] = [
+                item for item in blocked_configs if item.key not in keys
+            ]
+            count = before - len(blocked_configs)
+        if count:
+            bump_rev()
+    return {"ok": True, "count": count}
+
+
+def api_undeprive(body: dict) -> dict:
+    with STATE_LOCK:
+        if body.get("all"):
+            count = len(deprived_configs)
+            deprived_configs.clear()
+        else:
+            keys = set(keys_from_body(body))
+            before = len(deprived_configs)
+            deprived_configs[:] = [
+                item for item in deprived_configs if item.key not in keys
+            ]
+            count = before - len(deprived_configs)
+        if count:
+            bump_rev()
+    return {"ok": True, "count": count}
 
 
 def api_check(body: dict) -> dict:
@@ -2412,13 +2677,31 @@ def api_settings_get(_query: dict) -> dict:
     except OSError:
         settings_text = DEFAULT_SETTINGS_TEXT
     with STATE_LOCK:
+        if expire_deprived_locked():
+            bump_rev()
+        now_ts = time.time()
         return {
             "settings_toml": settings_text,
             "settings_name": os.path.basename(SETTINGS_PATH),
             "version": VERSION,
+            "log_level": LOG_LEVEL,
             "blocked": [
-                {"key": b.key, "name": b.name, "share_link": b.share_link}
+                {
+                    "key": b.key,
+                    "name": b.name,
+                    "share_link": b.share_link,
+                }
                 for b in blocked_configs
+            ],
+            "deprived": [
+                {
+                    "key": item.key,
+                    "name": item.name,
+                    "share_link": item.share_link,
+                    "expires_at": item.expires_at,
+                    "remaining_s": max(0, item.expires_at - now_ts),
+                }
+                for item in deprived_configs
             ],
         }
 
@@ -2524,6 +2807,8 @@ GET_ROUTES: dict = {
 }
 POST_ROUTES: dict = {
     "/api/activate": api_activate,
+    "/api/details": api_config_details,
+    "/api/log_level": api_log_level,
     "/api/pin": api_pin,
     "/api/remove": api_remove,
     "/api/block": api_block,
@@ -2534,6 +2819,7 @@ POST_ROUTES: dict = {
     "/api/auto_select": api_auto_select,
     "/api/quit": api_quit,
     "/api/unblock": api_unblock,
+    "/api/undeprive": api_undeprive,
     "/api/check": api_check,
     "/api/search": api_search,
     "/api/local/add": api_local_add,

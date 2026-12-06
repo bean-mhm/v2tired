@@ -52,7 +52,7 @@
       --veil: rgba(20, 20, 20, 0.55); --focus: #8c8c8c;
     }
     [data-palette="raven"] {
-      --paper: #000000; --card: #10141d; --ink: #e2e8f0; --pop: #2646eb;
+      --paper: #000000; --card: #10141d; --ink: #acd1e8; --pop: #103cb5;
       --on-pop: #ffffff; --tint: #14213b; --pop2: #5b82ff; --mute: #9aa8bb;
       --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
       --shadow-ink: #303030;
@@ -221,6 +221,7 @@
     .selection-bar .grow { flex: 1; }
     .acts .btn, .row-more { min-height: 34px; width: 34px; padding: 0;
       border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
+    .row-more { display: inline-flex; }
     .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
       box-shadow: 0 0 0 var(--shadow-ink); }
     .empty { padding: 28px 16px; text-align: center; font-weight: 700; }
@@ -301,6 +302,25 @@
       justify-content: space-between; padding: 8px 0;
       border-bottom: 2px solid var(--ink); }
     .blocked-row span { overflow-wrap: anywhere; min-width: 0; }
+    .log-levels { display: flex; flex-wrap: wrap; gap: 10px; }
+    .log-levels .btn { min-width: 112px; }
+    .settings-table { min-width: 100%; }
+    .settings-table .name-cell { min-width: 0; }
+    .settings-table .remaining { white-space: nowrap; text-align: right; }
+    .settings-table .act-cell { justify-content: flex-end; }
+    .archive-count { margin: 0 0 10px; }
+    .details-fields { display: grid; gap: 8px; }
+    .detail-copy { display: flex; align-items: center; gap: 12px;
+      width: 100%; padding: 8px 10px; text-align: left; font: inherit;
+      color: var(--ink); background: var(--paper);
+      border: 2px solid var(--ink); box-shadow: 2px 2px 0 var(--shadow-ink);
+      cursor: pointer; }
+    .detail-copy:hover { background: var(--tint); }
+    .detail-copy:active { background: var(--pop); transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--shadow-ink); }
+    .detail-copy strong { min-width: 132px; font-size: 13px; }
+    .detail-copy span { min-width: 0; overflow-wrap: anywhere; }
+    .detail-head-actions { display: flex; gap: 8px; }
     .local-search { margin-bottom: 12px; display: flex; gap: 12px; }
     input[type=text].bad, input[type=text].bad:focus {
       border-color: var(--pop); }
@@ -412,6 +432,14 @@ const ICONS = {
         '<path d="M12 14v7"/>',
     trash: '<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
     block: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
+    log_error: '<rect x="3" y="3" width="18" height="18"/>' +
+        '<path d="M8 8l8 8M16 8l-8 8"/>',
+    log_warning: '<path d="M12 3L22 21H2z"/>' +
+        '<path d="M12 9v5M12 17v1"/>',
+    log_info: '<rect x="3" y="3" width="18" height="18"/>' +
+        '<path d="M12 11v6M12 7v0.3"/>',
+    log_debug: '<path d="M8 5L3 12l5 7M16 5l5 7-5 7"/>' +
+        '<path d="M13 4l-2 16"/>',
     search: '<circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/>',
     dots: '<rect x="10" y="3" width="4" height="4" fill="currentColor"/>' +
         '<rect x="10" y="10" width="4" height="4" fill="currentColor"/>' +
@@ -446,9 +474,13 @@ const S = {
     query: "", regex: false, regex_hit: null, regex_seq: 0,
     regex_timer: null, search_open: false, view: "table", limit: 100,
     seen_alert: null, boot_id: null, offset_s: 0, polling: false,
+    server_clock_s: null, server_clock_perf: 0,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     log_session: 0, log_loading: false,
+    blocked: {rows: [], selected: new Set(), selecting: false},
+    deprived: {rows: [], selected: new Set(), selecting: false},
+    deprived_loading: false,
     local: {
         rows: [], query: "", regex: false, regex_hit: null,
         regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT,
@@ -459,10 +491,7 @@ const S = {
 
 const $ = (selector) => document.querySelector(selector);
 
-// the two lists with a selection mode: the configs of the home page and the
-// local configs of the settings. both keep their selection in state.selected
-// and state.selecting, and share the selection code below. buttons and menu
-// items carry data-scope to say which list they belong to.
+// all selectable tables share the same selection helpers and menu handling.
 const SCOPES = {
     main: {
         name: "main", state: S, items: () => S.configs,
@@ -475,6 +504,16 @@ const SCOPES = {
         rows: () => visible_local(), render: () => render_local(),
         check_api: "local/check", remove_api: "local/remove",
         remove_note: " from local-configs.txt", reload: () => load_local()
+    },
+    blocked: {
+        name: "blocked", state: S.blocked, items: () => S.blocked.rows,
+        rows: () => S.blocked.rows, render: () => render_blocked(),
+        remove_api: "unblock", reload: () => load_archives()
+    },
+    deprived: {
+        name: "deprived", state: S.deprived, items: () => S.deprived.rows,
+        rows: () => S.deprived.rows, render: () => render_deprived(),
+        remove_api: "undeprive", reload: () => load_archives()
     }
 };
 
@@ -738,6 +777,30 @@ function fmt_clock(total) {
         pad(seconds);
 }
 
+function current_server_time() {
+    if (S.server_clock_s === null) {
+        return Date.now() / 1000 + S.offset_s;
+    }
+    return S.server_clock_s +
+        (performance.now() - S.server_clock_perf) / 1000;
+}
+
+function sync_server_clock(server_time, started, finished) {
+    const estimate = server_time + (finished - started) / 2000;
+    if (S.server_clock_s === null) {
+        S.server_clock_s = estimate;
+    } else {
+        const predicted = S.server_clock_s +
+            (finished - S.server_clock_perf) / 1000;
+        // Never step the displayed clock backwards. Small forward-only
+        // corrections absorb drift without making the countdown jitter.
+        const error = Math.max(0, estimate - predicted);
+        S.server_clock_s = predicted + Math.min(0.05, error * 0.15);
+    }
+    S.server_clock_perf = finished;
+    S.offset_s = S.server_clock_s - Date.now() / 1000;
+}
+
 function refresh_label() {
     const status = S.status;
     if (!status) {
@@ -751,9 +814,9 @@ function refresh_label() {
     if (!status.last_refresh_ts) {
         return "refresh";
     }
-    const now = Date.now() / 1000 + S.offset_s;
+    const now = current_server_time();
     const ago = Math.floor((now - status.last_refresh_ts) / 60);
-    const left = Math.max(0, Math.round(status.next_refresh_ts - now));
+    const left = Math.max(0, Math.ceil(status.next_refresh_ts - now));
     return "refresh (" + ago + " m ago, next: " + fmt_clock(left) + ")";
 }
 
@@ -788,6 +851,14 @@ function main_menu_items() {
 }
 
 function selection_menu_items(scope) {
+    if (scope === SCOPES.blocked) {
+        return [{action: "unblock-selected", icon: "undo",
+            label: "unblock selected", scope: "blocked"}];
+    }
+    if (scope === SCOPES.deprived) {
+        return [{action: "undeprive-selected", icon: "undo",
+            label: "undeprive selected", scope: "deprived"}];
+    }
     const items = [
         {action: "check-selected", icon: "check", label: "check selected"},
         {action: "check-speed-selected", icon: "bolt",
@@ -822,7 +893,9 @@ function row_menu_items(key) {
     const checks = [
         {action: "check", icon: "check", key: key, label: "check"},
         {action: "check-speed", icon: "bolt", key: key,
-            label: "check + speed test"}
+            label: "check + speed test"},
+        {action: "show-details", icon: "doc", key: key,
+            label: "show details"}
     ];
     if (!narrow) {
         return checks;
@@ -846,7 +919,19 @@ function local_menu_items(key) {
             label: "copy share link"},
         {action: "local-activate", icon: "toggle_on", key: key,
             label: "set as active"},
-        {action: "local-remove", icon: "trash", key: key, label: "remove"}
+        {action: "local-remove", icon: "trash", key: key, label: "remove"},
+        {action: "show-details", icon: "doc", key: key,
+            label: "show details"}
+    ];
+}
+
+function archive_menu_items(key, scope_name) {
+    const blocked = scope_name === "blocked";
+    return [
+        {action: "show-details", icon: "doc", key: key,
+            label: "show details"},
+        {action: blocked ? "unblock" : "undeprive", icon: "undo",
+            key: key, label: blocked ? "unblock" : "undeprive"}
     ];
 }
 
@@ -870,6 +955,47 @@ function open_overlay(html) {
     overlay.innerHTML = html;
     document.body.appendChild(overlay);
     return overlay;
+}
+
+function detail_copy_row(label, value) {
+    return '<button class="detail-copy" data-action="detail-copy" ' +
+        'data-value="' + esc(value) + '"><strong>' + esc(label) +
+        '</strong><span>' + esc(value) + '</span></button>';
+}
+
+async function show_config_details(key) {
+    let data;
+    try {
+        data = await api("details", {key: key});
+    } catch (error) {
+        if (error.message !== "auth") {
+            toast(error.message, {bad: true});
+        }
+        return;
+    }
+    const overlay = open_overlay(
+        '<div class="sheet" style="max-width:600px">' +
+        '<div class="sheet-head"><h2>config details</h2>' +
+        '<div class="detail-head-actions">' +
+        btn("details-copy-link", "copy", "copy share link", "icon",
+            'data-link="' + esc(data.share_link) + '"') +
+        btn("close-overlay", "x", "close", "icon") +
+        '</div></div><div class="sheet-body"><div class="details-fields">' +
+        detail_copy_row("name", data.name) +
+        detail_copy_row("server address", data.address) +
+        detail_copy_row("protocol", data.protocol) +
+        detail_copy_row("transport", data.transport) +
+        detail_copy_row("TLS", data.tls) +
+        detail_copy_row("last check time", data.check_time) +
+        detail_copy_row("last speed test result", data.speed_result) +
+        detail_copy_row("credibility", data.credibility) +
+        '</div></div></div>'
+    );
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            close_overlay();
+        }
+    });
 }
 
 function confirm_box(text, yes_label, on_yes) {
@@ -1099,10 +1225,9 @@ function fmt_credibility(config) {
 }
 
 function speed_status(config) {
-    const check_failed = config.checked && config.check_time >= 999;
     const speed_failed = config.speed_test_attempted &&
         !config.speed_test_passed;
-    if (check_failed || speed_failed) {
+    if (speed_failed) {
         return "failed";
     }
     if (!config.speed_test_attempted || !(config.speed > 0)) {
@@ -1461,10 +1586,24 @@ function render_strip() {
         esc(right) + "</span>";
     $("#progress").style.display = status.refreshing ? "block" : "none";
     $("#progress i").style.width = percent + "%";
-    const item = document.querySelector('#menu [data-label="refresh"] span');
+}
+
+function update_refresh_menu_label() {
+    const item = document.querySelector(
+        '#menu [data-label="refresh"] span'
+    );
     if (item) {
         item.textContent = refresh_label();
     }
+}
+
+function clock_tick() {
+    update_refresh_menu_label();
+    update_deprived_remaining();
+    const now = current_server_time();
+    const fraction = now - Math.floor(now);
+    const delay = Math.max(20, Math.ceil((1 - fraction) * 1000));
+    setTimeout(clock_tick, delay);
 }
 
 // polling
@@ -1474,8 +1613,10 @@ async function poll() {
     }
     S.polling = true;
     try {
+        const clock_started = performance.now();
         const status = await api("status");
-        S.offset_s = status.now - Date.now() / 1000;
+        const clock_finished = performance.now();
+        sync_server_clock(status.now, clock_started, clock_finished);
         S.status = status;
         S.offline = false;
         handle_alerts(status.alerts, status.boot_id);
@@ -1548,16 +1689,150 @@ function setup_editor() {
 }
 
 // settings page
-function blocked_html(blocked) {
-    if (!blocked.length) {
-        return '<p class="hint">no blocked configs</p>';
+function archive_row_html(item, scope) {
+    const state = scope.state;
+    const selected = state.selected.has(item.key);
+    const classes = selected ? ' class="selected"' : "";
+    const is_blocked = scope.name === "blocked";
+    const action = is_blocked ? "unblock" : "undeprive";
+    const action_label = is_blocked ? "unblock" : "undeprive";
+    const remaining = is_blocked ? "" :
+        '<td class="num remaining"><span class="deprived-remaining" ' +
+        'data-expires-at="' + esc(item.expires_at) + '">' +
+        fmt_clock(Math.max(0, Math.ceil(
+            item.expires_at - current_server_time()
+        ))) + "</span></td>";
+    return '<tr data-key="' + esc(item.key) + '"' + classes + ">" +
+        (state.selecting ? select_cell_html(scope, item.key) : "") +
+        '<td><div class="name-cell"><div class="clamp">' +
+        esc(item.name) + "</div></div></td>" + remaining +
+        '<td class="act-col"><div class="act-cell"><div class="acts">' +
+        btn(action, "undo", action_label, "", 'data-key="' +
+            esc(item.key) + '"') +
+        '</div>' + btn("archive-row-menu", "dots", "more actions",
+            "row-more", 'data-key="' + esc(item.key) +
+            '" data-scope="' + scope.name + '"') +
+        "</div></td></tr>";
+}
+
+function archive_table_html(scope) {
+    const rows = scope.rows();
+    const state = scope.state;
+    const count = rows.length;
+    const label = count + (count === 1 ? " entry" : " entries");
+    let html = selection_bar_html(scope, rows) +
+        '<p class="hint archive-count">' + label + "</p>";
+    if (!count) {
+        return html + '<div class="empty">no ' + scope.name +
+            ' configs</div>';
     }
-    return blocked.map((item) =>
-        '<div class="blocked-row"><span>' + esc(item.name) + "</span>" +
-        btn("unblock", "undo", "unblock", "", 'data-key="' +
-            esc(item.key) + '"') + "</div>").join("") +
-        '<p><button class="btn" data-action="unblock-all">' +
-        icon("undo") + "unblock all</button></p>";
+    html += '<div class="table-wrap"><table class="settings-table">' +
+        '<colgroup>' + (state.selecting ? '<col class="w-select">' : "") +
+        '<col>' + (scope.name === "deprived" ?
+            '<col class="w-time">' : "") +
+        '<col class="w-lact"></colgroup><thead><tr>' +
+        (state.selecting ? select_head_html(scope, rows) : "") +
+        '<th class="plain">name</th>' +
+        (scope.name === "deprived" ?
+            '<th class="plain">remaining</th>' : "") +
+        '<th class="plain act-col"></th></tr></thead><tbody>' +
+        rows.map((item) => archive_row_html(item, scope)).join("") +
+        '</tbody></table></div>';
+    return html;
+}
+
+function render_archive_scope(scope) {
+    const state = scope.state;
+    prune_selection(state, scope.items());
+    const box = $("#" + scope.name + "-box");
+    if (!box) {
+        return;
+    }
+    const label = state.selecting ? "cancel selection" : "select configs";
+    const summary = $("#" + scope.name + "-summary");
+    if (summary) {
+        const noun = scope.name === "blocked" ? "blocked" : "deprived";
+        summary.textContent = noun + " configs (" + state.rows.length + ")";
+    }
+    const all_action = scope.name === "blocked" ? "unblock-all" :
+        "undeprive-all";
+    const all_label = scope.name === "blocked" ? "unblock all" :
+        "undeprive all";
+    box.innerHTML = '<div class="card-head"><h2>' +
+        state.rows.length + (state.rows.length === 1 ? " config" :
+            " configs") + '</h2><div class="card-tools">' +
+        btn("select-configs", "select", label, "",
+            'id="' + scope.name + '-select" data-scope="' + scope.name +
+            '" aria-pressed="' + (state.selecting ? "true" : "false") +
+            '"') + '</div></div>' + archive_table_html(scope) +
+        '<p><button class="btn" data-action="' + all_action + '">' +
+        icon("undo") + all_label + '</button></p>';
+    const select_button = $("#" + scope.name + "-select");
+    select_button.classList.toggle("on", state.selecting);
+    select_button.setAttribute(
+        "aria-pressed", state.selecting ? "true" : "false"
+    );
+    select_button.dataset.tip = label;
+    select_button.setAttribute("aria-label", label);
+    mark_partial_selection(scope, box, scope.rows());
+}
+
+function render_blocked() {
+    render_archive_scope(SCOPES.blocked);
+}
+
+function render_deprived() {
+    render_archive_scope(SCOPES.deprived);
+}
+
+async function load_archives() {
+    if (S.deprived_loading || S.view !== "settings") {
+        return;
+    }
+    S.deprived_loading = true;
+    try {
+        const data = await api("settings");
+        S.blocked.rows = data.blocked;
+        S.deprived.rows = data.deprived;
+        render_blocked();
+        render_deprived();
+    } catch (error) {
+        if (error.message !== "auth") {
+            toast(error.message, {bad: true});
+        }
+    } finally {
+        S.deprived_loading = false;
+    }
+}
+
+function update_deprived_remaining() {
+    if (S.view !== "settings") {
+        return;
+    }
+    let expired = false;
+    document.querySelectorAll(".deprived-remaining").forEach((item) => {
+        const expires = Number(item.dataset.expiresAt);
+        const remaining = Math.max(
+            0, Math.ceil(expires - current_server_time())
+        );
+        item.textContent = fmt_clock(remaining);
+        expired = expired || remaining <= 0;
+    });
+    if (expired) {
+        load_archives();
+    }
+}
+
+function log_level_html(level) {
+    const choices = [
+        ["error", "log_error"], ["warning", "log_warning"],
+        ["info", "log_info"], ["debug", "log_debug"]
+    ];
+    return choices.map(([name, icon_name]) =>
+        '<button class="btn' + (level === name ? " on" : "") +
+        '" data-action="set-log-level" data-level="' + name + '">' +
+        icon(icon_name) + esc(name) + "</button>"
+    ).join("");
 }
 
 async function show_settings() {
@@ -1584,7 +1859,12 @@ async function show_settings() {
         swatch("penguin", "#d96a0b", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
         swatch("panda", "#555555", "#efefef") +
-        swatch("raven", "#2646eb", "#000000") + "</div></section>" +
+        swatch("raven", "#103cb5", "#000000") + "</div></section>" +
+        '<section class="card"><h2>log level</h2>' +
+        '<p class="hint">applies immediately to this running process. ' +
+        'the command-line level is used again after a restart.</p>' +
+        '<div class="log-levels" id="log-levels">' +
+        log_level_html(data.log_level) + "</div></section>" +
         '<section class="card"><div class="card-head">' +
         "<h2>local configs</h2>" + '<div class="card-tools">' +
         btn("select-configs", "select", "select configs", "",
@@ -1608,24 +1888,33 @@ async function show_settings() {
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
         '<div id="settings-error" class="error" hidden></div></section>' +
-        "<div style=\"height:22px\"></div>";
-    html += '<details class="card"><summary>blocked configs (' +
-        data.blocked.length + ")</summary><div style=" +
-        '"margin-top:12px" id="blocked-box">' + blocked_html(data.blocked) +
-        "</div></details>";
+        '<details class="card"><summary id="blocked-summary">blocked configs (' +
+        data.blocked.length + ')</summary><div style="margin-top:12px" ' +
+        'id="blocked-box"></div></details>' +
+        '<details class="card"><summary id="deprived-summary">deprived configs (' +
+        data.deprived.length + ')</summary><div style="margin-top:12px" ' +
+        'id="deprived-box"></div></details>';
     html += (
         '<p class="hint" style="text-align:center;font-size:11px;' +
         'margin:12px 0">v2tired v' + esc(data.version) + '</p>'
     );
-    S.local.query = "";  // the search box above was just rebuilt, empty
+    S.local.query = "";
     S.local.regex = false;
     S.local.regex_hit = null;
-    S.local.regex_seq++;  // ignore answers that are still on their way
+    S.local.regex_seq++;
     S.local.selected = new Set();
     S.local.selecting = false;
+    S.blocked.rows = data.blocked;
+    S.blocked.selected = new Set();
+    S.blocked.selecting = false;
+    S.deprived.rows = data.deprived;
+    S.deprived.selected = new Set();
+    S.deprived.selecting = false;
     $("#view").innerHTML = html;
     $("#settings-text").value = data.settings_toml;
     setup_editor();
+    render_blocked();
+    render_deprived();
     $("#local-query").addEventListener("input", (event) => {
         S.local.query = event.target.value;
         S.local.limit = LOCAL_START_LIMIT;
@@ -1670,7 +1959,7 @@ function local_row_html(item) {
             active ? "active" : "set as active", active ? "on" : "") +
         btn("local-remove", "trash", "remove") + "</div>" +
         btn("local-row-menu", "dots", "more actions",
-            "row-more narrow-only") + "</div></td></tr>";
+            "row-more") + "</div></td></tr>";
 }
 
 // the local configs that match the search, selected ones first
@@ -2520,6 +2809,21 @@ function row_key(element) {
     return row ? row.dataset.key : "";
 }
 
+async function archive_selected(scope) {
+    const keys = selected_keys(scope);
+    if (!keys.length) {
+        return;
+    }
+    const label = scope.name === "blocked" ? "unblocked" : "undeprived";
+    const data = await act(scope.remove_api, {keys: keys});
+    if (data) {
+        scope.state.selected.clear();
+        scope.state.selecting = false;
+        toast(label + " " + data.count + " configs");
+        await scope.reload();
+    }
+}
+
 const ACTIONS = {
     "home": () => {
         close_overlay();
@@ -2565,6 +2869,25 @@ const ACTIONS = {
         }
     },
     "local-row-menu": (el) => open_menu(el, local_menu_items(row_key(el))),
+    "archive-row-menu": (el) => open_menu(
+        el, archive_menu_items(row_key(el), el.dataset.scope)
+    ),
+    "show-details": (el) => show_config_details(row_key(el)),
+    "detail-copy": async (el) => {
+        const value = el.dataset.value || "";
+        if (await copy_text(value)) {
+            toast("copied " + value);
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
+    "details-copy-link": async (el) => {
+        if (await copy_text(el.dataset.link || "")) {
+            toast("share link copied");
+        } else {
+            toast("could not copy", {bad: true});
+        }
+    },
     "local-more": () => {
         S.local.limit += 200;
         render_local();
@@ -2656,6 +2979,8 @@ const ACTIONS = {
                 "checking and speed testing " + keys.length + " configs...");
         }
     },
+    "unblock-selected": (el) => archive_selected(scope_of(el)),
+    "undeprive-selected": (el) => archive_selected(scope_of(el)),
     "copy-selected": async (el) => {
         const links = selected_items(scope_of(el)).map(
             (item) => item.share_link);
@@ -2789,13 +3114,41 @@ const ACTIONS = {
             item.classList.toggle("on", item === el));
     },
     "save-settings": save_settings,
+    "set-log-level": async (el) => {
+        const level = el.dataset.level;
+        const data = await act("log_level", {level: level});
+        if (data) {
+            $("#log-levels").innerHTML = log_level_html(data.level);
+            toast(data.note || ("log level set to " + data.level));
+        }
+    },
     "unblock": async (el) => {
-        await act("unblock", {key: el.dataset.key});
-        show_settings();
+        const data = await act("unblock", {key: el.dataset.key});
+        if (data) {
+            await load_archives();
+        }
     },
     "unblock-all": async () => {
-        await act("unblock", {all: true});
-        show_settings();
+        const data = await act("unblock", {all: true});
+        if (data) {
+            S.blocked.selected.clear();
+            S.blocked.selecting = false;
+            await load_archives();
+        }
+    },
+    "undeprive": async (el) => {
+        const data = await act("undeprive", {key: el.dataset.key});
+        if (data) {
+            await load_archives();
+        }
+    },
+    "undeprive-all": async () => {
+        const data = await act("undeprive", {all: true});
+        if (data) {
+            S.deprived.selected.clear();
+            S.deprived.selecting = false;
+            await load_archives();
+        }
     },
     "show-logs": show_logs,
     "show-readme": show_readme,
@@ -2899,11 +3252,7 @@ function start() {
     build_shell();
     poll().then(route);
     setInterval(poll, 1500);
-    setInterval(() => {
-        if (S.status) {
-            render_strip();
-        }
-    }, 1000);
+    clock_tick();
 }
 
 start();
