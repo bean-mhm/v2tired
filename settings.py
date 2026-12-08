@@ -49,13 +49,13 @@ DEFAULT_SOCKS_PASSWORD: str = ""
 DEFAULT_BLOCKED_DOMAINS: list = []
 DEFAULT_BLOCKED_IPS: list = []
 DEFAULT_REFRESH_INTERVAL_MIN: float = 60.0
-DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN: float = 30.0
 DEFAULT_RECHECK_INTERVAL_MIN: int = 1
 DEFAULT_CRISIS_TIMEOUT_MIN: int = 30
 DEFAULT_CRISIS_CHECK_URL: str = "https://www.google.com/generate_204"
 DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
 DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
-DEFAULT_N_CREDIBILITY_WINDOWS: int = 24
+DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN: float = 30.0
+DEFAULT_N_CREDIBILITY_WINDOWS: int = 48
 DEFAULT_MAX_CONSECUTIVE_FAILS: int = 2
 DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 720.0
 DEFAULT_DEPRIVE_TIMEOUT_TOLERANCE: float = 120.0
@@ -184,7 +184,7 @@ class AddFilters:
     address: AddFilter = field(default_factory=AddFilter)
     share_link: AddFilter = field(default_factory=AddFilter)
 
-    def allows(self, config: Config) -> bool:
+    def allows(self, config: Any) -> bool:
         return (
             self.name.allows(config.name)
             and self.address.allows(config.address)
@@ -471,7 +471,7 @@ def parse_check_url(item: dict, where: str) -> CheckUrl:
     """parse one { url, status_code?, md5?, response_text? } table."""
     if not isinstance(item.get("url"), str):
         raise SettingsError(f"{where} needs a 'url' string")
-    if not re.match(r"^https?://[^/\s]+", item["url"]):
+    if not re.match(r"^https?://[^/\s]+", item["url"], re.IGNORECASE):
         raise SettingsError(f"{where} has an invalid url")
     for field_name in item:
         if field_name not in (
@@ -639,7 +639,7 @@ def parse_settings_text(
         settings_dir = os.path.abspath(os.path.expanduser(settings_dir))
     try:
         data = toml_loads(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise SettingsError(f"badly formatted toml: {error}") from error
 
     # sections and unknown keys
@@ -668,11 +668,13 @@ def parse_settings_text(
         general, "general", "source_timeout_sec", "float"
     )
     redirects = read_value(general, "general", "max_redirects", "int")
-    if timeout <= 0:
-        raise SettingsError("[general] 'timeout_sec' must be positive")
-    if source_timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
         raise SettingsError(
-            "[general] 'source_timeout_sec' must be positive"
+            "[general] 'timeout_sec' must be finite and positive"
+        )
+    if not math.isfinite(source_timeout) or source_timeout <= 0:
+        raise SettingsError(
+            "[general] 'source_timeout_sec' must be finite and positive"
         )
     if redirects < 0:
         raise SettingsError("[general] 'max_redirects' must be >= 0")
@@ -739,21 +741,23 @@ def parse_settings_text(
     max_checks = read_value(
         configs, "configs", "max_checks_per_refresh", "int"
     )
-    if recheck < 0:
+    if not math.isfinite(recheck) or recheck < 0:
         raise SettingsError(
-            "[configs] 'recheck_interval_min' must be >= 0 "
+            "[configs] 'recheck_interval_min' must be finite and >= 0 "
             "(0 disables rechecks)"
         )
-    if crisis_timeout <= 0:
+    if not math.isfinite(crisis_timeout) or crisis_timeout <= 0:
         raise SettingsError(
-            "[configs] 'crisis_timeout_min' must be positive"
+            "[configs] 'crisis_timeout_min' must be finite and positive"
         )
     if max_checks < 0:
         raise SettingsError(
             "[configs] 'max_checks_per_refresh' must be >= 0 (0 = no limit)"
         )
-    if interval <= 0:
-        raise SettingsError("[configs] 'refresh_interval_min' must be positive")
+    if not math.isfinite(interval) or interval <= 0:
+        raise SettingsError(
+            "[configs] 'refresh_interval_min' must be finite and positive"
+        )
     if (
         not math.isfinite(credibility_window_duration)
         or credibility_window_duration <= 0
@@ -809,12 +813,25 @@ def parse_settings_text(
         if not isinstance(item, dict):
             raise SettingsError(f"{where} must be a table")
         kind = item.get("type")
+        allowed = None
+        if kind == "file":
+            allowed = {"type", "path"}
+        elif kind == "url":
+            allowed = {"type", "url"}
+        if allowed is not None:
+            for field_name in item:
+                if field_name not in allowed:
+                    raise SettingsError(
+                        f"{where} has unknown key '{field_name}'"
+                    )
         if kind == "file" and isinstance(item.get("path"), str):
             sources.append(Source(
                 "file", resolve_settings_path(item["path"], settings_dir)
             ))
         elif kind == "url" and isinstance(item.get("url"), str):
-            if not re.match(r"^https?://[^/\s]+", item["url"]):
+            if not re.match(
+                r"^https?://[^/\s]+", item["url"], re.IGNORECASE
+            ):
                 raise SettingsError(f"{where} has an invalid url")
             sources.append(Source("url", item["url"]))
         else:
@@ -889,7 +906,11 @@ def load_settings_file(path: str | None = None) -> Settings:
     path = SETTINGS_PATH if path is None else path
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(path):
-        write_text_atomic(path, DEFAULT_SETTINGS_TEXT)
+        try:
+            write_text_atomic(path, DEFAULT_SETTINGS_TEXT)
+        except OSError as error:
+            print(f"{APP_NAME}: cannot create {path}: {error}")
+            sys.exit(1)
         print(f"{APP_NAME}: created default {path}")
     try:
         with open(path, encoding="utf-8") as handle:

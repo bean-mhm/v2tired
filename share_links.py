@@ -119,7 +119,7 @@ def build_stream_settings(params: dict, default_security: str) -> dict:
     if security not in ("none", "tls", "reality"):
         raise ShareLinkError(f"unsupported security '{security}'")
 
-    host = params.get("host", "")
+    host = params.get("host", "").strip()
     path = params.get("path", "")
     header_type = params.get("headerType") or "none"
     stream: dict = {
@@ -171,19 +171,23 @@ def build_stream_settings(params: dict, default_security: str) -> dict:
         if params.get("extra"):
             try:
                 xhttp["extra"] = json.loads(params["extra"])
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ShareLinkError("bad xhttp 'extra' json") from None
         stream["xhttpSettings"] = xhttp
 
     # security settings (allowInsecure was removed from Xray)
-    sni = params.get("sni") or params.get("peer") or ""
+    sni = (params.get("sni") or params.get("peer") or "").strip()
     if security == "tls":
         if not sni and network != "tcp":
             sni = host.split(",")[0].strip()
         tls: dict = {}
         if sni:
             tls["serverName"] = sni
-        alpn = [item for item in params.get("alpn", "").split(",") if item]
+        alpn = [
+            item.strip()
+            for item in params.get("alpn", "").split(",")
+            if item.strip()
+        ]
         if alpn:
             tls["alpn"] = alpn
         if params.get("fp"):
@@ -210,7 +214,7 @@ def make_parsed(
     key = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
     address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     return ParsedLink(
-        protocol, name.strip() or f"{host}:{port}", key, outbound, address
+        protocol, name.strip() or address, key, outbound, address
     )
 
 
@@ -259,6 +263,8 @@ def parse_vmess(rest: str) -> ParsedLink:
     # map the VMess JSON fields onto the common parameter names
     network = str(data.get("net") or "tcp").lower()
     tls_value = str(data.get("tls") or "").lower()
+    if tls_value == "xtls":
+        tls_value = "tls"
     params: dict = {
         "type": network,
         "security": tls_value if tls_value in ("tls", "reality") else "none",
@@ -348,7 +354,7 @@ def parse_share_link(link: str) -> ParsedLink:
         raise
     except (
         KeyError, TypeError, ValueError, IndexError, AttributeError,
-        binascii.Error,
+        binascii.Error, RecursionError,
     ) as error:
         raise ShareLinkError(f"malformed link: {error}") from error
     raise ShareLinkError(f"unsupported scheme '{scheme}'")

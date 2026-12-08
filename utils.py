@@ -521,10 +521,15 @@ def has_ca_certificates() -> bool:
     if any(path and os.path.isfile(path) for path in candidates):
         return True
     directories = [paths.capath or "", paths.openssl_capath or ""]
-    return any(
-        path and os.path.isdir(path) and os.listdir(path)
-        for path in directories
-    )
+    for path in directories:
+        if not path or not os.path.isdir(path):
+            continue
+        try:
+            if os.listdir(path):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def check_environment() -> None:

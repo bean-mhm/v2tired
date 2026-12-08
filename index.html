@@ -542,7 +542,7 @@ const S = {
     server_clock_s: null, server_clock_perf: 0,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
-    log_session: 0, log_loading: false,
+    log_session: 0, log_loading: false, stopped: false,
     blocked: table_state(), deprived: table_state(),
     deprived_loading: false,
     local: table_state(),
@@ -658,6 +658,10 @@ async function act(path, body, done_text) {
 
 // toasts
 function toast(text, options) {
+    const root = $("#toasts");
+    if (!root) {
+        return;  // the page has been replaced (for example after shutdown)
+    }
     const opts = options || {};
     const box = document.createElement("div");
     box.className = "toast" + (opts.bad ? " bad" : "");
@@ -678,7 +682,7 @@ function toast(text, options) {
     close.setAttribute("data-tip", "dismiss");
     close.onclick = () => box.remove();
     box.appendChild(close);
-    $("#toasts").appendChild(box);
+    root.appendChild(box);
     setTimeout(() => box.remove(), opts.action ? 12000 : 5000);
 }
 
@@ -687,6 +691,8 @@ function handle_alerts(alerts, boot_id) {
     // so whatever it queued since is new to this page
     if (S.boot_id !== null && boot_id !== S.boot_id) {
         S.seen_alert = 0;
+        // the config list may have changed while this page was not looking
+        S.rev = -1;
     }
     S.boot_id = boot_id;
     const newest = alerts.length ? alerts[alerts.length - 1].id : 0;
@@ -1042,6 +1048,9 @@ async function show_config_details(key) {
         }
         return;
     }
+    if (S.stopped) {
+        return;
+    }
     const overlay = open_overlay(
         '<div class="sheet" style="max-width:600px">' +
         '<div class="sheet-head"><h2>config details</h2>' +
@@ -1136,7 +1145,7 @@ function show_refresh_dialog() {
 }
 
 function show_login() {
-    if ($("#login")) {
+    if (S.stopped || $("#login")) {
         return;
     }
     const overlay = open_overlay(
@@ -1158,7 +1167,7 @@ function show_login() {
             if (response.ok) {
                 close_overlay();
                 S.rev = -1;
-                poll();
+                poll().then(route);
                 return;
             }
             const error = $("#login-error");
@@ -1295,12 +1304,10 @@ function fmt_credibility(config) {
 }
 
 function speed_status(config) {
-    const speed_failed = config.speed_test_attempted &&
-        !config.speed_test_passed;
-    if (speed_failed) {
+    if (config.speed_test_attempted && !config.speed_test_passed) {
         return "failed";
     }
-    if (!config.speed_test_attempted || !(config.speed > 0)) {
+    if (!config.speed_test_attempted) {
         return "na";
     }
     return "ok";
@@ -1315,7 +1322,10 @@ function fmt_speed(config) {
         return "N/A";
     }
     const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
-    let value = config.speed;
+    let value = Number(config.speed);
+    if (!Number.isFinite(value) || value < 0) {
+        value = 0;
+    }
     let index = 0;
     while (value >= 1024 && index < units.length - 1) {
         value /= 1024;
@@ -1374,6 +1384,13 @@ function make_matcher(state) {
     };
 }
 
+// safe text of the message shown by an empty table. matcher.error comes
+// from the server (and can contain the user's invalid regular expression),
+// so it must always be escaped before it reaches innerHTML.
+function empty_message(matcher, fallback) {
+    return esc(matcher.error || fallback);
+}
+
 // asks the server which rows match the regex of a scope. reset_page is set
 // when the answer belongs to a changed query, so the table goes to page 1
 async function run_regex(scope, reset_page) {
@@ -1392,7 +1409,9 @@ async function run_regex(scope, reset_page) {
     } catch (error) {
         return;
     }
-    if (seq !== state.regex_seq) {
+    if (
+        seq !== state.regex_seq || !state.regex || state.query !== query
+    ) {
         return;  // a newer search replaced this one
     }
     state.regex_hit = {
@@ -1693,16 +1712,20 @@ function head_html(key, label, cls) {
 }
 
 function render_table() {
-    if (S.view !== "table") {
+    if (S.stopped || S.view !== "table") {
         return;
     }
     const rows = visible_configs();
+    const matcher = make_matcher(S);
     let html = selection_bar_html(SCOPES.main, rows);
     if (!rows.length) {
-        html += '<div class="empty">' + (S.configs.length ?
-            (make_matcher(S).error || "no configs match your search") :
-            "no configs yet. add share links to your sources, then refresh") +
-            "</div>";
+        html += '<div class="empty">' + empty_message(
+            matcher,
+            S.configs.length ?
+                "no configs match your search" :
+                "no configs yet. add share links to your sources, " +
+                "then refresh"
+        ) + "</div>";
     } else {
         html += paged_html(SCOPES.main, rows, (shown) =>
             '<div class="table-wrap"><table class="main-table' +
@@ -1737,7 +1760,8 @@ function render_table() {
 
 function render_strip() {
     const status = S.status;
-    if (!status) {
+    const strip = $("#strip");
+    if (!status || !strip) {
         return;
     }
     const name = status.active_name || "none";
@@ -1749,7 +1773,7 @@ function render_strip() {
     const down = status.active_name && !status.xray_running;
     const percent = status.refreshing && status.total ?
         Math.round(100 * status.done / status.total) : 0;
-    $("#strip").innerHTML = '<span>active: ' + esc(name) +
+    strip.innerHTML = '<span>active: ' + esc(name) +
         (down ? " (xray stopped)" : "") + "</span>" +
         '<button class="strip-link" data-action="copy-socks" ' +
         'data-tip="copy socks share link">socks: ' +
@@ -1769,6 +1793,9 @@ function update_refresh_menu_label() {
 }
 
 function clock_tick() {
+    if (S.stopped) {
+        return;
+    }
     update_refresh_menu_label();
     update_deprived_remaining();
     const now = current_server_time();
@@ -1779,13 +1806,16 @@ function clock_tick() {
 
 // polling
 async function poll() {
-    if (S.polling) {
+    if (S.stopped || S.polling) {
         return;
     }
     S.polling = true;
     try {
         const clock_started = performance.now();
         const status = await api("status");
+        if (S.stopped) {
+            return;
+        }
         const clock_finished = performance.now();
         sync_server_clock(status.now, clock_started, clock_finished);
         S.status = status;
@@ -1793,6 +1823,9 @@ async function poll() {
         handle_alerts(status.alerts, status.boot_id);
         if (status.rev !== S.rev) {
             const data = await api("configs");
+            if (S.stopped) {
+                return;
+            }
             S.configs = data.configs;
             S.rev = data.rev;
             prune_selection(S, S.configs);
@@ -1803,7 +1836,7 @@ async function poll() {
         }
         render_strip();
     } catch (error) {
-        if (error.message !== "auth" && !S.offline) {
+        if (!S.stopped && error.message !== "auth" && !S.offline) {
             S.offline = true;
             toast("connection lost, retrying", {bad: true});
         }
@@ -1897,11 +1930,14 @@ function archive_table_html(scope) {
     const rows = scope.rows();
     const state = scope.state;
     const deprived = scope.name === "deprived";
+    const matcher = make_matcher(state);
     const html = selection_bar_html(scope, rows);
     if (!rows.length) {
-        return html + '<div class="empty">' + (state.rows.length ?
-            (make_matcher(state).error || "no matches") :
-            "no " + scope.name + " configs") + "</div>";
+        return html + '<div class="empty">' + empty_message(
+            matcher,
+            state.rows.length ? "no matches" :
+                "no " + scope.name + " configs"
+        ) + "</div>";
     }
     return html + paged_html(scope, rows, (shown) =>
         '<div class="table-wrap"><table class="settings-table">' +
@@ -2026,10 +2062,16 @@ function archive_card_html(name, count) {
 }
 
 async function show_settings() {
+    if (S.stopped) {
+        return;
+    }
     let data;
     try {
         data = await api("settings");
     } catch (error) {
+        return;
+    }
+    if (S.stopped) {
         return;
     }
     S.view = "settings";
@@ -2167,11 +2209,13 @@ function render_local() {
     toggle.setAttribute("aria-label", label);
 
     const rows = visible_local();
+    const matcher = make_matcher(S.local);
     let html = selection_bar_html(SCOPES.local, rows);
     if (!rows.length) {
-        box.innerHTML = html + '<div class="empty">' + (S.local.rows.length ?
-            (make_matcher(S.local).error || "no matches") :
-            "no local configs") + "</div>";
+        box.innerHTML = html + '<div class="empty">' + empty_message(
+            matcher,
+            S.local.rows.length ? "no matches" : "no local configs"
+        ) + "</div>";
         return;
     }
     html += paged_html(SCOPES.local, rows, (shown) =>
@@ -2237,6 +2281,9 @@ async function make_local(mode) {
 }
 
 function show_table() {
+    if (S.stopped) {
+        return;
+    }
     S.view = "table";
     if (location.hash) {
         history.replaceState(null, "", location.pathname);
@@ -2943,6 +2990,9 @@ function md_render(text) {
 }
 
 async function show_readme() {
+    if (S.stopped) {
+        return;
+    }
     let data;
     try {
         data = await api("readme");
@@ -2953,6 +3003,9 @@ async function show_readme() {
         if (location.hash === "#readme" && S.view !== "readme") {
             history.replaceState(null, "", location.pathname);
         }
+        return;
+    }
+    if (S.stopped) {
         return;
     }
     let body;
@@ -3255,14 +3308,24 @@ const ACTIONS = {
         () => act("clear_refresh", {}, "cleared, refreshing")),
     "auto-select": () => act("auto_select",
         {value: !(S.status && S.status.auto_select)}),
-    "settings": show_settings,
+    "settings": () => {
+        // do not discard unsaved editor changes when settings is already open
+        if (S.view !== "settings") {
+            show_settings();
+        }
+    },
     "back": show_table,
     "quit": () => confirm_box("shut down v2tired and the proxy?",
         "shutdown",
         async () => {
-            await act("quit", {});
-            document.body.innerHTML = "<main><h1>v2tired is shut down</h1>" +
-                "</main>";
+            const data = await act("quit", {});
+            if (!data || !data.ok) {
+                return;
+            }
+            S.stopped = true;
+            close_overlay();
+            document.body.innerHTML =
+                "<main><h1>v2tired is shut down</h1></main>";
         }),
     "palette": (el) => {
         document.documentElement.dataset.palette = el.dataset.name;
@@ -3279,7 +3342,10 @@ const ACTIONS = {
         const level = el.dataset.level;
         const data = await act("log_level", {level: level});
         if (data) {
-            $("#log-levels").innerHTML = log_level_html(data.level);
+            const buttons = $("#log-levels");
+            if (buttons) {
+                buttons.innerHTML = log_level_html(data.level);
+            }
             toast(data.note || ("log level set to " + data.level));
         }
     },
@@ -3358,6 +3424,9 @@ document.addEventListener("keydown", (event) => {
 
 // shows the page that the url hash names (settings, readme or the table)
 function route() {
+    if (S.stopped) {
+        return;
+    }
     const page = location.hash.slice(1) || "table";
     if (page === S.view) {
         return;

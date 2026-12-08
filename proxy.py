@@ -349,10 +349,11 @@ def xray_env() -> dict:
 
     # Xray on Windows reads the system certificate store by itself
     if "SSL_CERT_FILE" not in env and not IS_WINDOWS:
-        for candidate in (
-            os.path.join(os.environ.get("PREFIX", ""), "etc/tls/cert.pem"),
-            "/etc/ssl/certs/ca-certificates.crt",
-        ):
+        candidates = ["/etc/ssl/certs/ca-certificates.crt"]
+        prefix = os.environ.get("PREFIX", "")
+        if prefix:
+            candidates.insert(0, os.path.join(prefix, "etc/tls/cert.pem"))
+        for candidate in candidates:
             if os.path.isfile(candidate):
                 env["SSL_CERT_FILE"] = candidate
                 break
@@ -375,7 +376,13 @@ class XrayProcess:
         stream = self.process.stdout if self.process else None
         if stream is None:
             return
-        for raw in iter(stream.readline, b""):
+        while True:
+            try:
+                raw = stream.readline()
+            except (OSError, ValueError):
+                return
+            if not raw:
+                return
             line = strip_xray_timestamp(
                 raw.decode("utf-8", "replace").rstrip()
             )
@@ -564,7 +571,7 @@ def recv_exact(sock: socket.socket, count: int, deadline: float) -> bytes:
     return data
 
 
-def socks5_connect(
+def SOCKS5_connect(
     proxy: tuple,
     host: str,
     port: int,
@@ -584,17 +591,23 @@ def socks5_connect(
             sock.sendall(b"\x05\x01\x00")
         version, method = recv_exact(sock, 2, deadline)
         if version != 5 or method == 0xFF:
-            raise FetchError("socks5 negotiation rejected")
+            raise FetchError("SOCKS5 negotiation rejected")
         if method == 2:
             if not auth:
-                raise FetchError("socks5 proxy wants a password")
+                raise FetchError("SOCKS5 proxy wants a password")
             user, secret = auth[0].encode(), auth[1].encode()
+            if len(user) > 255 or len(secret) > 255:
+                raise FetchError("SOCKS5 credentials are too long")
             sock.sendall(
                 b"\x01" + bytes([len(user)]) + user
                 + bytes([len(secret)]) + secret
             )
             if recv_exact(sock, 2, deadline)[1] != 0:
-                raise FetchError("socks5 authentication failed")
+                raise FetchError("SOCKS5 authentication failed")
+        elif method != 0:
+            raise FetchError(
+                f"SOCKS5 proxy chose unsupported auth method {method}"
+            )
 
         # connect request: IP literals as such, names stay names
         try:
@@ -610,16 +623,20 @@ def socks5_connect(
         sock.sendall(b"\x05\x01\x00" + address + struct.pack("!H", port))
 
         # reply: version, status, reserved, address type, address, port
-        _, status, _, atype = recv_exact(sock, 4, deadline)
+        version, status, _, atype = recv_exact(sock, 4, deadline)
+        if version != 5:
+            raise FetchError("SOCKS5 proxy sent a bad reply")
         if status != 0:
             raise FetchError(f"proxy refused the connection ({status})")
         if atype == 1:
             recv_exact(sock, 6, deadline)
         elif atype == 4:
             recv_exact(sock, 18, deadline)
-        else:
+        elif atype == 3:
             length = recv_exact(sock, 1, deadline)[0]
             recv_exact(sock, length + 2, deadline)
+        else:
+            raise FetchError("SOCKS5 proxy sent a bad address type")
         return sock
     except BaseException:
         sock.close()
@@ -653,7 +670,7 @@ class ProxyConnection(http.client.HTTPConnection):
         if remaining <= 0:
             raise FetchError("timed out")
         if self.proxy:
-            sock = socks5_connect(
+            sock = SOCKS5_connect(
                 self.proxy, self.host, self.port, self.deadline, self.auth
             )
         else:

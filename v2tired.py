@@ -31,7 +31,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 
 from utils import (
@@ -242,7 +242,7 @@ def setup_logging(
                 file_handler.setFormatter(formatter)
                 LOG.addHandler(file_handler)
         LOG.propagate = False
-    LOG_LEVEL = level_name
+    LOG_LEVEL = "warning" if level_name == "warn" else level_name
     LOG.setLevel(LOG_LEVELS[level_name])
 
 
@@ -562,6 +562,9 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
         speed = sum(speeds) / len(speeds)
     except Exception as error:
         LOG.debug("speed test failed: %s", error)
+        if aborted():
+            # a canceled refresh or shutdown is not a failed speed test
+            return False
         with STATE_LOCK:
             update_config_score(
                 config, cfg, speed_test_passed=False
@@ -807,6 +810,12 @@ def restore_archive_item(
         speed = float(item.get("speed", 0.0))
     except (TypeError, ValueError):
         check_time, speed = 999.0, 0.0
+    speed_test_passed = bool(item.get("speed_test_passed", False))
+    if not math.isfinite(check_time) or check_time < 0:
+        check_time = 999.0
+    if not math.isfinite(speed) or speed < 0:
+        speed = 0.0
+        speed_test_passed = False
     history = item.get("recent_credibility_windows", "")
     if isinstance(history, str):
         recorded = [char == "1" for char in history if char in "01"]
@@ -821,20 +830,30 @@ def restore_archive_item(
         "checked": bool(item.get("checked", False)),
         "check_time": check_time,
         "speed": speed,
-        "speed_test_passed": bool(
-            item.get("speed_test_passed", False)
-        ),
+        "speed_test_passed": speed_test_passed,
         "speed_test_attempted": bool(
             item.get("speed_test_attempted", False)
         ),
         "recent_credibility_windows": recent_credibility_windows,
     }
+    if item.get("speed_test_attempted") is None:
+        # older state files had no explicit attempt flag
+        values["speed_test_attempted"] = (
+            values["speed_test_passed"] or speed > 0
+        )
+    if values["speed_test_passed"]:
+        values["speed_test_attempted"] = True
     if not values["speed_test_passed"]:
         values["speed"] = 0.0
     if archive_type is DeprivedConfig:
         try:
             values["expires_at"] = float(item.get("expires_at", 0.0))
         except (TypeError, ValueError):
+            values["expires_at"] = 0.0
+        if (
+            not math.isfinite(values["expires_at"])
+            or values["expires_at"] < 0
+        ):
             values["expires_at"] = 0.0
     return archive_type(**values)
 
@@ -849,7 +868,7 @@ def load_state() -> None:
         with open(STATE_PATH, encoding="utf-8") as handle:
             raw = handle.read()
         data = toml_loads(raw)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         backup = STATE_PATH + ".bad"
         LOG.error("state.toml unreadable (%s), moved to %s", error, backup)
         try:
@@ -858,13 +877,21 @@ def load_state() -> None:
             pass
         return
 
+    def table_list(key: str) -> list:
+        """the tables of one state section, ignoring a malformed value."""
+        value = data.get(key, [])
+        if not isinstance(value, list):
+            LOG.warning("state.toml '%s' is not a list, ignoring it", key)
+            return []
+        return [item for item in value if isinstance(item, dict)]
+
     state_changed = False
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
 
         # configs, skipping duplicates and anything unparsable
         seen: set = set()
-        for item in data.get("configs", []):
+        for item in table_list("configs"):
             config = make_config(str(item.get("share_link", "")))
             if config is None or config.key in seen:
                 continue
@@ -874,20 +901,26 @@ def load_state() -> None:
                 config.speed = float(item.get("speed", 0.0))
             except (TypeError, ValueError):
                 pass
-            config.speed_test_passed = bool(
-                item.get("speed_test_passed", False)
-            )
-            config.speed_test_attempted = bool(
-                item.get("speed_test_attempted", False)
-            )
+            if not math.isfinite(config.check_time) or config.check_time < 0:
+                config.check_time = 999.0
+            if not math.isfinite(config.speed) or config.speed < 0:
+                config.speed = 0.0
+                config.speed_test_passed = False
+            else:
+                config.speed_test_passed = bool(
+                    item.get("speed_test_passed", False)
+                )
+            attempted = item.get("speed_test_attempted")
+            if attempted is None:
+                # older state files had no explicit attempt flag
+                attempted = config.speed_test_passed or config.speed > 0
+            config.speed_test_attempted = bool(attempted)
+            if config.speed_test_passed:
+                # a passed speed test necessarily was attempted
+                config.speed_test_attempted = True
             if not config.speed_test_passed:
                 config.speed = 0.0
             config.checked = bool(item.get("checked", False))
-            if config.checked and config.check_time >= 999.0:
-                config.speed = 0.0
-                config.speed_test_passed = False
-                # a failed connectivity check is not a speed-test attempt
-                config.speed_test_attempted = False
             config.pinned = bool(item.get("pinned", False))
             try:
                 config.credibility_window_started_at = float(
@@ -923,13 +956,13 @@ def load_state() -> None:
                     recorded[-limit:] if limit else []
                 )
             configs.append(config)
-        for item in data.get("blocked", []):
+        for item in table_list("blocked"):
             archived = restore_archive_item(item, BlockedConfig)
             if archived is not None and all(
                 row.key != archived.key for row in blocked_configs
             ):
                 blocked_configs.append(archived)
-        for item in data.get("deprived", []):
+        for item in table_list("deprived"):
             archived = restore_archive_item(item, DeprivedConfig)
             if archived is not None and all(
                 row.key != archived.key for row in deprived_configs
@@ -942,6 +975,8 @@ def load_state() -> None:
             active_key = restored.key
             active_link = link
             active_name = str(data.get("active_name", ""))
+            if not active_name:
+                active_name = restored.name
 
         # an outage was going on when the state was saved
         frozen = data.get("credibility_windows_frozen_since")
@@ -1064,7 +1099,10 @@ def monitor_loop() -> None:
         if give_up:
             push_alert("xray_failed", "xray keeps stopping, see the logs")
         else:
-            restart_main_xray(from_monitor=True)
+            try:
+                restart_main_xray(from_monitor=True)
+            except Exception:
+                LOG.exception("could not restart xray")
 
 
 def activate_config(key: str) -> bool:
@@ -1105,6 +1143,9 @@ def remove_config(key: str, block: bool) -> bool:
             return False
         configs.remove(config)
         if block:
+            blocked_configs[:] = [
+                item for item in blocked_configs if item.key != config.key
+            ]
             blocked_configs.append(archive_config(config))
         was_active = key == active_key
         bump_rev()
@@ -1311,7 +1352,7 @@ def fetch_through_active(url: str, cfg: Settings) -> str | None:
     try:
         with temporary_proxy(outbound_from_link(link, cfg)) as port:
             return fetch_source_text(url, cfg, ("127.0.0.1", port))
-    except (FetchError, ShareLinkError) as error:
+    except (FetchError, ShareLinkError, OSError) as error:
         LOG.warning("fetching %s through the active config failed: %s",
                     url, error)
         return None
@@ -1456,7 +1497,7 @@ def check_task(config: Config, cfg: Settings) -> None:
         outcome = check_config_link(config.share_link, cfg)
     except Exception:  # never let one config break the whole refresh
         LOG.exception("unexpected error while checking a config")
-        outcome = (False, 999.0)
+        outcome = None if aborted() else (False, 999.0)
     if outcome is None:
         return
     with STATE_LOCK:
@@ -2041,7 +2082,7 @@ def enter_crisis(cfg: Settings) -> None:
 
 def recheck_active() -> None:
     """recheck the active config or find one when the proxy is inactive."""
-    global crisis_until_s
+    global crisis_until_s, crisis_paused_since_s
     expire_crisis_if_needed()
     with STATE_LOCK:
         cfg = settings
@@ -2300,6 +2341,11 @@ def keys_from_body(body: dict) -> list:
     return keys
 
 
+def format_host_port(host: str, port: int) -> str:
+    """format host:port, with brackets around an IPv6 host."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def socks_share_link(cfg: Settings) -> str:
     """a share link of the exposed SOCKS proxy, e.g. SOCKS://h:p#{APP_NAME}."""
     host = cfg.socks_host
@@ -2344,7 +2390,7 @@ def status_payload() -> dict:
             "active_key": active_key,
             "active_name": active_name,
             "xray_running": xray_running,
-            "socks_addr": f"{cfg.socks_host}:{cfg.socks_port}",
+            "socks_addr": format_host_port(cfg.socks_host, cfg.socks_port),
             "socks_link": socks_share_link(cfg),
             "count": len(configs),
             "alerts": list(alerts),
@@ -2440,7 +2486,7 @@ def api_config_details(body: dict) -> dict:
         check_text = f"{check_time * 1000:.0f} ms"
     if not snapshot["speed_test_attempted"]:
         speed_text = "N/A"
-    elif not snapshot["speed_test_passed"] or snapshot["speed"] <= 0:
+    elif not snapshot["speed_test_passed"]:
         speed_text = "failed"
     else:
         speed_text = format_speed(snapshot["speed"])
@@ -2641,6 +2687,10 @@ def api_search(body: dict) -> dict:
     except re.error as error:
         return {"ok": False, "error": f"invalid regular expression: {error}"}
     scope = body.get("scope")
+    if scope is None:
+        scope = "configs"
+    elif not isinstance(scope, str):
+        raise ApiError("scope must be a string")
     if scope == "local":
         items = [
             (row["key"], row["name"], row["share_link"])
@@ -2803,6 +2853,17 @@ def make_panel_server(cfg: Settings) -> http.server.ThreadingHTTPServer:
     return Server((cfg.panel_host, cfg.panel_port), PanelHandler)
 
 
+def close_panel_server(server: Any) -> None:
+    """stop a panel server and release its listening socket."""
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        except OSError:
+            pass
+
+
 def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     """switch to new settings, restarting what needs restarting."""
     global settings, panel_server
@@ -2848,9 +2909,12 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
         panel_server = new_server
         threading.Thread(target=new_server.serve_forever, daemon=True).start()
         if retired is not None:
-            threading.Timer(1.0, retired.shutdown).start()
+            threading.Timer(
+                1.0, close_panel_server, args=(retired,)
+            ).start()
         notes.append(
-            f"control panel moved to {new.panel_host}:{new.panel_port}"
+            f"control panel moved to "
+            f"{format_host_port(new.panel_host, new.panel_port)}"
         )
     WAKE.set()  # let the scheduler re-read the refresh interval
     return "; ".join(notes)
@@ -2875,6 +2939,11 @@ def api_settings_save(body: dict, token: str) -> dict:
     try:
         write_text_atomic(SETTINGS_PATH, text)
     except OSError as error:
+        if new_server is not None:
+            try:
+                new_server.server_close()
+            except OSError:
+                pass
         raise ApiError(f"cannot write settings.toml: {error}") from error
     note = apply_settings(new, new_server, token)
     return {"ok": True, "note": note}
@@ -3096,12 +3165,17 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
     def handle_login(self, body: dict) -> None:
         expected = settings.panel_password
         given = str(body.get("password", ""))
-        if expected and not hmac.compare_digest(
-            given.encode("utf-8"), expected.encode("utf-8")
-        ):
-            time.sleep(0.7)  # slows down password guessing
-            self.send_json(401, {"error": "wrong password"})
-            return
+        if expected:
+            try:
+                matches = hmac.compare_digest(
+                    given.encode("utf-8"), expected.encode("utf-8")
+                )
+            except UnicodeError:
+                matches = False
+            if not matches:
+                time.sleep(0.7)  # slows down password guessing
+                self.send_json(401, {"error": "wrong password"})
+                return
         token = secrets.token_urlsafe(32)
         with SESSIONS_LOCK:
             sessions[token] = time.monotonic()
@@ -3250,8 +3324,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     threading.Thread(target=panel_server.serve_forever, daemon=True).start()
     LOG.info(
-        "control panel: http://%s:%d/", settings.panel_host,
-        settings.panel_port,
+        "control panel: http://%s/",
+        format_host_port(settings.panel_host, settings.panel_port),
     )
 
     # background threads, signals, and the Xray process of the saved config
@@ -3276,7 +3350,7 @@ def main(argv: list[str] | None = None) -> int:
     kill_all_processes()
     flush_state(force=True)
     if panel_server is not None:
-        panel_server.shutdown()
+        close_panel_server(panel_server)
     return 0
 
 
