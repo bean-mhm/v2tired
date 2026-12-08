@@ -27,16 +27,6 @@ def toml_loads(text: str) -> dict:
 
 # settings.toml
 
-ADOBE_URL: str = (
-    "https://blog.adobe.com/en/publish/2026/11/10/"
-    "media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg"
-)
-ADOBE_MD5: str = "b547945fe30320ce3dfb2b65b85e8285"
-SOURCE_URL: str = (
-    "https://raw.githubusercontent.com/barry-far/V2ray-Config/"
-    "refs/heads/main/All_Configs_Sub.txt"
-)
-
 DEFAULT_DIRECT_DOMAINS: list = []
 DEFAULT_DIRECT_IPS: list = []
 DEFAULT_DIRECT_GEOSITES: list = ["[local]", "./geosite-ir.txt"]
@@ -116,26 +106,20 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f"deprive_timeout_min = {DEFAULT_DEPRIVE_TIMEOUT_MIN}  "
         "# 0 disables deprivation",
         "check_urls = [",
-        '  { url = "https://www.youtube.com/generate_204", '
-        "status_code = 204 },",
-        '  { url = "http://detectportal.firefox.com/success.txt", '
-        'response_text = "success" },',
-        '  { url = "http://www.msftconnecttest.com/connecttest.txt", '
-        'response_text = "Microsoft Connect Test" },',
-        '  { url = "http://captive.apple.com/hotspot-detect.html", '
-        'response_text = "<HTML><HEAD><TITLE>Success</TITLE></HEAD>'
-        '<BODY>Success</BODY></HTML>" },',
+        '  { url = "https://www.youtube.com/generate_204", status_code = 204 },',
+        '  { url = "http://detectportal.firefox.com/success.txt", response_text = "success" },',
+        '  { url = "http://www.msftconnecttest.com/connecttest.txt", response_text = "Microsoft Connect Test" },',
+        '  { url = "http://captive.apple.com/hotspot-detect.html", response_text = "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>" },',
         "]",
         "speed_test_urls = [",
-        '  { url = "%s", md5 = "%s" },' % (ADOBE_URL, ADOBE_MD5),
+        '  { url = "https://blog.adobe.com/en/publish/2026/11/10/media_1fee39381a5c3b8ebb875051b9f74af46b84f64d3.jpg", md5 = "b547945fe30320ce3dfb2b65b85e8285" },',
         "]",
         "top_configs_to_speed_test_after_refresh = "
         f"{DEFAULT_TOP_CONFIGS_TO_SPEED_TEST}",
         "max_concurrent_checks = 8",
         "sources = [",
-        '  # { type = "file", path = "./configs.txt" },  '
-        "# relative paths are based on this settings file's directory",
-        '  { type = "url", url = "%s" }' % SOURCE_URL,
+        '  # { type = "file", path = "./configs.txt" },  # relative paths are based on this settings file\'s directory',
+        '  { type = "url", url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt" }',
         "]",
         "",
     ]
