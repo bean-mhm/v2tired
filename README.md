@@ -40,8 +40,9 @@ stops working, we switch to the next best-scoring config that still works. If
 that replacement fails too, we start a new refresh.
 
 If a config fails `max_consecutive_fails` times in a row, it is removed and
-"deprived" for `deprive_timeout_min` minutes. Deprived configs are not re-added
-from sources when a refresh runs.
+"deprived" for about `deprive_timeout_min` minutes (each config gets its own
+random timeout, within `deprive_timeout_tolerance` minutes above or below
+that). Deprived configs are not re-added from sources when a refresh runs.
 
 By default, LAN addresses and (most) Iranian services bypass the proxy, so you
 don't need to turn off your VPN to access your banking app (for example) and
@@ -138,9 +139,9 @@ when a refresh finishes). It has these phases:
    reach that many consecutive failed checks are removed, except the active
    and pinned configs. When `deprive_timeout_min` is greater than 0, each
    removed config is kept in the deprived list and skipped by future source
-   imports until its timeout expires. The list is then sorted, and when
-   "auto select" is on, the proxy switches to the best config whose latest
-   check passed.
+   imports until its own randomized timeout expires. The list is then sorted,
+   and when "auto select" is on, the proxy switches to the best config whose
+   latest check passed.
 
 A refresh is a **crisis** when every sampled config fails its checks. v2tired
 assumes the problem is the connection rather than all configs: it restores
@@ -280,12 +281,13 @@ ignored.
 |-|-|
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
-| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `15`. |
+| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
 | `crisis_check_urls` | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables, checked directly during crisis mode. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
-| `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `300`. |
+| `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
 | `n_recorded_windows` | How many of the latest `refresh_interval_min`-minute windows are remembered. A window is successful when it has at least one check and none of its checks failed. A window with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Consecutive-failure removal](#consecutive-failure-removal)). Default: `24`. |
-| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
-| `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for this many minutes. Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `60`. |
+| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `3`. |
+| `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for about this many minutes (see `deprive_timeout_tolerance`). Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `720`. |
+| `deprive_timeout_tolerance` | Minutes of randomness in the deprivation timeout. When a config gets deprived, its timeout is picked at random, separately for each config, between `deprive_timeout_min - deprive_timeout_tolerance` and `deprive_timeout_min + deprive_timeout_tolerance` minutes (never below 0). It has no effect when `deprive_timeout_min` is `0`. Must be finite and `0` or greater. `0` gives every config exactly `deprive_timeout_min`. Default: `120`. |
 | `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
 | `speed_test_urls` (required) | A non-empty list in the same format. Every response must match its own rules, so a truncated download does not count. The config's speed is the average of the download speeds for the list. Default file: an image from the Adobe blog with its MD5. |
 | `top_configs_to_speed_test_after_refresh` | How many configs get a speed test after each refresh. `0` disables automatic speed tests. Default: `0`. |
@@ -487,9 +489,12 @@ check counts.
 When the count reaches `max_consecutive_fails`, the config is removed. The
 active and pinned configs are exempt. With `deprive_timeout_min` greater than
 zero, the removed config is also recorded as deprived and is skipped when
-links are imported from local files or URLs. The timeout starts when the
-config is removed and survives restarts. It expires automatically, or you
-can undeprive one config or all of them in Settings. Setting
+links are imported from local files or URLs. The timeout is picked at random
+for each config between `deprive_timeout_min - deprive_timeout_tolerance` and
+`deprive_timeout_min + deprive_timeout_tolerance` minutes (never below 0), so
+configs removed together do not all come back at the same moment. It starts
+when the config is removed and survives restarts. It expires automatically, or
+you can undeprive one config or all of them in Settings. Setting
 `deprive_timeout_min = 0` disables this temporary source exclusion. Set
 `max_consecutive_fails = 0` to disable automatic removal altogether.
 
@@ -537,13 +542,13 @@ Log in with the panel password, then:
 - The home page lists configs with name, score, check time, speed and
   credibility. Credibility is the score bonus as a percentage (a bonus of
   0.79 shows as `79%`), and `N/A` when `n_recorded_windows` is `0`. Search
-  by name or share link (see [Search](#search)). 100 rows are shown first and
-  "show more" adds 200 each time. Each row can be activated, pinned to the
-  top, removed, blocked (removed and never added again), copied, checked or
-  checked with a speed test, or have its details shown in a popup. The speed
-  column shows `N/A` until a speed test has actually been attempted, and
-  `failed` only when that speed test itself failed. A failed connectivity
-  check does not turn an untested speed result into `failed`.
+  by name or share link (see [Search](#search)). The table is split into
+  pages. Each row can be activated, pinned to the top, removed, blocked (removed
+  and never added again), copied, checked or checked with a speed test, or have
+  its details shown in a popup. The speed column shows `N/A` until a speed test
+  has actually been attempted, and `failed` only when that speed test itself
+  failed. A failed connectivity check does not turn an untested speed 
+  into `failed`.
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
@@ -559,17 +564,20 @@ Log in with the panel password, then:
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`
   editor (including routing rules), the blocked configs and the deprived
-  configs. Both archive tables show their entry counts, support row selection
-  and bulk actions, and offer per-entry actions. Deprived configs show a live
-  remaining-time countdown and can be undeprived individually or all at once.
+  configs. The titles of the blocked and deprived sections show how many
+  entries they hold. Both archive tables can be searched (see
+  [Search](#search)), are split into pages, support row selection and bulk
+  actions, and offer per-entry actions. Next to their "select configs" button
+  are an icon-only "unblock all" or "undeprive all" button and a search
+  button. Deprived configs show a live remaining-time countdown and can be
+  undeprived individually or all at once.
   The log-level selector takes effect immediately for Python and Xray; the
   command-line setting is used again on the next restart. The logs window is
   opened from the home page three-dots menu. Clicking its dimmed background
   closes it.
 
-- Local configs are the share links in `local-configs.txt`. The list shows 3
-  entries first and "show more" adds 200 each time. The add button takes any
-  pasted text: valid share links are added, everything else is ignored. The
+- Local configs are the share links in `local-configs.txt`. The list is split
+  into pages and can be searched. The add button takes any pasted text: valid share links are added, everything else is ignored. The
   links are always saved to `local-configs.txt`, but a link that the add
   filters reject is not added to the config list. The select button next to
   it works like "select configs" on the home page: select entries to check,
@@ -583,9 +591,10 @@ Log in with the panel password, then:
 
 ### Search
 
-The search bar on the home page and the search box of the local configs in
-the settings work the same way. They look at the name and the share link of
-each config (not at the server address).
+The search bar on the home page and the search boxes of the local, blocked and
+deprived configs in the settings (opened with their search buttons) work the
+same way. They look at the name and the share link of each config (not at the
+server address).
 
 - By default the text is a plain, case-insensitive substring search.
 - The `.*` button next to the box turns on regex mode. It is off whenever the
@@ -659,7 +668,7 @@ configs also accept `{"all":true}`.
 | `/api/unblock` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | Unblock one, several or all blocked configs. |
 | `/api/undeprive` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | End the temporary source exclusion for one, several or all deprived configs. |
 | `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs. Set `speed` to `true` to also run speed tests. |
-| `/api/search` | `{"pattern":"...","scope":"configs"}` or `{"scope":"local"}` | Regex-search names and share links; returns matching config keys. |
+| `/api/search` | `{"pattern":"...","scope":"configs"}`, or a `scope` of `"local"`, `"blocked"` or `"deprived"` | Regex-search names and share links of the current configs (the default), local configs, blocked configs or deprived configs; returns matching config keys. |
 | `/api/refresh` | `{}` | Start a refresh. |
 | `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |
 | `/api/cancel_refresh` | `{}` | Cancel a running refresh. |

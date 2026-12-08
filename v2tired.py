@@ -1438,28 +1438,36 @@ def prune_failed_configs(cfg: Settings) -> int:
     with STATE_LOCK:
         doomed = [item for item in configs if should_prune_config(item, cfg)]
         if doomed:
-            timeout_s = cfg.deprive_timeout_min * SEC_PER_MIN
-            if timeout_s > 0:
-                expires_at = time.time() + timeout_s
+            # each config gets its own random timeout, within the
+            # tolerance around deprive_timeout_min (0 disables deprivation)
+            deprive_enabled = cfg.deprive_timeout_min > 0
+            low_min = max(
+                0.0, cfg.deprive_timeout_min - cfg.deprive_timeout_tolerance
+            )
+            high_min = cfg.deprive_timeout_min + cfg.deprive_timeout_tolerance
+            if deprive_enabled:
+                now_ts = time.time()
                 for config in doomed:
+                    timeout_s = random.uniform(low_min, high_min) * SEC_PER_MIN
                     deprived_configs[:] = [
                         item for item in deprived_configs
                         if item.key != config.key
                     ]
                     deprived = archive_config(config, DeprivedConfig)
-                    deprived.expires_at = expires_at
+                    deprived.expires_at = now_ts + timeout_s
                     deprived_configs.append(deprived)
             doomed_ids = {id(item) for item in doomed}
             configs[:] = [
                 item for item in configs if id(item) not in doomed_ids
             ]
             bump_rev()
-            if timeout_s > 0:
+            if deprive_enabled:
                 LOG.info(
-                    "deprived %d configs for %.2f minutes after "
+                    "deprived %d configs for %.2f to %.2f minutes after "
                     "consecutive failures",
                     len(doomed),
-                    cfg.deprive_timeout_min,
+                    low_min,
+                    high_min,
                 )
         return len(doomed)
 
@@ -2622,22 +2630,30 @@ def api_search(body: dict) -> dict:
     """regex search for the panel, using the same engine as the filters.
 
     matches the pattern anywhere in the name or the share link and returns
-    the keys of the matching configs (scope "configs") or local configs
-    (scope "local").
+    the keys of the matching configs (scope "configs"), local configs
+    (scope "local"), blocked configs (scope "blocked") or deprived configs
+    (scope "deprived").
     """
     try:
         pattern = compile_regex(str(body.get("pattern", "")))
     except re.error as error:
         return {"ok": False, "error": f"invalid regular expression: {error}"}
-    if body.get("scope") == "local":
+    scope = body.get("scope")
+    if scope == "local":
         items = [
             (row["key"], row["name"], row["share_link"])
             for row in local_entries()
         ]
     else:
+        # the three state lists all hold objects with a key, name and link
         with STATE_LOCK:
+            source_list = {
+                "blocked": blocked_configs,
+                "deprived": deprived_configs,
+            }.get(scope, configs)
             items = [
-                (item.key, item.name, item.share_link) for item in configs
+                (item.key, item.name, item.share_link)
+                for item in source_list
             ]
     # matched outside the lock, a slow pattern must not block the state
     keys = [

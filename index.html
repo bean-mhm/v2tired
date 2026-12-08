@@ -225,7 +225,38 @@
     .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
       box-shadow: 0 0 0 var(--shadow-ink); }
     .empty { padding: 28px 16px; text-align: center; font-weight: 700; }
-    .more { margin-top: 18px; display: flex; justify-content: center; }
+
+    /* paginator: one wide button split into three parts by lines */
+    .paginator-wrap { display: flex; justify-content: center; }
+    .paginator-wrap.top { margin-bottom: 16px; }
+    .paginator-wrap.bottom { margin-top: 18px; }
+    .paginator {
+      display: inline-flex; min-height: 40px; background: var(--card);
+      border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
+    }
+    .pg-btn {
+      font: inherit; font-weight: 700; color: var(--ink); background: none;
+      border: 0; margin: 0; padding: 4px 12px; min-width: 50px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-variant-numeric: tabular-nums; cursor: pointer;
+      user-select: none; -webkit-user-select: none;
+      -webkit-touch-callout: none; touch-action: manipulation;
+    }
+    .pg-btn + .pg-btn { border-left: var(--bd) solid var(--ink); }
+    .pg-btn.pg-mid { min-width: 50px; }
+    .pg-btn:hover { background: var(--tint); }
+    .pg-btn:active { background: var(--pop); color: var(--on-pop); }
+    .pg-btn.dim { opacity: 0.35; cursor: default; }
+    .pg-btn.dim:hover, .pg-btn.dim:active {
+      background: none; color: var(--ink); }
+    .pg-btn:focus-visible { outline: 3px solid var(--pop2);
+      outline-offset: 2px; }
+    /* a press on any part moves the whole paginator and its shadow */
+    .paginator:has(.pg-btn:not(.dim):hover) {
+      transform: translate(-1px, -1px);
+      box-shadow: 4px 4px 0 var(--shadow-ink); }
+    .paginator:has(.pg-btn:not(.dim):active) {
+      transform: translate(3px, 3px); box-shadow: 0 0 0 var(--shadow-ink); }
 
     /* menus, tooltips, toasts, dialogs */
     .menu {
@@ -287,6 +318,7 @@
       box-shadow: var(--shadow); padding: 14px; margin: 0 0 22px; }
     .card-head { display: flex; align-items: center;
       justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .card-head.end { justify-content: flex-end; }
     .card-tools { display: flex; gap: 10px; }
     .hint { color: var(--mute); font-size: 13px; margin: 0 0 10px; }
     .error { margin-top: 12px; padding: 10px 12px; background: var(--pop);
@@ -308,7 +340,6 @@
     .settings-table .name-cell { min-width: 0; }
     .settings-table .remaining { white-space: nowrap; text-align: right; }
     .settings-table .act-cell { justify-content: flex-end; }
-    .archive-count { margin: 0 0 10px; }
     .details-fields { display: grid; gap: 8px; }
     .detail-copy { display: flex; align-items: center; gap: 12px;
       width: 100%; padding: 8px 10px; text-align: left; font: inherit;
@@ -321,7 +352,7 @@
     .detail-copy strong { min-width: 132px; font-size: 13px; }
     .detail-copy span { min-width: 0; overflow-wrap: anywhere; }
     .detail-head-actions { display: flex; gap: 8px; }
-    .local-search { margin-bottom: 12px; display: flex; gap: 12px; }
+    .card-search { margin-bottom: 12px; display: flex; gap: 12px; }
     input[type=text].bad, input[type=text].bad:focus {
       border-color: var(--pop); }
     textarea.mono, .editor textarea, .editor pre {
@@ -467,25 +498,43 @@ const ICONS = {
     doc: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'
 };
 
-const LOCAL_START_LIMIT = 3;
+// every config table (home page, local, blocked and deprived configs) is
+// shown in pages of this many entries
+const N_ENTRIES_PER_PAGE = 50;
+
+// the state of a searchable, paged table of the settings page
+function table_state() {
+    return {
+        rows: [], query: "", regex: false, regex_hit: null,
+        regex_seq: 0, regex_timer: null, page: 1,
+        selected: new Set(), selecting: false
+    };
+}
+
+// forgets the search, the page and the selection of a table
+function reset_table_state(state) {
+    clearTimeout(state.regex_timer);
+    state.query = "";
+    state.regex = false;
+    state.regex_hit = null;
+    state.regex_seq++;
+    state.page = 1;
+    state.selected = new Set();
+    state.selecting = false;
+}
 
 const S = {
     rev: -1, status: null, configs: [], sort_key: "score", sort_dir: -1,
     query: "", regex: false, regex_hit: null, regex_seq: 0,
-    regex_timer: null, search_open: false, view: "table", limit: 100,
+    regex_timer: null, search_open: false, view: "table", page: 1,
     seen_alert: null, boot_id: null, offset_s: 0, polling: false,
     server_clock_s: null, server_clock_perf: 0,
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     log_session: 0, log_loading: false,
-    blocked: {rows: [], selected: new Set(), selecting: false},
-    deprived: {rows: [], selected: new Set(), selecting: false},
+    blocked: table_state(), deprived: table_state(),
     deprived_loading: false,
-    local: {
-        rows: [], query: "", regex: false, regex_hit: null,
-        regex_seq: 0, regex_timer: null, limit: LOCAL_START_LIMIT,
-        selected: new Set(), selecting: false
-    },
+    local: table_state(),
     table_html: null, selected: new Set(), selecting: false
 };
 
@@ -494,25 +543,30 @@ const $ = (selector) => document.querySelector(selector);
 // all selectable tables share the same selection helpers and menu handling.
 const SCOPES = {
     main: {
-        name: "main", state: S, items: () => S.configs,
+        name: "main", api_scope: "configs", state: S, items: () => S.configs,
         rows: () => visible_configs(), render: () => render_table(),
         check_api: "check", remove_api: "remove", remove_note: "",
         reload: () => {}
     },
     local: {
-        name: "local", state: S.local, items: () => S.local.rows,
+        name: "local", api_scope: "local", state: S.local,
+        items: () => S.local.rows,
         rows: () => visible_local(), render: () => render_local(),
         check_api: "local/check", remove_api: "local/remove",
         remove_note: " from local-configs.txt", reload: () => load_local()
     },
     blocked: {
-        name: "blocked", state: S.blocked, items: () => S.blocked.rows,
-        rows: () => S.blocked.rows, render: () => render_blocked(),
+        name: "blocked", api_scope: "blocked", state: S.blocked,
+        items: () => S.blocked.rows,
+        rows: () => visible_archive(SCOPES.blocked),
+        render: () => render_blocked(),
         remove_api: "unblock", reload: () => load_archives()
     },
     deprived: {
-        name: "deprived", state: S.deprived, items: () => S.deprived.rows,
-        rows: () => S.deprived.rows, render: () => render_deprived(),
+        name: "deprived", api_scope: "deprived", state: S.deprived,
+        items: () => S.deprived.rows,
+        rows: () => visible_archive(SCOPES.deprived),
+        render: () => render_deprived(),
         remove_api: "undeprive", reload: () => load_archives()
     }
 };
@@ -1018,7 +1072,7 @@ function input_box(title, label, initial, ok_label, on_ok) {
         '<div class="sheet" style="max-width:420px">' +
         '<div class="sheet-head"><h2>' + esc(title) + "</h2></div>" +
         '<div class="sheet-body"><div>' + esc(label) + "</div>" +
-        '<input type="text" id="input-value" inputmode="decimal" ' +
+        '<input type="text" id="input-value" inputmode="numeric" ' +
         'autocomplete="off" value="' + esc(initial) + '">' +
         '<div class="row"><button class="btn" id="input-ok">' +
         esc(ok_label) + '</button><button class="btn" ' +
@@ -1279,7 +1333,8 @@ function sort_value(config) {
 // builds the search test for a config row (name or share link). plain
 // mode is a case-insensitive substring search. regex mode is evaluated by
 // the server (api_search) with the same engine as the filters in
-// settings.toml, and the rows it returned are shown. state is S or S.local.
+// settings.toml, and the rows it returned are shown. state is the state of
+// a scope: S, S.local, S.blocked or S.deprived.
 function make_matcher(state) {
     const text = state.regex ? state.query : state.query.trim();
     if (!text) {
@@ -1304,8 +1359,10 @@ function make_matcher(state) {
     };
 }
 
-// asks the server which rows match the regex of state (S or S.local)
-async function run_regex(state, scope) {
+// asks the server which rows match the regex of a scope. reset_page is set
+// when the answer belongs to a changed query, so the table goes to page 1
+async function run_regex(scope, reset_page) {
+    const state = scope.state;
     const seq = ++state.regex_seq;
     if (!state.regex || !state.query) {
         state.regex_hit = null;
@@ -1314,7 +1371,9 @@ async function run_regex(state, scope) {
     const query = state.query;
     let data = null;
     try {
-        data = await api("search", {pattern: query, scope: scope});
+        data = await api("search", {
+            pattern: query, scope: scope.api_scope
+        });
     } catch (error) {
         return;
     }
@@ -1324,17 +1383,45 @@ async function run_regex(state, scope) {
     state.regex_hit = {
         query: query, error: data.error || "", keys: new Set(data.keys || [])
     };
-    if (scope === "local") {
-        render_local();
-    } else {
-        render_table();
+    if (reset_page) {
+        state.page = 1;
     }
+    scope.render();
 }
 
 // waits for a pause in typing before asking the server
-function schedule_regex(state, scope) {
-    clearTimeout(state.regex_timer);
-    state.regex_timer = setTimeout(() => run_regex(state, scope), 150);
+function schedule_regex(scope) {
+    clearTimeout(scope.state.regex_timer);
+    scope.state.regex_timer = setTimeout(() => run_regex(scope, true), 150);
+}
+
+// the search box of a scope changed: show the first page of the new result
+function change_query(scope, text) {
+    scope.state.query = text;
+    scope.state.page = 1;
+    scope.render();
+    if (scope.state.regex) {
+        schedule_regex(scope);
+    }
+}
+
+// the regex button of a scope was pressed
+function toggle_regex(scope, button) {
+    const state = scope.state;
+    state.regex = !state.regex;
+    state.regex_hit = null;
+    set_regex_button(button, state.regex);
+    state.page = 1;
+    scope.render();
+    run_regex(scope);
+}
+
+// marks a search box that holds an invalid regex
+function flag_query_box(box, error) {
+    if (box) {
+        box.classList.toggle("bad", !!error);
+        box.title = error;
+    }
 }
 
 function set_regex_button(button, enabled) {
@@ -1342,20 +1429,16 @@ function set_regex_button(button, enabled) {
     button.setAttribute("aria-pressed", enabled ? "true" : "false");
 }
 
-function regex_button_html(action, enabled) {
+function regex_button_html(action, enabled, attrs) {
     return '<button class="btn icon' + (enabled ? " on" : "") +
         '" data-action="' + action + '" data-tip="regex search" ' +
-        'aria-label="regex search" aria-pressed="' + enabled + '">.*' +
-        "</button>";
+        'aria-label="regex search" aria-pressed="' + enabled + '" ' +
+        (attrs || "") + ">.*</button>";
 }
 
 function visible_configs() {
     const matcher = make_matcher(S);
-    const search_box = $("#search");
-    if (search_box) {
-        search_box.classList.toggle("bad", !!matcher.error);
-        search_box.title = matcher.error;
-    }
+    flag_query_box($("#search"), matcher.error);
     let rows = S.configs.filter(matcher.test);
     const direction = S.sort_dir;
     const active_key = S.status && S.status.active_key;
@@ -1469,6 +1552,58 @@ function mark_partial_selection(scope, container, rows) {
     }
 }
 
+// pagination: the number of pages for this many entries
+function page_count(n_rows) {
+    return Math.max(1, Math.ceil(n_rows / N_ENTRIES_PER_PAGE));
+}
+
+// one wide button split into "<", the current page and ">". the arrows
+// are dimmed on the first and the last page
+function paginator_html(scope, page, n_pages, position) {
+    const attrs = 'data-scope="' + scope.name + '"';
+    const part = (action, label, tip, cls) =>
+        '<button class="pg-btn ' + cls + '" data-action="' + action +
+        '" ' + attrs + ' data-tip="' + tip + '" aria-label="' + tip +
+        '"' + (cls === "dim" ? ' aria-disabled="true"' : "") + ">" +
+        label + "</button>";
+    return '<div class="paginator-wrap ' + position +
+        '"><div class="paginator">' +
+        part("page-prev", "&lt;", "previous page",
+            page <= 1 ? "dim" : "") +
+        part("page-goto", page, "go to page", "pg-mid") +
+        part("page-next", "&gt;", "next page",
+            page >= n_pages ? "dim" : "") +
+        "</div></div>";
+}
+
+// a table with a paginator above it, and one below it when the table has
+// more entries than one page. build_table gets the entries of the page
+function paged_html(scope, rows, build_table) {
+    const state = scope.state;
+    const n_pages = page_count(rows.length);
+    state.page = Math.min(Math.max(1, state.page), n_pages);
+    const start = (state.page - 1) * N_ENTRIES_PER_PAGE;
+    const shown = rows.slice(start, start + N_ENTRIES_PER_PAGE);
+    let html = paginator_html(scope, state.page, n_pages, "top") +
+        build_table(shown);
+    if (rows.length > N_ENTRIES_PER_PAGE) {
+        html += paginator_html(scope, state.page, n_pages, "bottom");
+    }
+    return html;
+}
+
+// shows another page of a table and scrolls back to the top of the page
+function go_to_page(scope, page) {
+    const n_pages = page_count(scope.rows().length);
+    const target = Math.min(Math.max(1, page), n_pages);
+    if (target === scope.state.page) {
+        return;
+    }
+    scope.state.page = target;
+    scope.render();
+    window.scrollTo(0, 0);
+}
+
 function row_html(config) {
     const active = S.status && config.key === S.status.active_key;
     const selected = S.selected.has(config.key);
@@ -1522,7 +1657,6 @@ function render_table() {
         return;
     }
     const rows = visible_configs();
-    const shown = rows.slice(0, S.limit);
     let html = selection_bar_html(SCOPES.main, rows);
     if (!rows.length) {
         html += '<div class="empty">' + (S.configs.length ?
@@ -1530,7 +1664,8 @@ function render_table() {
             "no configs yet. add share links to your sources, then refresh") +
             "</div>";
     } else {
-        html += '<div class="table-wrap"><table class="main-table' +
+        html += paged_html(SCOPES.main, rows, (shown) =>
+            '<div class="table-wrap"><table class="main-table' +
             (S.selecting ? " selecting" : "") + '">' +
             "<colgroup>" +
             (S.selecting ? '<col class="w-select">' : "") +
@@ -1543,12 +1678,7 @@ function render_table() {
             head_html("time", "check time") + head_html("speed", "speed") +
             head_html("cred", "credibility") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
-            shown.map(row_html).join("") + "</tbody></table></div>";
-        if (rows.length > shown.length) {
-            html += '<div class="more"><button class="btn" ' +
-                'data-action="more">show more (' +
-                (rows.length - shown.length) + " left)</button></div>";
-        }
+            shown.map(row_html).join("") + "</tbody></table></div>");
     }
     // keep the horizontal scroll position and skip identical renders
     const previous = $("#view .table-wrap");
@@ -1628,7 +1758,7 @@ async function poll() {
             prune_selection(S, S.configs);
             render_table();
             if (S.regex && S.query) {
-                run_regex(S, "configs");  // new configs may match
+                run_regex(SCOPES.main);  // new configs may match
             }
         }
         render_strip();
@@ -1716,30 +1846,34 @@ function archive_row_html(item, scope) {
         "</div></td></tr>";
 }
 
+// the blocked or deprived configs that match the search
+function visible_archive(scope) {
+    const matcher = make_matcher(scope.state);
+    flag_query_box($("#" + scope.name + "-query"), matcher.error);
+    return scope.state.rows.filter(matcher.test);
+}
+
 function archive_table_html(scope) {
     const rows = scope.rows();
     const state = scope.state;
-    const count = rows.length;
-    const label = count + (count === 1 ? " entry" : " entries");
-    let html = selection_bar_html(scope, rows) +
-        '<p class="hint archive-count">' + label + "</p>";
-    if (!count) {
-        return html + '<div class="empty">no ' + scope.name +
-            ' configs</div>';
+    const deprived = scope.name === "deprived";
+    const html = selection_bar_html(scope, rows);
+    if (!rows.length) {
+        return html + '<div class="empty">' + (state.rows.length ?
+            (make_matcher(state).error || "no matches") :
+            "no " + scope.name + " configs") + "</div>";
     }
-    html += '<div class="table-wrap"><table class="settings-table">' +
+    return html + paged_html(scope, rows, (shown) =>
+        '<div class="table-wrap"><table class="settings-table">' +
         '<colgroup>' + (state.selecting ? '<col class="w-select">' : "") +
-        '<col>' + (scope.name === "deprived" ?
-            '<col class="w-time">' : "") +
+        '<col>' + (deprived ? '<col class="w-time">' : "") +
         '<col class="w-lact"></colgroup><thead><tr>' +
         (state.selecting ? select_head_html(scope, rows) : "") +
         '<th class="plain">name</th>' +
-        (scope.name === "deprived" ?
-            '<th class="plain">remaining</th>' : "") +
+        (deprived ? '<th class="plain">remaining</th>' : "") +
         '<th class="plain act-col"></th></tr></thead><tbody>' +
-        rows.map((item) => archive_row_html(item, scope)).join("") +
-        '</tbody></table></div>';
-    return html;
+        shown.map((item) => archive_row_html(item, scope)).join("") +
+        '</tbody></table></div>');
 }
 
 function render_archive_scope(scope) {
@@ -1752,22 +1886,10 @@ function render_archive_scope(scope) {
     const label = state.selecting ? "cancel selection" : "select configs";
     const summary = $("#" + scope.name + "-summary");
     if (summary) {
-        const noun = scope.name === "blocked" ? "blocked" : "deprived";
-        summary.textContent = noun + " configs (" + state.rows.length + ")";
+        summary.textContent = scope.name + " configs (" +
+            state.rows.length + ")";
     }
-    const all_action = scope.name === "blocked" ? "unblock-all" :
-        "undeprive-all";
-    const all_label = scope.name === "blocked" ? "unblock all" :
-        "undeprive all";
-    box.innerHTML = '<div class="card-head"><h2>' +
-        state.rows.length + (state.rows.length === 1 ? " config" :
-            " configs") + '</h2><div class="card-tools">' +
-        btn("select-configs", "select", label, "",
-            'id="' + scope.name + '-select" data-scope="' + scope.name +
-            '" aria-pressed="' + (state.selecting ? "true" : "false") +
-            '"') + '</div></div>' + archive_table_html(scope) +
-        '<p><button class="btn" data-action="' + all_action + '">' +
-        icon("undo") + all_label + '</button></p>';
+    box.innerHTML = archive_table_html(scope);
     const select_button = $("#" + scope.name + "-select");
     select_button.classList.toggle("on", state.selecting);
     select_button.setAttribute(
@@ -1797,6 +1919,11 @@ async function load_archives() {
         S.deprived.rows = data.deprived;
         render_blocked();
         render_deprived();
+        for (const scope of [SCOPES.blocked, SCOPES.deprived]) {
+            if (scope.state.regex && scope.state.query) {
+                run_regex(scope);  // new entries may match
+            }
+        }
     } catch (error) {
         if (error.message !== "auth") {
             toast(error.message, {bad: true});
@@ -1836,6 +1963,28 @@ function log_level_html(level) {
     ).join("");
 }
 
+// the blocked or deprived configs: a collapsible card with the select,
+// "undo all" and search buttons above the table
+function archive_card_html(name, count) {
+    const attrs = 'data-scope="' + name + '"';
+    const all_action = name === "blocked" ? "unblock-all" : "undeprive-all";
+    return '<details class="card"><summary id="' + name + '-summary">' +
+        name + " configs (" + count + ")</summary>" +
+        '<div style="margin-top:12px">' +
+        '<div class="card-head end"><div class="card-tools">' +
+        btn("select-configs", "select", "select configs", "",
+            'id="' + name + '-select" ' + attrs + ' aria-pressed="false"') +
+        btn(all_action, "undo", all_action.replace("-", " ")) +
+        btn("card-search", "search", "search " + name + " configs", "",
+            attrs) +
+        "</div></div>" +
+        '<div class="card-search" id="' + name + '-search" hidden>' +
+        '<input type="text" id="' + name + '-query" autocomplete="off" ' +
+        'placeholder="search by name or share link">' +
+        regex_button_html("toggle-regex", false, attrs) + "</div>" +
+        '<div id="' + name + '-box"></div></div></details>';
+}
+
 async function show_settings() {
     let data;
     try {
@@ -1871,13 +2020,15 @@ async function show_settings() {
         btn("select-configs", "select", "select configs", "",
             'id="local-select" data-scope="local" aria-pressed="false"') +
         btn("local-add", "plus", "add share links") +
-        btn("local-search", "search", "search local configs") +
+        btn("card-search", "search", "search local configs", "",
+            'data-scope="local"') +
         "</div></div>" + '<p class="hint">always included in every ' +
         "refresh. stored in local-configs.txt</p>" +
-        '<div class="local-search" id="local-search" hidden>' +
+        '<div class="card-search" id="local-search" hidden>' +
         '<input type="text" id="local-query" autocomplete="off" ' +
         'placeholder="search by name or share link">' +
-        regex_button_html("local-toggle-regex", false) + "</div>" +
+        regex_button_html("toggle-regex", false, 'data-scope="local"') +
+        "</div>" +
         '<div id="local-box"></div></section>' +
         '<section class="card"><div class="card-head"><h2>' +
         esc(data.settings_name) + "</h2>" +
@@ -1889,41 +2040,26 @@ async function show_settings() {
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
         '<div id="settings-error" class="error" hidden></div></section>' +
-        '<details class="card"><summary id="blocked-summary">blocked configs (' +
-        data.blocked.length + ')</summary><div style="margin-top:12px" ' +
-        'id="blocked-box"></div></details>' +
-        '<details class="card"><summary id="deprived-summary">deprived configs (' +
-        data.deprived.length + ')</summary><div style="margin-top:12px" ' +
-        'id="deprived-box"></div></details>';
+        archive_card_html("blocked", data.blocked.length) +
+        archive_card_html("deprived", data.deprived.length);
     html += (
         '<p class="hint" style="text-align:center;font-size:11px;' +
         'margin:12px 0">v2tired v' + esc(data.version) + '</p>'
     );
-    S.local.query = "";
-    S.local.regex = false;
-    S.local.regex_hit = null;
-    S.local.regex_seq++;
-    S.local.selected = new Set();
-    S.local.selecting = false;
+    for (const scope of [SCOPES.local, SCOPES.blocked, SCOPES.deprived]) {
+        reset_table_state(scope.state);
+    }
     S.blocked.rows = data.blocked;
-    S.blocked.selected = new Set();
-    S.blocked.selecting = false;
     S.deprived.rows = data.deprived;
-    S.deprived.selected = new Set();
-    S.deprived.selecting = false;
     $("#view").innerHTML = html;
     $("#settings-text").value = data.settings_toml;
     setup_editor();
     render_blocked();
     render_deprived();
-    $("#local-query").addEventListener("input", (event) => {
-        S.local.query = event.target.value;
-        S.local.limit = LOCAL_START_LIMIT;
-        render_local();
-        if (S.local.regex) {
-            schedule_regex(S.local, "local");
-        }
-    });
+    for (const scope of [SCOPES.local, SCOPES.blocked, SCOPES.deprived]) {
+        $("#" + scope.name + "-query").addEventListener("input", (event) =>
+            change_query(scope, event.target.value));
+    }
     load_local();
 }
 
@@ -1938,7 +2074,7 @@ async function load_local() {
     prune_selection(S.local, S.local.rows);
     render_local();
     if (S.local.regex && S.local.query) {
-        run_regex(S.local, "local");
+        run_regex(SCOPES.local);
     }
 }
 
@@ -1966,11 +2102,7 @@ function local_row_html(item) {
 // the local configs that match the search, selected ones first
 function visible_local() {
     const matcher = make_matcher(S.local);
-    const query_box = $("#local-query");
-    if (query_box) {
-        query_box.classList.toggle("bad", !!matcher.error);
-        query_box.title = matcher.error;
-    }
+    flag_query_box($("#local-query"), matcher.error);
     const rows = S.local.rows.filter(matcher.test);
     const picked = (item) => S.local.selected.has(item.key);
     return rows.filter(picked).concat(
@@ -2000,20 +2132,15 @@ function render_local() {
             "no local configs") + "</div>";
         return;
     }
-    const shown = rows.slice(0, S.local.limit);
-    html += '<div class="table-wrap"><table><colgroup>' +
+    html += paged_html(SCOPES.local, rows, (shown) =>
+        '<div class="table-wrap"><table><colgroup>' +
         (S.local.selecting ? '<col class="w-select">' : "") +
         '<col><col class="w-lact"></colgroup><thead><tr>' +
         (S.local.selecting ? select_head_html(SCOPES.local, rows) : "") +
         '<th class="plain">name</th><th class="plain act-col"></th>' +
         "</tr></thead>" +
         "<tbody>" + shown.map(local_row_html).join("") +
-        "</tbody></table></div>";
-    if (rows.length > shown.length) {
-        html += '<div class="more"><button class="btn" ' +
-            'data-action="local-more">show more (' +
-            (rows.length - shown.length) + " left)</button></div>";
-    }
+        "</tbody></table></div>");
     const previous = box.querySelector(".table-wrap");
     const scroll_left = previous ? previous.scrollLeft : 0;
     box.innerHTML = html;
@@ -2862,11 +2989,12 @@ const ACTIONS = {
         load_local();
     },
     "local-add": show_add_dialog,
-    "local-search": () => {
-        const box = $("#local-search");
+    "card-search": (el) => {
+        const scope = scope_of(el);
+        const box = $("#" + scope.name + "-search");
         box.hidden = !box.hidden;
         if (!box.hidden) {
-            $("#local-query").focus();
+            $("#" + scope.name + "-query").focus();
         }
     },
     "local-row-menu": (el) => open_menu(el, local_menu_items(row_key(el))),
@@ -2889,25 +3017,21 @@ const ACTIONS = {
             toast("could not copy", {bad: true});
         }
     },
-    "local-more": () => {
-        S.local.limit += 200;
-        render_local();
+    "toggle-regex": (el) => toggle_regex(scope_of(el), el),
+    "page-prev": (el) => {
+        const scope = scope_of(el);
+        go_to_page(scope, scope.state.page - 1);
     },
-    "toggle-regex": (el) => {
-        S.regex = !S.regex;
-        S.regex_hit = null;
-        set_regex_button(el, S.regex);
-        S.limit = 100;
-        render_table();
-        run_regex(S, "configs");
+    "page-next": (el) => {
+        const scope = scope_of(el);
+        go_to_page(scope, scope.state.page + 1);
     },
-    "local-toggle-regex": (el) => {
-        S.local.regex = !S.local.regex;
-        S.local.regex_hit = null;
-        set_regex_button(el, S.local.regex);
-        S.local.limit = LOCAL_START_LIMIT;
-        render_local();
-        run_regex(S.local, "local");
+    "page-goto": (el) => {
+        const scope = scope_of(el);
+        const n_pages = page_count(scope.rows().length);
+        input_box("choose page", "go to page (1-" + n_pages + "):",
+            scope.state.page, "go",
+            (value) => go_to_page(scope, Math.round(value)));
     },
     "toggle-search": () => {
         S.search_open = !S.search_open;
@@ -2919,7 +3043,8 @@ const ACTIONS = {
     "clear-search": () => {
         $("#search").value = "";
         S.query = "";
-        run_regex(S, "configs");  // drops the old answer
+        S.page = 1;
+        run_regex(SCOPES.main);  // drops the old answer
         S.search_open = false;
         $("#searchbar").hidden = true;
         render_table();
@@ -3053,10 +3178,7 @@ const ACTIONS = {
             S.sort_key = key;
             S.sort_dir = key === "name" ? 1 : (key === "time" ? 1 : -1);
         }
-        render_table();
-    },
-    "more": () => {
-        S.limit += 200;
+        S.page = 1;
         render_table();
     },
     "refresh": async () => {
@@ -3224,14 +3346,8 @@ function build_shell() {
         btn("clear-search", "x", "clear search", "icon") + "</div>" +
         '<div id="strip"></div><main id="view"></main>' +
         '<div id="toasts"></div><div id="tip" hidden></div>';
-    $("#search").addEventListener("input", (event) => {
-        S.query = event.target.value;
-        S.limit = 100;
-        render_table();
-        if (S.regex) {
-            schedule_regex(S, "configs");
-        }
-    });
+    $("#search").addEventListener("input", (event) =>
+        change_query(SCOPES.main, event.target.value));
 }
 
 function start() {
