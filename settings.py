@@ -58,13 +58,14 @@ DEFAULT_SOCKS_USERNAME: str = ""
 DEFAULT_SOCKS_PASSWORD: str = ""
 DEFAULT_BLOCKED_DOMAINS: list = []
 DEFAULT_BLOCKED_IPS: list = []
+DEFAULT_REFRESH_INTERVAL_MIN: float = 60.0
 DEFAULT_RECHECK_INTERVAL_MIN: int = 1
-DEFAULT_CRISIS_TIMEOUT_MIN: int = 15
+DEFAULT_CRISIS_TIMEOUT_MIN: int = 30
 DEFAULT_CRISIS_CHECK_URL: str = "https://www.google.com/generate_204"
 DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
 DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
 DEFAULT_N_RECORDED_WINDOWS: int = 24
-DEFAULT_MAX_CONSECUTIVE_FAILS: int = 2
+DEFAULT_MAX_CONSECUTIVE_FAILS: int = 3
 DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 720.0
 DEFAULT_TOP_CONFIGS_TO_SPEED_TEST: int = 0
 
@@ -101,7 +102,7 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f"{json.dumps(DEFAULT_BLOCKED_GEOSITES, ensure_ascii=False)}",
         "",
         "[configs]",
-        "refresh_interval_min = 60",
+        f"refresh_interval_min = {DEFAULT_REFRESH_INTERVAL_MIN}",
         f"recheck_interval_min = {DEFAULT_RECHECK_INTERVAL_MIN}"
         "  # 0 disables rechecks",
         f"crisis_timeout_min = {DEFAULT_CRISIS_TIMEOUT_MIN}",
