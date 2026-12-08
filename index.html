@@ -248,7 +248,9 @@
       -webkit-touch-callout: none; touch-action: manipulation;
     }
     .pg-btn + .pg-btn { border-left: var(--bd) solid var(--ink); }
-    .pg-btn.pg-mid { min-width: 50px; }
+    .pg-btn.pg-mid {
+      min-width: 84px; white-space: nowrap;
+    }
     .pg-btn:hover { background: var(--tint); }
     .pg-btn:active { background: var(--pop); color: var(--on-pop); }
     .pg-btn.dim { cursor: default; }
@@ -1590,7 +1592,10 @@ function paginator_html(scope, page, n_pages, position) {
         '"><div class="paginator">' +
         part("page-prev", prev_arrow, "previous page",
             page <= 1 ? "dim" : "") +
-        part("page-goto", page, "go to page", "pg-mid") +
+        part(
+            "page-goto", page + " / " + n_pages,
+            "current page " + page + " of " + n_pages, "pg-mid"
+        ) +
         part("page-next", next_arrow, "next page",
             page >= n_pages ? "dim" : "") +
         "</div></div>";
@@ -1612,7 +1617,7 @@ function paged_html(scope, rows, build_table) {
     return html;
 }
 
-// shows another page and scrolls to just above its table
+// shows another page and scrolls to its top paginator
 function go_to_page(scope, page) {
     const n_pages = page_count(scope.rows().length);
     const target = Math.min(Math.max(1, page), n_pages);
@@ -1622,15 +1627,20 @@ function go_to_page(scope, page) {
     scope.state.page = target;
     scope.render();
     const container = scope.container();
-    const table = container && container.querySelector(".table-wrap");
-    if (table) {
+    const paginator = container && container.querySelector(
+        ".paginator-wrap.top"
+    );
+    if (paginator) {
         const bar = $("#bar");
         const bar_height = bar ? bar.getBoundingClientRect().height : 0;
-        const margin = bar_height + 16;
-        const top = (
-            table.getBoundingClientRect().top + window.scrollY - margin
+        const margin = bar_height + 12;
+        const top = Math.max(
+            0,
+            paginator.getBoundingClientRect().top + window.scrollY - margin
         );
-        window.scrollTo({top: Math.max(0, top), behavior: "smooth"});
+        if (window.scrollY > top) {
+            window.scrollTo({top: top, behavior: "smooth"});
+        }
     }
 }
 
@@ -2034,42 +2044,40 @@ async function show_settings() {
         '"></i>' + name + "</button>";
     let html = '<div class="page-head">' +
         btn("back", "back", "back to configs") + "<h1>settings</h1></div>" +
-        '<section class="card"><h2>palette</h2><div class="row" ' +
-        'style="margin-top:12px">' + swatch("flamingo", "#a8d8ff", "#ffe0ec") +
+        '<section class="card"><div class="card-head"><h2>palette</h2></div><div class="row">' +
+        swatch("flamingo", "#a8d8ff", "#ffe0ec") +
         swatch("penguin", "#d96a0b", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
         swatch("panda", "#555555", "#efefef") +
         swatch("raven", "#103cb5", "#000000") + "</div></section>" +
-        '<section class="card"><h2>log level</h2>' +
-        '<p class="hint">applies immediately to this running process. ' +
-        'the command-line level is used again after a restart.</p>' +
+        '<section class="card"><div class="card-head"><h2>log level</h2></div>' +
         '<div class="log-levels" id="log-levels">' +
         log_level_html(data.log_level) + "</div></section>" +
-        '<section class="card"><div class="card-head">' +
-        "<h2>local configs</h2>" + '<div class="card-tools">' +
-        btn("select-configs", "select", "select configs", "",
-            'id="local-select" data-scope="local" aria-pressed="false"') +
-        btn("local-add", "plus", "add share links") +
-        btn("card-search", "search", "search local configs", "",
-            'data-scope="local"') +
-        "</div></div>" + '<p class="hint">always included in every ' +
-        "refresh. stored in local-configs.txt</p>" +
-        '<div class="card-search" id="local-search" hidden>' +
-        '<input type="text" id="local-query" autocomplete="off" ' +
-        'placeholder="search by name or share link">' +
-        regex_button_html("toggle-regex", false, 'data-scope="local"') +
-        "</div>" +
-        '<div id="local-box"></div></section>' +
         '<section class="card"><div class="card-head"><h2>' +
         esc(data.settings_name) + "</h2>" +
         btn("save-settings", "save", "save " + data.settings_name) + "</div>" +
-        '<p class="hint">routing rules are under [socks]. changes apply ' +
-        'immediately. invalid files are not saved.</p>' +
         '<div class="editor"><pre id="settings-highlight" ' +
         'aria-hidden="true"></pre><textarea id="settings-text" ' +
         'spellcheck="false" wrap="off" autocapitalize="off" ' +
         'autocomplete="off"></textarea></div>' +
         '<div id="settings-error" class="error" hidden></div></section>' +
+        '<details class="card"><summary id="local-summary">' +
+        'local configs</summary><div style="margin-top:12px">' +
+        '<p class="hint">always included in every refresh. stored in ' +
+        'local-configs.txt</p>' +
+        '<div class="card-head end"><div class="card-tools">' +
+        btn("select-configs", "select", "select configs", "",
+            'id="local-select" data-scope="local" aria-pressed="false"') +
+        btn("local-add", "plus", "add share links") +
+        btn("card-search", "search", "search local configs", "",
+            'data-scope="local"') +
+        "</div></div>" +
+        '<div class="card-search" id="local-search" hidden>' +
+        '<input type="text" id="local-query" autocomplete="off" ' +
+        'placeholder="search by name or share link">' +
+        regex_button_html("toggle-regex", false, 'data-scope="local"') +
+        "</div>" +
+        '<div id="local-box"></div></div></details>' +
         archive_card_html("blocked", data.blocked.length) +
         archive_card_html("deprived", data.deprived.length);
     html += (
@@ -2144,6 +2152,10 @@ function render_local() {
     const box = $("#local-box");
     if (!box) {
         return;
+    }
+    const summary = $("#local-summary");
+    if (summary) {
+        summary.textContent = "local configs (" + S.local.rows.length + ")";
     }
 
     // the toggle button of the settings shows whether the mode is on
