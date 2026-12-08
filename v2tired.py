@@ -62,7 +62,6 @@ from settings import (
     DEFAULT_SETTINGS_TEXT,
     Settings,
     Source,
-    ROUTING_LIST_NAMES,
     compile_regex,
     toml_loads,
     load_settings_file,
@@ -251,20 +250,20 @@ def setup_logging(
 # config model and global state
 
 
-def window_bonus(recent_checks: list) -> float:
-    """the share of recorded windows that were fully successful.
+def credibility_window_bonus(recent_credibility_windows: list) -> float:
+    """return the share of recorded credibility windows that passed.
 
-    a window is successful when the config had at least one check in it
-    and all of its checks passed. the count is divided by
-    n_recorded_windows, so a young config with fewer completed windows
-    earns only a partial bonus. 0 when n_recorded_windows is 0.
+    a credibility window passes when the config had at least one check
+    in it and all of its checks passed. the count is divided by
+    n_credibility_windows, so a young config with fewer completed
+    credibility windows earns only a partial bonus. 0 when the count is 0.
     """
-    count = settings.n_recorded_windows if settings is not None else 0
+    count = settings.n_credibility_windows if settings is not None else 0
     if count <= 0:
         return 0.0
 
-    # only the latest n_recorded_windows windows are counted
-    passed = sum(1 for ok in recent_checks[-count:] if ok)
+    # only the latest n_credibility_windows credibility windows are counted
+    passed = sum(1 for ok in recent_credibility_windows[-count:] if ok)
     return passed / count
 
 
@@ -273,7 +272,7 @@ def score_value(
     check_time: float,
     speed: float,
     speed_test_passed: bool,
-    recent_checks: list,
+    recent_credibility_windows: list,
 ) -> float:
     """the score used for display, sorting and picking the best."""
     check_score = 0.0
@@ -285,24 +284,27 @@ def score_value(
         speed_mib = speed / 1048576.0
         speed_score = speed_mib / (speed_mib + 2.0)
 
-    return check_score + speed_score + window_bonus(recent_checks)
+    return (
+        check_score + speed_score
+        + credibility_window_bonus(recent_credibility_windows)
+    )
 
 
 @dataclass(eq=False)
 class Config:
     name: str
     share_link: str
-    # completed refresh Windows, oldest first, newest last. true means the
-    # window had at least one check and none of them failed. a window with
-    # no checks at all counts as failed.
-    recent_checks: list = field(default_factory=list)
-    # stable-clock start of the currently open refresh window
-    window_started_at: float = field(
+    # completed credibility windows, oldest first, newest last. true means
+    # the credibility window had checks and none of them failed. a
+    # credibility window with no checks at all counts as failed.
+    recent_credibility_windows: list = field(default_factory=list)
+    # stable-clock start of the currently open credibility window
+    credibility_window_started_at: float = field(
         default_factory=lambda: stable_clock_s()
     )
-    window_checked: bool = False  # a check ran in the open window
-    window_failed: bool = False  # a check failed in the open window
-    # failed checks in a row, reset by a passed check (not window based)
+    credibility_window_checked: bool = False
+    credibility_window_failed: bool = False
+    # consecutive failed checks, reset by a passed check
     consecutive_fails: int = 0
     check_time: float = 999.0
     speed: float = 0.0  # bytes per second
@@ -315,8 +317,9 @@ class Config:
     address: str = ""  # server as host:port, IPv6 as [host]:port
 
     def bonus(self) -> float:
-        """the share of recorded windows that were fully successful."""
-        return window_bonus(self.recent_checks)
+        """the share of recorded credibility windows that were fully
+        successful."""
+        return credibility_window_bonus(self.recent_credibility_windows)
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
@@ -325,7 +328,7 @@ class Config:
             self.check_time,
             self.speed,
             self.speed_test_passed,
-            self.recent_checks,
+            self.recent_credibility_windows,
         )
 
 
@@ -339,11 +342,12 @@ class BlockedConfig:
     speed: float = 0.0
     speed_test_passed: bool = False
     speed_test_attempted: bool = False
-    recent_checks: list = field(default_factory=list)
+    recent_credibility_windows: list = field(default_factory=list)
 
     def bonus(self) -> float:
-        """the share of recorded windows that were fully successful."""
-        return window_bonus(self.recent_checks)
+        """the share of recorded credibility windows that were fully
+        successful."""
+        return credibility_window_bonus(self.recent_credibility_windows)
 
     def score(self) -> float:
         """the score used for display, sorting and picking the best."""
@@ -352,7 +356,7 @@ class BlockedConfig:
             self.check_time,
             self.speed,
             self.speed_test_passed,
-            self.recent_checks,
+            self.recent_credibility_windows,
         )
 
 
@@ -382,9 +386,8 @@ crisis_until_s: float | None = None
 crisis_paused_since_s: float | None = None
 
 # set (stable clock) from the first crisis refresh until a refresh is not a
-# crisis: during this outage the window clock and history, and the failure
-# counts, do not change
-windows_frozen_since_s: float | None = None
+# crisis: the credibility-window clock, history and failure counts freeze
+credibility_windows_frozen_since_s: float | None = None
 
 # changes on every program start; the control panel uses it to notice a
 # restart, because the alert ids above start over from 1
@@ -442,7 +445,7 @@ def archive_config(config: Config, archive_type: Any = BlockedConfig) -> Any:
         speed=config.speed,
         speed_test_passed=config.speed_test_passed,
         speed_test_attempted=config.speed_test_attempted,
-        recent_checks=list(config.recent_checks),
+        recent_credibility_windows=list(config.recent_credibility_windows),
     )
 
 
@@ -591,27 +594,6 @@ def toml_text(value: Any) -> str:
     return json.dumps(text, ensure_ascii=False)
 
 
-def repair_toml_surrogates(text: str) -> str:
-    """repair JSON-style UTF-16 surrogate escapes found in old state files."""
-    pair = re.compile(
-        r"(?<!\\)\\u([dD][89aAbB][0-9a-fA-F]{2})"
-        r"\\u([dD][c-fC-F][0-9a-fA-F]{2})"
-    )
-
-    def combine(match: re.Match) -> str:
-        high = int(match.group(1), 16)
-        low = int(match.group(2), 16)
-        codepoint = 0x10000 + ((high - 0xD800) << 10) + low - 0xDC00
-        return chr(codepoint)
-
-    text = pair.sub(combine, text)
-    lone = re.compile(
-        r"(?<!\\)\\u(?:[dD][89aAbB][0-9a-fA-F]{2}"
-        r"|[dD][c-fC-F][0-9a-fA-F]{2})"
-    )
-    return lone.sub(lambda _match: "\\uFFFD", text)
-
-
 def archive_state_lines(section: str, item: BlockedConfig) -> list:
     """serialize a blocked or deprived config table."""
     lines = [
@@ -625,8 +607,11 @@ def archive_state_lines(section: str, item: BlockedConfig) -> list:
         "speed_test_attempted = " + toml_text(
             item.speed_test_attempted
         ),
-        "recent_checks = " + toml_text(
-            "".join("1" if ok else "0" for ok in item.recent_checks)
+        "recent_credibility_windows = " + toml_text(
+            "".join(
+                "1" if ok else "0"
+                for ok in item.recent_credibility_windows
+            )
         ),
     ]
     if isinstance(item, DeprivedConfig):
@@ -634,82 +619,87 @@ def archive_state_lines(section: str, item: BlockedConfig) -> list:
     return lines
 
 
-def advance_config_window(
+def advance_config_credibility_window(
     config: Config, cfg: Settings, now_s: float | None = None
 ) -> bool:
-    """close every fully elapsed refresh window on one config."""
+    """close every fully elapsed credibility window on one config."""
     now_s = stable_clock_s() if now_s is None else now_s
-    limit = cfg.n_recorded_windows
+    limit = cfg.n_credibility_windows
     if limit <= 0:
         changed = (
-            bool(config.recent_checks)
-            or config.window_checked
-            or config.window_failed
+            bool(config.recent_credibility_windows)
+            or config.credibility_window_checked
+            or config.credibility_window_failed
         )
-        config.recent_checks.clear()
-        config.window_checked = False
-        config.window_failed = False
-        config.window_started_at = now_s
+        config.recent_credibility_windows.clear()
+        config.credibility_window_checked = False
+        config.credibility_window_failed = False
+        config.credibility_window_started_at = now_s
         return changed
 
-    if windows_frozen_since_s is not None:
-        return False  # the window clock is paused during an outage
+    if credibility_windows_frozen_since_s is not None:
+        return False  # the credibility-window clock is paused during an outage
 
-    interval_s = cfg.refresh_interval_min * SEC_PER_MIN
+    interval_s = cfg.credibility_window_duration_min * SEC_PER_MIN
     changed = False
     if (
-        not math.isfinite(config.window_started_at)
-        or config.window_started_at <= 0
-        or config.window_started_at > now_s
+        not math.isfinite(config.credibility_window_started_at)
+        or config.credibility_window_started_at <= 0
+        or config.credibility_window_started_at > now_s
     ):
-        config.window_started_at = now_s
+        config.credibility_window_started_at = now_s
         changed = True
 
-    elapsed = now_s - config.window_started_at
+    elapsed = now_s - config.credibility_window_started_at
     if elapsed < interval_s:
         return changed
 
     completed = int(elapsed // interval_s)
-    # the pending checks belong to the first elapsed window, which passed
-    # only if it had checks and none failed. later elapsed Windows had no
-    # checks observed at all, so they count as failed.
-    fresh = [config.window_checked and not config.window_failed]
+    # the pending checks belong to the first elapsed credibility window,
+    # which passed only if it had checks and none
+    # failed. later elapsed credibility windows had no checks observed
+    # at all, so they count as failed.
+    fresh = [
+        config.credibility_window_checked
+        and not config.credibility_window_failed
+    ]
     fresh.extend([False] * min(completed - 1, limit))
-    config.recent_checks.extend(fresh)
-    if len(config.recent_checks) > limit:
-        del config.recent_checks[:-limit]
-    config.window_checked = False
-    config.window_failed = False
-    config.window_started_at += completed * interval_s
+    config.recent_credibility_windows.extend(fresh)
+    if len(config.recent_credibility_windows) > limit:
+        del config.recent_credibility_windows[:-limit]
+    config.credibility_window_checked = False
+    config.credibility_window_failed = False
+    config.credibility_window_started_at += completed * interval_s
     return True
 
 
-def advance_all_check_windows(
+def advance_all_credibility_windows(
     cfg: Settings, now_s: float | None = None
 ) -> bool:
-    """close elapsed refresh Windows for all configs (hold STATE_LOCK)."""
+    """close elapsed credibility windows for all configs (hold STATE_LOCK)."""
     now_s = stable_clock_s() if now_s is None else now_s
     changed = False
     for config in configs:
-        changed = advance_config_window(config, cfg, now_s) or changed
+        advanced = advance_config_credibility_window(config, cfg, now_s)
+        changed = advanced or changed
     return changed
 
 
-def thaw_windows_locked() -> bool:
-    """end the outage freeze and resume the window clock (hold STATE_LOCK).
+def thaw_credibility_windows_locked() -> bool:
+    """resume the credibility-window clock after an outage freeze.
 
-    the time spent frozen is not counted, so no window closes for it.
+    the frozen time does not count towards a credibility window.
     """
-    global windows_frozen_since_s
-    if windows_frozen_since_s is None:
+    global credibility_windows_frozen_since_s
+    if credibility_windows_frozen_since_s is None:
         return False
     now_s = stable_clock_s()
-    paused_s = max(0.0, now_s - windows_frozen_since_s)
+    paused_s = max(0.0, now_s - credibility_windows_frozen_since_s)
     for config in configs:
         # a config added during the outage only pauses since it was added
-        open_s = max(0.0, now_s - config.window_started_at)
-        config.window_started_at += min(paused_s, open_s)
-    windows_frozen_since_s = None
+        open_s = max(0.0, now_s - config.credibility_window_started_at)
+        config.credibility_window_started_at += min(paused_s, open_s)
+    credibility_windows_frozen_since_s = None
     bump_rev()
     return True
 
@@ -724,10 +714,10 @@ def dump_state_locked() -> str:
         "active_name = " + toml_text(active_name),
         "active_link = " + toml_text(active_link),
     ]
-    if windows_frozen_since_s is not None:
+    if credibility_windows_frozen_since_s is not None:
         lines.append(
-            "windows_frozen_since = "
-            + toml_text(float(windows_frozen_since_s))
+            "credibility_windows_frozen_since = "
+            + toml_text(float(credibility_windows_frozen_since_s))
         )
     lines.append("")
     for config in configs:
@@ -735,14 +725,21 @@ def dump_state_locked() -> str:
             "",
             "[[configs]]",
             "share_link = " + toml_text(config.share_link),
-            "recent_checks = " + toml_text(
-                "".join("1" if ok else "0" for ok in config.recent_checks)
+            "recent_credibility_windows = " + toml_text(
+                "".join(
+                    "1" if ok else "0"
+                    for ok in config.recent_credibility_windows
+                )
             ),
-            "window_started_at = " + toml_text(
-                float(config.window_started_at)
+            "credibility_window_started_at = " + toml_text(
+                float(config.credibility_window_started_at)
             ),
-            "window_checked = " + toml_text(config.window_checked),
-            "window_failed = " + toml_text(config.window_failed),
+            "credibility_window_checked = " + toml_text(
+                config.credibility_window_checked
+            ),
+            "credibility_window_failed = " + toml_text(
+                config.credibility_window_failed
+            ),
             "consecutive_fails = " + toml_text(config.consecutive_fails),
             "check_time = " + toml_text(float(config.check_time)),
             "speed = " + toml_text(float(config.speed)),
@@ -788,70 +785,14 @@ def saver_loop() -> None:
     while not STOP.wait(3.0):
         with STATE_LOCK:
             expired = expire_deprived_locked()
-            if settings is not None and advance_all_check_windows(settings):
+            if (
+                settings is not None
+                and advance_all_credibility_windows(settings)
+            ):
                 bump_rev()
             if expired:
                 bump_rev()
         flush_state()
-
-
-def migrate_state_routing_lists(data: dict) -> bool:
-    """move legacy routing lists from state.toml into [SOCKS]."""
-    global settings
-    if not any(name in data for name in ROUTING_LIST_NAMES):
-        return False
-    try:
-        with open(SETTINGS_PATH, encoding="utf-8") as handle:
-            text = handle.read()
-        parsed = toml_loads(text)
-        socks = parsed.get("socks", {})
-        missing = [name for name in ROUTING_LIST_NAMES if name not in socks]
-        if not missing:
-            return True
-
-        lines = text.splitlines()
-        section_start = next(
-            index for index, line in enumerate(lines)
-            if line.strip() == "[socks]"
-        )
-        section_end = next(
-            (index for index in range(section_start + 1, len(lines))
-             if re.match(r"^\s*\[", lines[index])),
-            len(lines),
-        )
-        additions: list = []
-        for name in missing:
-            legacy = data.get(name)
-            values = (
-                legacy if isinstance(legacy, list)
-                and all(isinstance(item, str) for item in legacy)
-                else getattr(settings, name)
-            )
-            if name == "direct_domains":
-                additions.extend([
-                    "# a leading period (.example.com) matches the domain and",
-                    "# all of its subdomains. without it only the exact domain",
-                    "# matches.",
-                ])
-            elif name == "direct_ips":
-                additions.append("# also accepts CIDRs")
-            additions.append(f"{name} = [")
-            additions.extend(f"  {toml_text(item)}," for item in values)
-            additions.extend(["]", ""])
-        lines[section_end:section_end] = additions
-        updated = "\n".join(lines).rstrip() + "\n"
-        new_settings = parse_settings_text(
-            updated, os.path.dirname(SETTINGS_PATH)
-        )
-        write_text_atomic(SETTINGS_PATH, updated)
-        settings = new_settings
-        LOG.info("migrated routing rules from state.toml to settings.toml")
-    except (OSError, ValueError, SettingsError, StopIteration) as error:
-        LOG.warning(
-            "could not migrate routing rules from state.toml: %s", error
-        )
-        return False
-    return True
 
 
 def restore_archive_item(
@@ -866,13 +807,13 @@ def restore_archive_item(
         speed = float(item.get("speed", 0.0))
     except (TypeError, ValueError):
         check_time, speed = 999.0, 0.0
-    history = item.get("recent_checks", "")
+    history = item.get("recent_credibility_windows", "")
     if isinstance(history, str):
         recorded = [char == "1" for char in history if char in "01"]
-        limit = settings.n_recorded_windows
-        recent_checks = recorded[-limit:] if limit else []
+        limit = settings.n_credibility_windows
+        recent_credibility_windows = recorded[-limit:] if limit else []
     else:
-        recent_checks = []
+        recent_credibility_windows = []
     values = {
         "name": config.name,
         "share_link": config.share_link,
@@ -884,12 +825,9 @@ def restore_archive_item(
             item.get("speed_test_passed", False)
         ),
         "speed_test_attempted": bool(
-            item.get(
-                "speed_test_attempted",
-                bool(item.get("speed_test_passed", False)) or speed > 0,
-            )
+            item.get("speed_test_attempted", False)
         ),
-        "recent_checks": recent_checks,
+        "recent_credibility_windows": recent_credibility_windows,
     }
     if not values["speed_test_passed"]:
         values["speed"] = 0.0
@@ -904,14 +842,13 @@ def restore_archive_item(
 def load_state() -> None:
     """restore configs, blocked configs and deprivation records."""
     global auto_select, active_key, active_name, active_link
-    global windows_frozen_since_s
+    global credibility_windows_frozen_since_s
     if not os.path.exists(STATE_PATH):
         return
     try:
         with open(STATE_PATH, encoding="utf-8") as handle:
             raw = handle.read()
-        repaired = repair_toml_surrogates(raw)
-        data = toml_loads(repaired)
+        data = toml_loads(raw)
     except (OSError, ValueError) as error:
         backup = STATE_PATH + ".bad"
         LOG.error("state.toml unreadable (%s), moved to %s", error, backup)
@@ -920,13 +857,7 @@ def load_state() -> None:
         except OSError:
             pass
         return
-    if repaired != raw:
-        try:
-            write_text_atomic(STATE_PATH, repaired)
-        except OSError as error:
-            LOG.warning("could not rewrite repaired state.toml: %s", error)
 
-    legacy_routing_lists = migrate_state_routing_lists(data)
     state_changed = False
     with STATE_LOCK:
         auto_select = bool(data.get("auto_select", True))
@@ -947,10 +878,7 @@ def load_state() -> None:
                 item.get("speed_test_passed", False)
             )
             config.speed_test_attempted = bool(
-                item.get(
-                    "speed_test_attempted",
-                    config.speed_test_passed or config.speed > 0,
-                )
+                item.get("speed_test_attempted", False)
             )
             if not config.speed_test_passed:
                 config.speed = 0.0
@@ -958,24 +886,23 @@ def load_state() -> None:
             if config.checked and config.check_time >= 999.0:
                 config.speed = 0.0
                 config.speed_test_passed = False
-                # older versions marked failed checks as speed-test attempts
+                # a failed connectivity check is not a speed-test attempt
                 config.speed_test_attempted = False
-            config.pinned = bool(
-                item.get("pinned", item.get("never_remove", False))
-            )
+            config.pinned = bool(item.get("pinned", False))
             try:
-                config.window_started_at = float(
-                    item.get("window_started_at", stable_clock_s())
+                config.credibility_window_started_at = float(
+                    item.get(
+                        "credibility_window_started_at", stable_clock_s()
+                    )
                 )
             except (TypeError, ValueError):
                 pass
-            config.window_failed = bool(item.get("window_failed", False))
+            config.credibility_window_failed = bool(
+                item.get("credibility_window_failed", False)
+            )
 
-            # old state files have no window_checked: a failed window
-            # must have had a check, otherwise no check is known, and a
-            # window without checks is never successful
-            config.window_checked = bool(
-                item.get("window_checked", config.window_failed)
+            config.credibility_window_checked = bool(
+                item.get("credibility_window_checked", False)
             )
             try:
                 config.consecutive_fails = max(
@@ -984,15 +911,17 @@ def load_state() -> None:
             except (TypeError, ValueError):
                 pass
 
-            # check history is stored as a string of 1 (passed window) and
-            # 0 (a window with at least one failed check)
-            history = item.get("recent_checks", "")
+            # history uses 1 for a passed credibility window and 0 for a
+            # credibility window with one or more failed checks
+            history = item.get("recent_credibility_windows", "")
             if isinstance(history, str):
-                limit = settings.n_recorded_windows
+                limit = settings.n_credibility_windows
                 recorded = [
                     char == "1" for char in history if char in "01"
                 ]
-                config.recent_checks = recorded[-limit:] if limit else []
+                config.recent_credibility_windows = (
+                    recorded[-limit:] if limit else []
+                )
             configs.append(config)
         for item in data.get("blocked", []):
             archived = restore_archive_item(item, BlockedConfig)
@@ -1015,8 +944,8 @@ def load_state() -> None:
             active_name = str(data.get("active_name", ""))
 
         # an outage was going on when the state was saved
-        frozen = data.get("windows_frozen_since")
-        windows_frozen_since_s = None
+        frozen = data.get("credibility_windows_frozen_since")
+        credibility_windows_frozen_since_s = None
         if frozen is not None:
             now_s = stable_clock_s()
             try:
@@ -1025,15 +954,15 @@ def load_state() -> None:
                 frozen_s = now_s
             if not math.isfinite(frozen_s) or not 0 < frozen_s <= now_s:
                 frozen_s = now_s
-            windows_frozen_since_s = frozen_s
-        advance_all_check_windows(settings)
+            credibility_windows_frozen_since_s = frozen_s
+        advance_all_credibility_windows(settings)
     LOG.info(
         "loaded %d configs, %d blocked and %d deprived configs",
         len(configs),
         len(blocked_configs),
         len(deprived_configs),
     )
-    if legacy_routing_lists or state_changed:
+    if state_changed:
         flush_state(force=True)
 
 
@@ -1285,7 +1214,7 @@ last_refresh_end: float | None = None  # stable_clock_s() value
 def cancel_refresh_for_network() -> bool:
     """cancel an offline refresh and preserve outage state."""
     global network_outage_reported, refresh_network_canceled
-    global windows_frozen_since_s, crisis_paused_since_s
+    global credibility_windows_frozen_since_s, crisis_paused_since_s
     with STATE_LOCK:
         if (
             not refresh_running or refresh_finalized
@@ -1295,8 +1224,8 @@ def cancel_refresh_for_network() -> bool:
         network_outage_reported = True
         refresh_network_canceled = True
         now_s = stable_clock_s()
-        if windows_frozen_since_s is None:
-            windows_frozen_since_s = now_s
+        if credibility_windows_frozen_since_s is None:
+            credibility_windows_frozen_since_s = now_s
         if crisis_until_s is not None and crisis_paused_since_s is None:
             crisis_paused_since_s = now_s
         bump_rev()
@@ -1482,9 +1411,8 @@ def update_config_score(
 ) -> None:
     """record check results and the outcome of the latest speed test.
 
-    during an outage the window history and failure count are frozen, so
-    only checks of a refresh are recorded there. if that refresh is a
-    crisis too, they are restored afterwards.
+    during an outage, refresh checks are recorded temporarily. a crisis
+    restores the pre-refresh credibility state afterwards.
 
     pruning is not done here: refresh pruning happens when the refresh
     ends, recheck pruning when a recheck fails, and check pruning when the
@@ -1493,13 +1421,13 @@ def update_config_score(
     if check_result is not None:
         ok, check_time = check_result
         config.checked = True
-        if in_refresh or windows_frozen_since_s is None:
-            advance_config_window(config, cfg)
-            config.window_checked = True
+        if in_refresh or credibility_windows_frozen_since_s is None:
+            advance_config_credibility_window(config, cfg)
+            config.credibility_window_checked = True
             if ok:
                 config.consecutive_fails = 0
             else:
-                config.window_failed = True
+                config.credibility_window_failed = True
                 config.consecutive_fails += 1
 
         config.check_time = check_time if ok else 999.0
@@ -1539,42 +1467,47 @@ def check_task(config: Config, cfg: Settings) -> None:
         bump_rev()
 
 
-def config_window_state(config: Config) -> tuple:
-    """snapshot the window history and failure streak of a config."""
+def config_credibility_window_state(config: Config) -> tuple:
+    """snapshot a config's credibility-window state and failure streak."""
     return (
-        list(config.recent_checks),
-        config.window_started_at,
-        config.window_checked,
-        config.window_failed,
+        list(config.recent_credibility_windows),
+        config.credibility_window_started_at,
+        config.credibility_window_checked,
+        config.credibility_window_failed,
         config.consecutive_fails,
     )
 
 
-def restore_config_window_state(config: Config, state: tuple) -> None:
-    """restore one config to a snapshot from config_window_state().
+def restore_config_credibility_window_state(
+    config: Config, state: tuple
+) -> None:
+    """restore a config from config_credibility_window_state().
 
     check time, speed and the checked flag are left as they are.
     """
     (
-        config.recent_checks,
-        config.window_started_at,
-        config.window_checked,
-        config.window_failed,
+        config.recent_credibility_windows,
+        config.credibility_window_started_at,
+        config.credibility_window_checked,
+        config.credibility_window_failed,
         config.consecutive_fails,
     ) = state
 
 
-def restore_refresh_window_states_locked(
-    snapshot: list, previous_states: dict
+def restore_refresh_credibility_window_states_locked(
+    snapshot: list,
+    previous_states: dict,
+    reset_unsnapshotted: bool = False,
 ) -> None:
-    """roll back refresh-only window and failure updates (hold STATE_LOCK)."""
+    """roll back refresh-only credibility updates (hold STATE_LOCK)."""
     blocked = {item.key for item in blocked_configs}
     restored_keys: set = set()
+    previous_ids = set(previous_states)
     for item in snapshot:
         state = previous_states.get(id(item))
         if state is None:
             continue
-        restore_config_window_state(item, state)
+        restore_config_credibility_window_state(item, state)
         if (
             item not in configs
             and item.key not in blocked
@@ -1582,6 +1515,18 @@ def restore_refresh_window_states_locked(
         ):
             configs.append(item)
             restored_keys.add(item.key)
+
+    if reset_unsnapshotted:
+        # configs added during a canceled refresh had no pre-refresh history.
+        now_s = stable_clock_s()
+        for item in configs:
+            if id(item) in previous_ids:
+                continue
+            item.recent_credibility_windows.clear()
+            item.credibility_window_started_at = now_s
+            item.credibility_window_checked = False
+            item.credibility_window_failed = False
+            item.consecutive_fails = 0
     if restored_keys:
         # a config removed during this refresh may have been deprived before
         # the refresh was recognized as a connection-wide crisis.
@@ -1595,19 +1540,21 @@ def restore_refresh_window_states_locked(
 def restore_if_crisis(
     snapshot: list, previous_states: dict
 ) -> bool:
-    """restore the pre-refresh window state when a refresh is a crisis."""
-    global windows_frozen_since_s
+    """restore the pre-refresh credibility state after an all-failing check."""
+    global credibility_windows_frozen_since_s
     with STATE_LOCK:
         if any(item.check_time < 999.0 for item in snapshot):
             return False
         text = (
             f"crisis: all {len(snapshot)} samples failed; restoring their "
-            f"window histories and failure counts, which stay frozen until a "
-            f"refresh is not a crisis."
+            f"credibility-window histories and failure counts; they stay "
+            f"frozen until a refresh is not a crisis."
         )
-        if windows_frozen_since_s is None:
-            windows_frozen_since_s = stable_clock_s()
-        restore_refresh_window_states_locked(snapshot, previous_states)
+        if credibility_windows_frozen_since_s is None:
+            credibility_windows_frozen_since_s = stable_clock_s()
+        restore_refresh_credibility_window_states_locked(
+            snapshot, previous_states
+        )
     LOG.warning(text)
     push_alert("info", text)
     return True
@@ -1621,7 +1568,7 @@ def run_checks(
     """check configs in parallel (pool size = max_concurrent_checks).
 
     when selected is omitted, max_checks_per_refresh may limit the sample.
-    returns the sample, crisis status and pre-refresh window snapshots.
+    returns the sample, crisis status and pre-check credibility state.
     """
     global refresh_phase, refresh_done, refresh_total
     with STATE_LOCK:
@@ -1632,7 +1579,7 @@ def run_checks(
                      limit, len(snapshot))
             snapshot = random.sample(snapshot, limit)
         previous_states = {
-            id(item): config_window_state(item) for item in snapshot
+            id(item): config_credibility_window_state(item) for item in snapshot
         }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
@@ -1754,9 +1701,9 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
 
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
-    """prune, sort and pick the active config."""
+    """prune, sort and pick the active config after a successful refresh."""
     global refresh_network_canceled, refresh_finalized
-    global network_outage_reported, windows_frozen_since_s
+    global network_outage_reported, credibility_windows_frozen_since_s
     outage_alert = False
     with STATE_LOCK:
         if network_is_disconnected():
@@ -1764,18 +1711,20 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             if not network_outage_reported:
                 network_outage_reported = True
                 outage_alert = True
-            if windows_frozen_since_s is None:
-                windows_frozen_since_s = stable_clock_s()
+            if credibility_windows_frozen_since_s is None:
+                credibility_windows_frozen_since_s = stable_clock_s()
         crisis = crisis or refresh_network_canceled
-        if not crisis and thaw_windows_locked():
-            LOG.info("crisis is over, the window history resumes")
-        advance_all_check_windows(cfg)
-        prune_failed_configs(cfg)
+        if not crisis:
+            if thaw_credibility_windows_locked():
+                LOG.info(
+                    "crisis is over, the credibility-window history resumes"
+                )
+            advance_all_credibility_windows(cfg)
+            prune_failed_configs(cfg)
         configs.sort(
             key=lambda item: (-item.score(), item.check_time)
         )
         wanted = auto_select and not crisis
-        # only switch to a config whose latest check actually passed
         best = next(
             (c for c in configs if c.checked and c.check_time < 999.0),
             None,
@@ -1811,7 +1760,8 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         if orphan:
             deactivate_config()
     with STATE_LOCK:
-        prune_failed_configs(cfg)
+        if not crisis:
+            prune_failed_configs(cfg)
         configs.sort(
             key=lambda item: (-item.score(), item.check_time)
         )
@@ -1824,10 +1774,42 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         LOG.warning(
             "refresh finished: %d configs, %d working (crisis)",
             total,
-            working
+            working,
         )
     else:
         LOG.info("refresh finished: %d configs, %d working", total, working)
+
+
+def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
+    """check the crisis URLs directly at one refresh boundary."""
+    try:
+        passed = check_direct_urls(cfg.crisis_check_urls, cfg)
+    except Exception:
+        LOG.exception("direct crisis check failed %s", phase)
+        return False
+    if not passed:
+        LOG.warning("direct crisis check failed %s", phase)
+    return passed
+
+
+def cancel_refresh_for_crisis(
+    snapshot: list, previous_states: dict, phase: str
+) -> None:
+    """cancel a refresh and restore its pre-refresh credibility state."""
+    global credibility_windows_frozen_since_s
+    with STATE_LOCK:
+        if credibility_windows_frozen_since_s is None:
+            credibility_windows_frozen_since_s = stable_clock_s()
+        restore_refresh_credibility_window_states_locked(
+            snapshot, previous_states, reset_unsnapshotted=True
+        )
+    LOG.warning(
+        "crisis: direct crisis_check_urls failed %s; refresh canceled",
+        phase,
+    )
+    push_alert("warning", "direct crisis check failed; refresh canceled")
+    CANCEL_REFRESH.set()
+    kill_temporary_processes()
 
 
 def run_refresh(recheck_triggered: bool = False) -> None:
@@ -1837,23 +1819,26 @@ def run_refresh(recheck_triggered: bool = False) -> None:
 
 
 def run_refresh_locked(recheck_triggered: bool = False) -> None:
-    """run a refresh while preserving its completed or crisis state.
-
-    a network-down cancellation is a crisis, not a successful refresh.
-    """
+    """run a refresh with direct crisis checks at both boundaries."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
     global network_outage_reported, refresh_network_canceled
-    global refresh_finalized, windows_frozen_since_s
+    global refresh_finalized, credibility_windows_frozen_since_s
     CANCEL_REFRESH.clear()
     crisis_to_enter = False
+    crisis_probe_failed = False
     with STATE_LOCK:
         cfg = settings
         network_outage_reported = False
         refresh_network_canceled = False
         refresh_finalized = False
         refresh_running = True
-        refresh_phase = "reading sources"
+        refresh_phase = "checking direct connectivity"
         refresh_done = refresh_total = 0
+        pre_refresh_snapshot = list(configs)
+        pre_refresh_states = {
+            id(item): config_credibility_window_state(item)
+            for item in pre_refresh_snapshot
+        }
         bump_rev()
 
     watch_stop = threading.Event()
@@ -1862,9 +1847,15 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
     ).start()
     LOG.info("refresh started")
     snapshot: list = []
-    previous_states: dict = {}
+    crisis = False
     try:
-        if network_is_disconnected():
+        if not check_refresh_crisis_urls(cfg, "at refresh start"):
+            crisis_probe_failed = True
+            cancel_refresh_for_crisis(
+                pre_refresh_snapshot, pre_refresh_states, "at refresh start"
+            )
+
+        if not aborted() and network_is_disconnected():
             cancel_refresh_for_network()
 
         if not aborted():
@@ -1902,32 +1893,39 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
                             "no configs available; skipping checks and "
                             "speed tests"
                         )
-                        finish_refresh(cfg)
                 else:
-                    snapshot, crisis, previous_states = run_checks(cfg)
-                    if aborted():
-                        pass
-                    else:
+                    snapshot, crisis, _check_states = run_checks(cfg)
+                    if not aborted():
                         if not crisis:
                             run_speed_tests(cfg, snapshot)
                         if network_is_disconnected():
                             cancel_refresh_for_network()
-                        if aborted():
-                            pass
-                        else:
-                            finish_refresh(cfg, crisis=crisis)
-                            crisis_to_enter = crisis and recheck_triggered
+
+        if not check_refresh_crisis_urls(cfg, "at refresh end"):
+            if not crisis_probe_failed:
+                cancel_refresh_for_crisis(
+                    pre_refresh_snapshot,
+                    pre_refresh_states,
+                    "at refresh end",
+                )
+            crisis_probe_failed = True
+        elif not aborted():
+            finish_refresh(cfg, crisis=crisis)
+            crisis_to_enter = crisis and recheck_triggered
 
         with STATE_LOCK:
             network_canceled = refresh_network_canceled
         if network_canceled:
             with STATE_LOCK:
-                if windows_frozen_since_s is None:
-                    windows_frozen_since_s = stable_clock_s()
-                if snapshot and previous_states:
-                    restore_refresh_window_states_locked(
-                        snapshot, previous_states
-                    )
+                if credibility_windows_frozen_since_s is None:
+                    credibility_windows_frozen_since_s = stable_clock_s()
+                restore_refresh_credibility_window_states_locked(
+                    pre_refresh_snapshot,
+                    pre_refresh_states,
+                    reset_unsnapshotted=True,
+                )
+            crisis_to_enter = True
+        if crisis_probe_failed:
             crisis_to_enter = True
     finally:
         watch_stop.set()
@@ -1941,7 +1939,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             CANCEL_REFRESH.clear()
         flush_state()
 
-    if network_canceled:
+    if network_canceled or crisis_probe_failed:
         crisis_to_enter = True
     if crisis_to_enter:
         enter_crisis(cfg)
@@ -2047,6 +2045,8 @@ def recheck_active() -> None:
     expire_crisis_if_needed()
     with STATE_LOCK:
         cfg = settings
+        if refresh_running and CANCEL_REFRESH.is_set():
+            return
         in_crisis = crisis_until_s is not None
         if not in_crisis:
             link, key, name = active_link, active_key, active_name
@@ -2320,7 +2320,7 @@ def status_payload() -> dict:
     xray_running = main_xray_running()
     with STATE_LOCK:
         cfg = settings
-        if advance_all_check_windows(cfg):
+        if advance_all_credibility_windows(cfg):
             bump_rev()
         now_ts = time.time()
 
@@ -2358,7 +2358,7 @@ def api_status(_query: dict) -> dict:
 
 def api_configs(_query: dict) -> dict:
     with STATE_LOCK:
-        if advance_all_check_windows(settings):
+        if advance_all_credibility_windows(settings):
             bump_rev()
         rows = [
             {
@@ -2368,7 +2368,7 @@ def api_configs(_query: dict) -> dict:
                 "score": round(item.score(), 4),
                 "bonus": (
                     round(item.bonus(), 4)
-                    if settings.n_recorded_windows > 0 else None
+                    if settings.n_credibility_windows > 0 else None
                 ),
                 "check_time": round(item.check_time, 3),
                 "speed": round(item.speed, 1),
@@ -2419,8 +2419,10 @@ def api_config_details(body: dict) -> dict:
             "speed": config.speed,
             "speed_test_passed": config.speed_test_passed,
             "speed_test_attempted": config.speed_test_attempted,
-            "recent_checks": list(config.recent_checks),
-            "n_recorded_windows": settings.n_recorded_windows,
+            "recent_credibility_windows": list(
+                config.recent_credibility_windows
+            ),
+            "n_credibility_windows": settings.n_credibility_windows,
             "score": config.score(),
         }
 
@@ -2442,9 +2444,9 @@ def api_config_details(body: dict) -> dict:
         speed_text = "failed"
     else:
         speed_text = format_speed(snapshot["speed"])
-    total = snapshot["n_recorded_windows"]
+    total = snapshot["n_credibility_windows"]
     if total > 0:
-        passed = sum(snapshot["recent_checks"][-total:])
+        passed = sum(snapshot["recent_credibility_windows"][-total:])
         credibility = f"{round(passed / total * 100)}% ({passed}/{total})"
     else:
         credibility = "N/A"
@@ -2806,13 +2808,15 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
     global settings, panel_server
     with STATE_LOCK:
         old = settings
-        advance_all_check_windows(old)
+        advance_all_credibility_windows(old)
         settings = new
         for config in configs:
-            if new.n_recorded_windows:
-                del config.recent_checks[:-new.n_recorded_windows]
+            if new.n_credibility_windows:
+                del config.recent_credibility_windows[
+                    :-new.n_credibility_windows
+                ]
             else:
-                config.recent_checks.clear()
+                config.recent_credibility_windows.clear()
         bump_rev()
     notes: list = []
 

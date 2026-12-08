@@ -116,6 +116,11 @@
       font: inherit; flex: 1; min-width: 0; padding: 8px 10px;
       background: var(--card); color: var(--ink);
       border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow);
+    }
+    input[type=text]:active, input[type=password]:active {
+      transform: translate(3px, 3px);
+      box-shadow: 0 0 0 var(--shadow-ink);
     }
     input:focus, textarea:focus { outline: none; }
     input[type=text]:focus, input[type=password]:focus,
@@ -246,7 +251,11 @@
     .pg-btn.pg-mid { min-width: 50px; }
     .pg-btn:hover { background: var(--tint); }
     .pg-btn:active { background: var(--pop); color: var(--on-pop); }
-    .pg-btn.dim { opacity: 0.35; cursor: default; }
+    .pg-btn.dim { cursor: default; }
+    .pg-content {
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .pg-btn.dim .pg-content { opacity: 0.35; }
     .pg-btn.dim:hover, .pg-btn.dim:active {
       background: none; color: var(--ink); }
     .pg-btn:focus-visible { outline: 3px solid var(--pop2);
@@ -545,6 +554,7 @@ const SCOPES = {
     main: {
         name: "main", api_scope: "configs", state: S, items: () => S.configs,
         rows: () => visible_configs(), render: () => render_table(),
+        container: () => $("#view"),
         check_api: "check", remove_api: "remove", remove_note: "",
         reload: () => {}
     },
@@ -552,6 +562,7 @@ const SCOPES = {
         name: "local", api_scope: "local", state: S.local,
         items: () => S.local.rows,
         rows: () => visible_local(), render: () => render_local(),
+        container: () => $("#local-box"),
         check_api: "local/check", remove_api: "local/remove",
         remove_note: " from local-configs.txt", reload: () => load_local()
     },
@@ -560,6 +571,7 @@ const SCOPES = {
         items: () => S.blocked.rows,
         rows: () => visible_archive(SCOPES.blocked),
         render: () => render_blocked(),
+        container: () => $("#blocked-box"),
         remove_api: "unblock", reload: () => load_archives()
     },
     deprived: {
@@ -567,6 +579,7 @@ const SCOPES = {
         items: () => S.deprived.rows,
         rows: () => visible_archive(SCOPES.deprived),
         render: () => render_deprived(),
+        container: () => $("#deprived-box"),
         remove_api: "undeprive", reload: () => load_archives()
     }
 };
@@ -1557,21 +1570,28 @@ function page_count(n_rows) {
     return Math.max(1, Math.ceil(n_rows / N_ENTRIES_PER_PAGE));
 }
 
-// one wide button split into "<", the current page and ">". the arrows
-// are dimmed on the first and the last page
+// one wide button split into two SVG arrows and the current page
 function paginator_html(scope, page, n_pages, position) {
     const attrs = 'data-scope="' + scope.name + '"';
-    const part = (action, label, tip, cls) =>
+    const prev_arrow =
+        '<svg class="ic pg-arrow" viewBox="0 0 24 24" ' +
+        'aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/>' +
+        '</svg>';
+    const next_arrow =
+        '<svg class="ic pg-arrow" viewBox="0 0 24 24" ' +
+        'aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/>' +
+        '</svg>';
+    const part = (action, content, tip, cls) =>
         '<button class="pg-btn ' + cls + '" data-action="' + action +
         '" ' + attrs + ' data-tip="' + tip + '" aria-label="' + tip +
         '"' + (cls === "dim" ? ' aria-disabled="true"' : "") + ">" +
-        label + "</button>";
+        '<span class="pg-content">' + content + "</span></button>";
     return '<div class="paginator-wrap ' + position +
         '"><div class="paginator">' +
-        part("page-prev", "&lt;", "previous page",
+        part("page-prev", prev_arrow, "previous page",
             page <= 1 ? "dim" : "") +
         part("page-goto", page, "go to page", "pg-mid") +
-        part("page-next", "&gt;", "next page",
+        part("page-next", next_arrow, "next page",
             page >= n_pages ? "dim" : "") +
         "</div></div>";
 }
@@ -1592,7 +1612,7 @@ function paged_html(scope, rows, build_table) {
     return html;
 }
 
-// shows another page of a table and scrolls back to the top of the page
+// shows another page and scrolls to just above its table
 function go_to_page(scope, page) {
     const n_pages = page_count(scope.rows().length);
     const target = Math.min(Math.max(1, page), n_pages);
@@ -1601,7 +1621,17 @@ function go_to_page(scope, page) {
     }
     scope.state.page = target;
     scope.render();
-    window.scrollTo(0, 0);
+    const container = scope.container();
+    const table = container && container.querySelector(".table-wrap");
+    if (table) {
+        const bar = $("#bar");
+        const bar_height = bar ? bar.getBoundingClientRect().height : 0;
+        const margin = bar_height + 16;
+        const top = (
+            table.getBoundingClientRect().top + window.scrollY - margin
+        );
+        window.scrollTo({top: Math.max(0, top), behavior: "smooth"});
+    }
 }
 
 function row_html(config) {

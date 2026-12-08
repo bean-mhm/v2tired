@@ -49,12 +49,13 @@ DEFAULT_SOCKS_PASSWORD: str = ""
 DEFAULT_BLOCKED_DOMAINS: list = []
 DEFAULT_BLOCKED_IPS: list = []
 DEFAULT_REFRESH_INTERVAL_MIN: float = 60.0
+DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN: float = 30.0
 DEFAULT_RECHECK_INTERVAL_MIN: int = 1
 DEFAULT_CRISIS_TIMEOUT_MIN: int = 30
 DEFAULT_CRISIS_CHECK_URL: str = "https://www.google.com/generate_204"
 DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
 DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
-DEFAULT_N_RECORDED_WINDOWS: int = 24
+DEFAULT_N_CREDIBILITY_WINDOWS: int = 24
 DEFAULT_MAX_CONSECUTIVE_FAILS: int = 3
 DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 720.0
 DEFAULT_DEPRIVE_TIMEOUT_TOLERANCE: float = 120.0
@@ -102,7 +103,9 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f"status_code = {DEFAULT_CRISIS_CHECK_STATUS_CODE} }},",
         "]",
         f"max_checks_per_refresh = {DEFAULT_MAX_CHECKS_PER_REFRESH}",
-        f"n_recorded_windows = {DEFAULT_N_RECORDED_WINDOWS}",
+        "credibility_window_duration_min = "
+        f"{DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN}",
+        f"n_credibility_windows = {DEFAULT_N_CREDIBILITY_WINDOWS}",
         f"max_consecutive_fails = {DEFAULT_MAX_CONSECUTIVE_FAILS}",
         f"deprive_timeout_min = {DEFAULT_DEPRIVE_TIMEOUT_MIN}  "
         "# 0 disables deprivation",
@@ -220,7 +223,8 @@ class Settings:
     crisis_timeout_min: float
     crisis_check_urls: list
     max_checks_per_refresh: int
-    n_recorded_windows: int
+    credibility_window_duration_min: float
+    n_credibility_windows: int
     max_consecutive_fails: int
     deprive_timeout_min: float
     deprive_timeout_tolerance: float
@@ -244,11 +248,12 @@ KNOWN_KEYS: dict = {
     },
     "configs": {
         "refresh_interval_min",
+        "credibility_window_duration_min",
         "recheck_interval_min",
         "crisis_timeout_min",
         "crisis_check_urls",
         "max_checks_per_refresh",
-        "n_recorded_windows",
+        "n_credibility_windows",
         "max_consecutive_fails",
         "deprive_timeout_min",
         "deprive_timeout_tolerance",
@@ -298,7 +303,10 @@ OPTIONAL_KEYS: dict = {
             },
         ],
         "max_checks_per_refresh": DEFAULT_MAX_CHECKS_PER_REFRESH,
-        "n_recorded_windows": DEFAULT_N_RECORDED_WINDOWS,
+        "credibility_window_duration_min": (
+            DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN
+        ),
+        "n_credibility_windows": DEFAULT_N_CREDIBILITY_WINDOWS,
         "max_consecutive_fails": DEFAULT_MAX_CONSECUTIVE_FAILS,
         "deprive_timeout_min": DEFAULT_DEPRIVE_TIMEOUT_MIN,
         "deprive_timeout_tolerance": DEFAULT_DEPRIVE_TIMEOUT_TOLERANCE,
@@ -314,33 +322,6 @@ OPTIONAL_KEYS: dict = {
         "fragment_interval": "10-20",
         "tcp_fast_open": False,
     },
-}
-OLD_KEYS: set = {"check_timeout_sec", "check_max_redirects"}
-
-# keys renamed or removed since the last release, with advice for the user
-OUTDATED_KEY_ADVICE: dict = {
-    "n_recorded_checks": (
-        "renamed to 'n_recorded_windows' (number of refresh windows)"
-    ),
-    "refresh_interval_sec": (
-        "renamed to 'refresh_interval_min' and now counts minutes"
-    ),
-    "recheck_active_config_interval_min": (
-        "renamed to 'recheck_interval_min'"
-    ),
-    "recheck_active_config_interval_sec": (
-        "renamed to 'recheck_interval_min' and now counts "
-        "minutes"
-    ),
-    "score_decay_rate": "removed (score decay no longer exists), delete it",
-    "log_level": "moved to the command line, use -l/--log-level",
-    "top_configs_to_speed_test": (
-        "renamed to 'top_configs_to_speed_test_after_refresh'"
-    ),
-    "check_url": "renamed to 'check_urls' and is now a list of tables",
-    "speed_test_url": (
-        "renamed to 'speed_test_urls' and is now a list of tables"
-    ),
 }
 _MISSING: object = object()
 
@@ -669,16 +650,6 @@ def parse_settings_text(
         if not isinstance(section_data, dict):
             raise SettingsError(f"missing section [{section}]")
         for key in section_data:
-            if key in OUTDATED_KEY_ADVICE:
-                raise SettingsError(
-                    f"[{section}] '{key}' is outdated: "
-                    + OUTDATED_KEY_ADVICE[key]
-                )
-            if key in OLD_KEYS:
-                raise SettingsError(
-                    f"[{section}] '{key}' is from an older version, see the "
-                    "new default settings (delete settings.toml to regenerate)"
-                )
             if key not in keys:
                 raise SettingsError(f"[{section}] has unknown key '{key}'")
     for section in data:
@@ -734,9 +705,14 @@ def parse_settings_text(
         )
 
     # numeric settings of [configs]
-    interval = read_value(configs, "configs", "refresh_interval_min", "float")
-    recorded_windows = read_value(
-        configs, "configs", "n_recorded_windows", "int"
+    interval = read_value(
+        configs, "configs", "refresh_interval_min", "float"
+    )
+    credibility_window_duration = read_value(
+        configs, "configs", "credibility_window_duration_min", "float"
+    )
+    credibility_windows = read_value(
+        configs, "configs", "n_credibility_windows", "int"
     )
     max_consecutive_fails = read_value(
         configs, "configs", "max_consecutive_fails", "int"
@@ -778,9 +754,17 @@ def parse_settings_text(
         )
     if interval <= 0:
         raise SettingsError("[configs] 'refresh_interval_min' must be positive")
-    if recorded_windows < 0:
+    if (
+        not math.isfinite(credibility_window_duration)
+        or credibility_window_duration <= 0
+    ):
         raise SettingsError(
-            "[configs] 'n_recorded_windows' must be >= 0"
+            "[configs] 'credibility_window_duration_min' "
+            "must be finite and positive"
+        )
+    if credibility_windows < 0:
+        raise SettingsError(
+            "[configs] 'n_credibility_windows' must be >= 0"
         )
     if max_consecutive_fails < 0:
         raise SettingsError(
@@ -859,11 +843,12 @@ def parse_settings_text(
         blocked_ips=blocked_ips,
         blocked_geosites=blocked_geosites,
         refresh_interval_min=interval,
+        credibility_window_duration_min=credibility_window_duration,
         recheck_interval_min=recheck,
         crisis_timeout_min=crisis_timeout,
         crisis_check_urls=crisis_check_urls,
         max_checks_per_refresh=max_checks,
-        n_recorded_windows=recorded_windows,
+        n_credibility_windows=credibility_windows,
         max_consecutive_fails=max_consecutive_fails,
         deprive_timeout_min=deprive_timeout,
         deprive_timeout_tolerance=deprive_tolerance,

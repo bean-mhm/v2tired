@@ -102,7 +102,7 @@ then turn it back on to use YouTube.
 | File | Description |
 |-|-|
 | `var/settings.toml` | Your settings (described below). `--settings FILE` can put this file at a different path. |
-| `var/state.toml` | V2Ray configs, scores, window history, blocked configs, deprived configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
+| `var/state.toml` | V2Ray configs, scores, credibility-window history, blocked configs, deprived configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
 | `var/local-configs.txt` | Your own list of share links, one per line. It is read on every refresh and is always kept under `var/`. |
 | `var/log.txt` | The default log file. `--log-file FILE` can put it at a different path, and `--log-file none` disables file logging. |
 | `var/geosite-ir.txt`| Optional list of Iranian IP and domain patterns used by the default config's direct routing list. |
@@ -118,24 +118,34 @@ A refresh runs at startup, when you ask for one in the panel, when no working
 config is active, and every `refresh_interval_min` minutes (the timer restarts
 when a refresh finishes). It has these phases:
 
-1. **Read sources.** `local-configs.txt` is always read first, then each entry of
+1. **Direct crisis check.** Every refresh first checks all entries in
+   `crisis_check_urls` directly, without Xray or the SOCKS proxy. If any
+   entry fails, the refresh is canceled before sources or configs are
+   changed, and a crisis starts.
+2. **Read sources.** `local-configs.txt` is always read first, then each entry of
    `sources` in order. Files are read directly. URLs are fetched directly
    first and, if that fails, through the currently active config. A source can
    be plain text or a base64 subscription. Lines and share links that cannot be
    parsed are ignored, the valid ones are kept. New links are added unless they
    are duplicates, blocked, deprived, or rejected by the add filters (see
    [Filtering new configs](#filtering-new-configs)).
-2. **Check.** Every config (or a random sample of `max_checks_per_refresh`) is
+3. **Check.** Every config (or a random sample of `max_checks_per_refresh`) is
    checked in parallel (at most `max_concurrent_checks` at a time). A check
    starts a throwaway Xray process that only uses that one config, then
    downloads every entry in `check_urls` through it. The check passes only when
    every response matches its rules (see below). The recorded check time is the
    average response time across those URLs.
-3. **Speed test.** The best `top_configs_to_speed_test_after_refresh` configs
+4. **Speed test.** The best `top_configs_to_speed_test_after_refresh` configs
    that passed in this refresh download every entry in `speed_test_urls`. Their
    speed is the average of the individual download speeds. The default is 0,
    which disables automatic speed tests to save traffic.
-4. **Finish.** When `max_consecutive_fails` is greater than 0, configs that
+5. **Final direct crisis check.** At the end of every refresh attempt, all
+   entries in `crisis_check_urls` are checked directly again, even if the
+   start check canceled the rest of the work. If this check fails, the
+   refresh is canceled and its pre-refresh credibility-window histories and
+   consecutive-failure counts are restored. The canceled refresh does not
+   prune configs or select a different active config.
+6. **Finish.** When `max_consecutive_fails` is greater than 0, configs that
    reach that many consecutive failed checks are removed, except the active
    and pinned configs. When `deprive_timeout_min` is greater than 0, each
    removed config is kept in the deprived list and skipped by future source
@@ -143,29 +153,30 @@ when a refresh finishes). It has these phases:
    and when "auto select" is on, the proxy switches to the best config whose
    latest check passed.
 
-A refresh is a **crisis** when every sampled config fails its checks. v2tired
-assumes the problem is the connection rather than all configs: it restores
-their previous window histories and consecutive-failure counts, so a
-connection-wide outage does not trigger config removal or fill the histories
-with failures. Their check times are kept as failed, while speed-test results
-are left unchanged because a failed connectivity check is not a speed test.
-A crisis never switches the active config. The window histories
-and failure counts then stay frozen until a refresh is not a crisis (see
-[Consecutive-failure removal](#consecutive-failure-removal)).
+A refresh is also a **crisis** when every sampled config fails its checks.
+That suggests a connection-wide problem rather than every config failing at
+once, so v2tired restores the pre-refresh credibility-window histories and
+consecutive-failure counts. Failed check times are kept, but speed-test
+results are left unchanged. A crisis never switches the active config.
+The credibility-window histories and failure counts stay frozen until a
+refresh passes its direct crisis checks and is not otherwise a crisis.
 
 v2tired also checks whether at least one non-loopback network interface is
 operational, without requiring extra permissions. Linux uses `/sys/class/net`;
 Android uses the unprivileged `SIOCGIFFLAGS` interface ioctl; Windows uses
 `GetAdaptersAddresses` from the IP Helper API.
 
-When every non-loopback interface is down (for example, airplane mode is on),
-the refresh is canceled immediately and treated as a crisis, logged as a
-warning and shown as a panel toast. It starts or preserves the outage freeze and
-enters crisis mode.
+When either direct crisis check fails, the refresh is canceled, a warning is
+logged and a panel toast is shown. The pre-refresh credibility-window
+histories and consecutive-failure counts are restored, an outage freeze is
+started or preserved, and crisis mode begins. This guard also catches a
+connection-wide failure when the operating system still reports an active
+network interface.
 
-Window histories and consecutive-failure counts changed by the canceled refresh
-are restored to their pre-refresh values. Crisis mode's timeout is paused while
-all non-loopback interfaces remain down.
+Separately, when every non-loopback interface is down (for example, airplane
+mode is on), the network watcher cancels the refresh immediately and enters
+crisis mode. Crisis mode's timeout is paused while all non-loopback
+interfaces remain down.
 
 ### Recheck of the active config
 
@@ -282,10 +293,11 @@ ignored.
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
 | `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
-| `crisis_check_urls` | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables, checked directly during crisis mode. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `crisis_check_urls` | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. Every refresh checks these URLs directly at its beginning and end; crisis-mode rechecks use them too. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
 | `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
-| `n_recorded_windows` | How many of the latest `refresh_interval_min`-minute windows are remembered. A window is successful when it has at least one check and none of its checks failed. A window with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Consecutive-failure removal](#consecutive-failure-removal)). Default: `24`. |
-| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `3`. |
+| `credibility_window_duration_min` | Duration of each credibility window, independent of `refresh_interval_min`. Must be finite and positive. Default: `30`. |
+| `n_credibility_windows` | How many of the latest credibility windows are remembered. A credibility window is successful when it has at least one check and none of its checks failed. One with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Outage freeze during consecutive crises](#outage-freeze-during-consecutive-crises)). Default: `24`. |
+| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not credibility windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `3`. |
 | `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for about this many minutes (see `deprive_timeout_tolerance`). Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `720`. |
 | `deprive_timeout_tolerance` | Minutes of randomness in the deprivation timeout. When a config gets deprived, its timeout is picked at random, separately for each config, between `deprive_timeout_min - deprive_timeout_tolerance` and `deprive_timeout_min + deprive_timeout_tolerance` minutes (never below 0). It has no effect when `deprive_timeout_min` is `0`. Must be finite and `0` or greater. `0` gives every config exactly `deprive_timeout_min`. Default: `120`. |
 | `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
@@ -405,16 +417,19 @@ tcp_fast_open = true
 ## Scoring
 
 The score is recalculated from the latest check, the latest speed test, and the
-recorded window history.
+recorded credibility-window history.
 
-Each config stores the outcomes of up to `n_recorded_windows` completed
-`refresh_interval_min`-minute windows, the average response time of its latest
-check URLs, and the result of its latest speed-test URLs. A window is successful
-(`1`) when it had at least one check and none failed, and a failure (`0`) when
-it had one or more failed checks or no checks at all.
+Each config stores the outcomes of up to `n_credibility_windows` completed
+credibility windows. Each one lasts `credibility_window_duration_min`
+minutes, independently of the refresh schedule. The config also stores the
+average response time of its latest check URLs and the result of its latest
+speed-test URLs. A credibility window is successful (`1`) when it had at
+least one check and none failed, and a failure (`0`) when it had one or
+more failed checks or no checks at all.
 
 A newly added config starts with an empty history. It grows by one entry per
-completed window, even when no checks ran (those windows count as failed).
+completed credibility window, even when no checks ran (those credibility
+windows count as failed).
 
 Checks can come from refreshes, rechecks of the active config, and the check
 actions in the panel.
@@ -428,19 +443,19 @@ check_score = 1 / (avg_check_time + 1)
 speed_score = speed_mib / (speed_mib + 2)
               or 0 if the latest speed test failed or has never run
 
-bonus       = passed / n_recorded_windows
-              or 0 when n_recorded_windows is 0
+bonus       = passed / n_credibility_windows
+              or 0 when n_credibility_windows is 0
 
 score       = check_score + speed_score + bonus
 ```
 
-`passed` is the number of successful windows among the latest
-`n_recorded_windows` recorded windows. The bonus always divides by
-`n_recorded_windows` (constant), not the number of windows that have actually
-been completed, so a new config takes some time to reach full bonus.
+`passed` is the number of successful credibility windows among the latest
+`n_credibility_windows` recorded credibility windows. The bonus always
+divides by `n_credibility_windows` (a constant), not by the number already
+completed, so a new config takes time to reach its full bonus.
 
-When `n_recorded_windows = 0`, v2tired does not calculate or add a bonus and
-keeps no window history.
+When `n_credibility_windows = 0`, v2tired does not calculate or add a bonus and
+keeps no credibility-window history.
 
 The check component rewards a quick response and is less than 1. For example, a
 successful check in 0.5 seconds contributes `1 / 1.5 = 0.6667`. A missing check
@@ -453,14 +468,14 @@ change the stored speed-test result; when no speed test has ever run, the speed
 component is 0. The component is based on the latest speed-test attempt, not on
 an earlier successful test.
 
-The bonus is between 0 and 1. With the default history of 24 windows, each
-successful window contributes `1 / 24` to the bonus until it leaves the
-recorded history.
+The bonus is between 0 and 1. With the default history of 24 credibility
+windows, each successful credibility window contributes `1 / 24` to the
+bonus until it leaves the recorded history.
 
 ### Worked example
 
-A new config passes its first check in 0.5 seconds, and its first window
-completes successfully:
+A new config passes its first check in 0.5 seconds, and its first
+credibility window completes successfully:
 
 - Check component: `1 / 1.5 = 0.6667`.
 - Bonus: `1 / 24 = 0.0417`.
@@ -471,8 +486,8 @@ Its speed test measures 4 MiB/s:
 - Speed component: `4 / 6 = 0.6667`.
 - Score: `1.3750`.
 
-Its second window also completes successfully (a check ran in it and
-passed), and its latest check takes 0.4 seconds:
+Its second credibility window also completes successfully (a check ran in
+it and passed), and its latest check takes 0.4 seconds:
 
 - Check component: `1 / 1.4 = 0.7143`.
 - Bonus: `2 / 24 = 0.0833`.
@@ -498,27 +513,28 @@ you can undeprive one config or all of them in Settings. Setting
 `deprive_timeout_min = 0` disables this temporary source exclusion. Set
 `max_consecutive_fails = 0` to disable automatic removal altogether.
 
-A refresh that fails every sampled check, or is canceled because the network
-is down, is a **crisis**. v2tired restores the window histories and
-consecutive-failure counts of the sampled configs because it assumes the
-connection may be down. Those failed checks therefore neither count towards
-removal nor enter the window history, and the refresh does not switch the
-active config. The check times (all "failed") from the crisis are kept.
-Speed-test results remain the last actual speed-test results; a failed
-connectivity check does not mark an unattempted speed test as failed.
+A refresh canceled by a failed direct crisis check, one that fails every
+sampled config check, or one canceled because the network is down is a
+**crisis**. v2tired restores the pre-refresh credibility-window histories
+and consecutive-failure counts. Those failed checks therefore do not count
+towards removal or enter the credibility-window history, and the refresh
+does not switch the active config. Failed check times are kept. Speed-test
+results remain the last actual speed-test results; a failed connectivity
+check does not mark an unattempted speed test as failed.
 
 ### Outage freeze during consecutive crises
 
 The first crisis (potentially among many in a row) starts an **outage freeze**.
-While it lasts, the window history and the consecutive-failure counts of every
-config stay as they were: no window closes (empty or not), and rechecks and
-panel checks do not change them. The window clock is paused too.
+While it lasts, every config's credibility-window history and
+consecutive-failure count stay as they were: no credibility window closes
+(empty or not), and rechecks and panel checks do not change them. The
+credibility-window clock is paused too.
 
 The freeze lasts through any number of consecutive crises, so a long outage
 cannot fill the histories with failures. It ends when a refresh is not a crisis.
 That refresh's own checks are recorded normally, then the clock resumes where it
-stopped, so the time spent frozen does not close any window. The freeze is saved
-in `state.toml`, so it also survives a restart.
+stopped, so the time spent frozen does not close a credibility window. The
+freeze is saved in `state.toml`, so it also survives a restart.
 
 ### How scores are used
 
@@ -541,7 +557,7 @@ Log in with the panel password, then:
 
 - The home page lists configs with name, score, check time, speed and
   credibility. Credibility is the score bonus as a percentage (a bonus of
-  0.79 shows as `79%`), and `N/A` when `n_recorded_windows` is `0`. Search
+  0.79 shows as `79%`), and `N/A` when `n_credibility_windows` is `0`. Search
   by name or share link (see [Search](#search)). The table is split into
   pages. Each row can be activated, pinned to the top, removed, blocked (removed
   and never added again), copied, checked or checked with a speed test, or have
@@ -572,7 +588,7 @@ Log in with the panel password, then:
   button. Deprived configs show a live remaining-time countdown and can be
   undeprived individually or all at once.
   The log-level selector takes effect immediately for Python and Xray; the
-  command-line setting is used again on the next restart. The logs window is
+  command-line setting is used again on the next restart. The log dialog is
   opened from the home page three-dots menu. Clicking its dimmed background
   closes it.
 
