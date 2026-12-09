@@ -654,24 +654,29 @@ class ProxyConnection(http.client.HTTPConnection):
         proxy: tuple | None,
         auth: tuple | None,
         verify: bool,
-        deadline: float,
+        connect_timeout_s: float,
+        download_deadline: float | None,
     ) -> None:
         super().__init__(host, port)
         self.use_tls: bool = use_tls
         self.proxy: tuple | None = proxy
         self.auth: tuple | None = auth
         self.verify: bool = verify
-        self.deadline: float = deadline
+        self.connect_timeout_s: float = connect_timeout_s
+        self.download_deadline: float | None = download_deadline
         if use_tls:
             self.default_port = 443  # keeps ':443' out of the host header
 
     def connect(self) -> None:
-        remaining = self.deadline - time.monotonic()
+        deadline = time.monotonic() + self.connect_timeout_s
+        if self.download_deadline is not None:
+            deadline = min(deadline, self.download_deadline)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise FetchError("timed out")
         if self.proxy:
             sock = SOCKS5_connect(
-                self.proxy, self.host, self.port, self.deadline, self.auth
+                self.proxy, self.host, self.port, deadline, self.auth
             )
         else:
             sock = socket.create_connection(
@@ -679,7 +684,7 @@ class ProxyConnection(http.client.HTTPConnection):
             )
         if self.use_tls:
             try:
-                sock.settimeout(max(0.05, self.deadline - time.monotonic()))
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
                 sock = get_tls_context(self.verify).wrap_socket(
                     sock, server_hostname=self.host
                 )
@@ -698,10 +703,13 @@ def fetch(
     verify_tls: bool,
     max_bytes: int,
     user_agent: str,
+    connect_timeout_s: float | None = None,
 ) -> FetchResult:
-    """download a URL (following redirects) within an overall timeout."""
+    """download a URL with separate connection and download timeouts."""
     started = time.monotonic()
-    deadline = started + timeout_s
+    if connect_timeout_s is None:
+        connect_timeout_s = timeout_s
+    download_deadline: float | None = None
     current = url
     for _hop in range(max_redirects + 1):
         parts = urllib.parse.urlsplit(current)
@@ -717,7 +725,8 @@ def fetch(
             "?" + parts.query if parts.query else ""
         )
         connection = ProxyConnection(
-            parts.hostname, port, use_tls, proxy, auth, verify_tls, deadline
+            parts.hostname, port, use_tls, proxy, auth, verify_tls,
+            connect_timeout_s, download_deadline
         )
         try:
             connection.request(
@@ -732,7 +741,12 @@ def fetch(
             )
             # keep our own handle: HTTP.client drops conn.sock on close
             sock = connection.sock
-            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            if download_deadline is None:
+                download_deadline = time.monotonic() + timeout_s
+            remaining = download_deadline - time.monotonic()
+            if remaining <= 0:
+                raise FetchError("timed out")
+            sock.settimeout(remaining)
             response = connection.getresponse()
 
             # follow redirects ourselves so they can be counted
@@ -745,7 +759,7 @@ def fetch(
             chunks: list = []
             total = 0
             while not response.isclosed():
-                remaining = deadline - time.monotonic()
+                remaining = download_deadline - time.monotonic()
                 if remaining <= 0:
                     raise FetchError("timed out")
                 try:

@@ -533,7 +533,8 @@ function table_state() {
     return {
         rows: [], query: "", regex: false, regex_hit: null,
         regex_seq: 0, regex_timer: null, page: 1,
-        selected: new Set(), selecting: false
+        selected: new Set(), selecting: false,
+        last_selected_key: null, last_selected_page: null
     };
 }
 
@@ -547,6 +548,8 @@ function reset_table_state(state) {
     state.page = 1;
     state.selected = new Set();
     state.selecting = false;
+    state.last_selected_key = null;
+    state.last_selected_page = null;
 }
 
 const S = {
@@ -561,7 +564,8 @@ const S = {
     blocked: table_state(), deprived: table_state(),
     deprived_loading: false,
     local: table_state(),
-    table_html: null, selected: new Set(), selecting: false
+    table_html: null, selected: new Set(), selecting: false,
+    last_selected_key: null, last_selected_page: null
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -612,6 +616,12 @@ function open_card(element) {
     if (card) {
         card.open = true;
     }
+}
+
+function count_noun(count, singular, plural) {
+    const noun = Number(count) === 1 ? singular :
+        (plural || singular + "s");
+    return count + " " + noun;
 }
 
 function esc(text) {
@@ -900,6 +910,14 @@ function sync_server_clock(server_time, started, finished) {
     S.offset_s = S.server_clock_s - Date.now() / 1000;
 }
 
+function refresh_progress_text(status) {
+    let text = status.done + "/" + status.total;
+    if (status.phase === "checking" && status.check_total) {
+        text += " (" + status.check_total + ")";
+    }
+    return text;
+}
+
 function refresh_label() {
     const status = S.status;
     if (!status) {
@@ -907,7 +925,7 @@ function refresh_label() {
     }
     if (status.refreshing) {
         const progress = status.total ?
-            " " + status.done + "/" + status.total : "";
+            " " + refresh_progress_text(status) : "";
         return "refreshing: " + status.phase + progress;
     }
     if (!status.last_refresh_ts) {
@@ -1125,6 +1143,11 @@ function input_box(title, label, initial, ok_label, on_ok) {
         '<div class="row"><button class="btn" id="input-ok">' +
         esc(ok_label) + '</button><button class="btn" ' +
         'data-action="close-overlay">cancel</button></div></div></div>');
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            close_overlay();
+        }
+    });
     const input = overlay.querySelector("#input-value");
     const submit = () => {
         const value = input.value.trim();
@@ -1148,7 +1171,7 @@ function input_box(title, label, initial, ok_label, on_ok) {
 function show_refresh_dialog() {
     const status = S.status;
     const progress = status.total ?
-        " (" + status.done + "/" + status.total + ")" : "";
+        " (" + refresh_progress_text(status) + ")" : "";
     const overlay = open_overlay(
         '<div class="sheet" style="max-width:460px">' +
         '<div class="sheet-head"><h2>refresh is running</h2></div>' +
@@ -1538,6 +1561,7 @@ function selected_keys(scope) {
 
 // selects or unselects keys, and leaves the selection mode when none is left
 function set_selected(state, keys, on) {
+    const had_selection = state.selected.size > 0;
     keys.forEach((key) => {
         if (on) {
             state.selected.add(key);
@@ -1545,8 +1569,10 @@ function set_selected(state, keys, on) {
             state.selected.delete(key);
         }
     });
-    if (!state.selected.size) {
+    if (had_selection && !state.selected.size) {
         state.selecting = false;
+        state.last_selected_key = null;
+        state.last_selected_page = null;
     }
 }
 
@@ -1559,13 +1585,15 @@ function prune_selection(state, items) {
     );
     if (had_selected && !state.selected.size) {
         state.selecting = false;
+        state.last_selected_key = null;
+        state.last_selected_page = null;
     }
 }
 
 function selection_bar_html(scope, rows) {
     const state = scope.state;
     const count = state.selected.size;
-    if (!state.selecting || !count) {
+    if (!state.selecting) {
         return "";
     }
     const all_shown = rows.length > 0 &&
@@ -1789,10 +1817,10 @@ function render_strip() {
         return;
     }
     const name = status.active_name || "none";
-    let right = status.count + " configs";
+    let right = count_noun(status.count, "config");
     if (status.refreshing) {
         right = status.phase + (status.total ?
-            " " + status.done + "/" + status.total : "");
+            " " + refresh_progress_text(status) : "");
     }
     const down = status.active_name && !status.xray_running;
     const percent = status.refreshing && status.total ?
@@ -1986,8 +2014,9 @@ function render_archive_scope(scope) {
     const label = state.selecting ? "cancel selection" : "select configs";
     const title = $("#" + scope.name + "-title");
     if (title) {
-        title.textContent = scope.name + " configs (" +
-            state.rows.length + ")";
+        title.textContent = count_noun(
+            state.rows.length, scope.name + " config"
+        ) + " (" + state.rows.length + ")";
     }
     box.innerHTML = archive_table_html(scope);
     const select_button = $("#" + scope.name + "-select");
@@ -2070,7 +2099,8 @@ function archive_card_html(name, count) {
     const all_action = name === "blocked" ? "unblock-all" : "undeprive-all";
     return '<details class="card"><summary id="' + name + '-summary">' +
         '<span class="card-summary"><span id="' + name + '-title">' +
-        name + " configs (" + count + ')</span>' +
+        count_noun(count, name + " config", name + " configs") +
+        " (" + count + ')</span>' +
         '<span class="card-tools">' +
         btn("select-configs", "select", "select configs", "",
             'id="' + name + '-select" ' + attrs + ' aria-pressed="false"') +
@@ -2223,7 +2253,9 @@ function render_local() {
     }
     const title = $("#local-title");
     if (title) {
-        title.textContent = "local configs (" + S.local.rows.length + ")";
+        title.textContent = count_noun(
+            S.local.rows.length, "local config"
+        );
     }
 
     // the toggle button of the settings shows whether the mode is on
@@ -2278,9 +2310,11 @@ function show_add_dialog() {
             const data = await api("local/add",
                 {text: $("#add-text").value});
             close_overlay();
-            toast("added " + data.added + " of " + data.found + " links" +
-                (data.filtered ? ", " + data.filtered +
-                " skipped by the add filters in settings.toml" : ""));
+            toast("added " + count_noun(data.added, "link") +
+                " out of " + count_noun(data.found, "valid link") +
+                (data.filtered ? ", " + count_noun(
+                    data.filtered, "config"
+                ) + " skipped by the add filters in settings.toml" : ""));
             load_local();
             poll();
         } catch (error) {
@@ -2295,8 +2329,9 @@ function show_add_dialog() {
 async function make_local(mode) {
     const data = await act("local/from_configs", {mode: mode});
     if (data) {
-        toast(data.added + " of " + data.total +
-            " configs added to local configs");
+        toast("added " + count_noun(data.added, "config") +
+            " from " + count_noun(data.total, "available config") +
+            " to local configs");
 
         // the local configs table of the settings page (if it is open)
         // must show the new entries without a manual page refresh
@@ -3084,7 +3119,11 @@ async function archive_selected(scope) {
     if (data) {
         scope.state.selected.clear();
         scope.state.selecting = false;
-        toast(label + " " + data.count + " configs");
+        scope.state.last_selected_key = null;
+        scope.state.last_selected_page = null;
+        toast(label + " " + count_noun(
+            data.count, "config"
+        ));
         await scope.reload();
     }
 }
@@ -3197,9 +3236,39 @@ const ACTIONS = {
             toast("could not copy", {bad: true});
         }
     },
-    "select-row": (el) => {
+    "select-row": (el, event) => {
         const scope = scope_of(el);
-        set_selected(scope.state, [row_key(el)], el.checked);
+        const state = scope.state;
+        const key = row_key(el);
+        const rows = scope.rows();
+        const start = (state.page - 1) * N_ENTRIES_PER_PAGE;
+        const page_rows = rows.slice(
+            start, start + N_ENTRIES_PER_PAGE
+        );
+        const anchor_index = page_rows.findIndex(
+            (item) => item.key === state.last_selected_key
+        );
+        const target_index = page_rows.findIndex(
+            (item) => item.key === key
+        );
+        const can_extend = event.shiftKey &&
+            state.last_selected_page === state.page &&
+            anchor_index >= 0 && target_index >= 0;
+        if (can_extend) {
+            const first = Math.min(anchor_index, target_index);
+            const last = Math.max(anchor_index, target_index);
+            const range = page_rows.slice(first, last + 1);
+            set_selected(state, range.map((item) => item.key), true);
+        } else {
+            set_selected(state, [key], el.checked);
+        }
+        if (el.checked || can_extend) {
+            state.last_selected_key = key;
+            state.last_selected_page = state.page;
+        } else if (state.last_selected_key === key) {
+            state.last_selected_key = null;
+            state.last_selected_page = null;
+        }
         scope.render();
     },
     "select-visible": (el) => {
@@ -3215,6 +3284,8 @@ const ACTIONS = {
         const scope = scope_of(el);
         scope.state.selected.clear();
         scope.state.selecting = false;
+        scope.state.last_selected_key = null;
+        scope.state.last_selected_page = null;
         scope.render();
     },
     "select-configs": (el) => {
@@ -3222,6 +3293,8 @@ const ACTIONS = {
         open_card(el);
         scope.state.selecting = !scope.state.selecting;
         scope.state.selected.clear();
+        scope.state.last_selected_key = null;
+        scope.state.last_selected_page = null;
         scope.render();
     },
     "selection-menu": (el) => {
@@ -3233,7 +3306,8 @@ const ACTIONS = {
         const keys = selected_keys(scope);
         if (keys.length) {
             act(scope.check_api, {keys: keys, speed: false},
-                "checking " + keys.length + " selected configs...");
+                "checking " +
+                count_noun(keys.length, "selected config") + "...");
         }
     },
     "check-speed-selected": (el) => {
@@ -3241,7 +3315,8 @@ const ACTIONS = {
         const keys = selected_keys(scope);
         if (keys.length) {
             act(scope.check_api, {keys: keys, speed: true},
-                "checking and speed testing " + keys.length + " configs...");
+                "checking and speed testing " +
+            count_noun(keys.length, "config") + "...");
         }
     },
     "unblock-selected": (el) => archive_selected(scope_of(el)),
@@ -3250,7 +3325,7 @@ const ACTIONS = {
         const links = selected_items(scope_of(el)).map(
             (item) => item.share_link);
         if (links.length && await copy_text(links.join("\n"))) {
-            toast("copied " + links.length + " share links");
+            toast("copied " + count_noun(links.length, "share link"));
         } else {
             toast("could not copy", {bad: true});
         }
@@ -3261,7 +3336,7 @@ const ACTIONS = {
             return;
         }
         await act("pin", {keys: keys, pinned: true},
-            "pinned " + keys.length + " configs");
+            "pinned " + count_noun(keys.length, "config"));
     },
     "unpin-selected": async () => {
         const keys = selected_keys(SCOPES.main);
@@ -3269,7 +3344,7 @@ const ACTIONS = {
             return;
         }
         await act("pin", {keys: keys, pinned: false},
-            "unpinned " + keys.length + " configs");
+            "unpinned " + count_noun(keys.length, "config"));
     },
     "remove-selected": (el) => {
         const scope = scope_of(el);
@@ -3277,14 +3352,18 @@ const ACTIONS = {
         if (!keys.length) {
             return;
         }
-        confirm_box("remove " + keys.length + " selected configs" +
+        confirm_box("remove " + count_noun(keys.length, "selected config") +
             scope.remove_note + "?", "remove",
             async () => {
                 const data = await act(scope.remove_api, {keys: keys});
                 if (data) {
                     scope.state.selected.clear();
                     scope.state.selecting = false;
-                    toast("removed " + data.count + " configs");
+                    scope.state.last_selected_key = null;
+                    scope.state.last_selected_page = null;
+                    toast("removed " + count_noun(
+                        data.count, "config"
+                    ));
                     scope.reload();
                 }
             });
@@ -3294,14 +3373,17 @@ const ACTIONS = {
         if (!keys.length) {
             return;
         }
-        confirm_box("remove and block " + keys.length +
-            " selected configs from future refreshes?", "block",
+        confirm_box("remove and block " +
+            count_noun(keys.length, "selected config") +
+            " from future refreshes?", "block",
             async () => {
                 const data = await act("block", {keys: keys});
                 if (data) {
                     S.selected.clear();
                     S.selecting = false;
-                    toast("blocked " + data.count + " configs");
+                    S.last_selected_key = null;
+                    S.last_selected_page = null;
+                    toast("blocked " + count_noun(data.count, "config"));
                 }
             });
     },
@@ -3337,12 +3419,13 @@ const ACTIONS = {
             toast("no configs with a failed latest check");
             return;
         }
-        confirm_box("remove " + count +
-            " configs whose latest check failed? the active and pinned " +
+        confirm_box("remove " + count_noun(count, "config") +
+            " whose latest check failed? the active and pinned " +
             "configs are included.", "remove", async () => {
                 const data = await act("clear_failing", {});
                 if (data) {
-                    toast("removed " + data.removed + " failing configs");
+                    toast("removed " +
+                        count_noun(data.removed, "failing config"));
                 }
             });
     },
@@ -3404,6 +3487,8 @@ const ACTIONS = {
         if (data) {
             S.blocked.selected.clear();
             S.blocked.selecting = false;
+            S.blocked.last_selected_key = null;
+            S.blocked.last_selected_page = null;
             await load_archives();
         }
     },
@@ -3418,6 +3503,8 @@ const ACTIONS = {
         if (data) {
             S.deprived.selected.clear();
             S.deprived.selecting = false;
+            S.deprived.last_selected_key = null;
+            S.deprived.last_selected_page = null;
             await load_archives();
         }
     },

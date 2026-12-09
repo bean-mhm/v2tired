@@ -402,6 +402,20 @@ def bump_rev() -> None:
         state_dirty = True
 
 
+def count_noun(
+    count: int, singular: str, plural: str | None = None
+) -> str:
+    """format a count with a singular or plural noun."""
+    noun = singular if count == 1 else (plural or singular + "s")
+    return f"{count} {noun}"
+
+
+def count_unit(value: float, singular: str) -> str:
+    """format a numeric duration with a singular or plural unit."""
+    noun = singular if value == 1 else singular + "s"
+    return f"{value:g} {noun}"
+
+
 def push_alert(kind: str, text: str) -> None:
     """queue a toast for the control panel."""
     global alert_counter
@@ -510,6 +524,7 @@ def check_config_link(share_link: str, cfg: Settings) -> tuple | None:
                     cfg.verify_tls,
                     CHECK_MAX_BYTES,
                     cfg.user_agent,
+                    connect_timeout_s=cfg.timeout_sec,
                 )
                 if not verify_response(item, result):
                     LOG.debug("check failed (verification): %s", item.url)
@@ -544,11 +559,12 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
                     item.url,
                     ("127.0.0.1", port),
                     None,
-                    cfg.timeout_sec,
+                    cfg.download_timeout_sec,
                     cfg.max_redirects,
                     cfg.verify_tls,
                     1024**4,
                     cfg.user_agent,
+                    connect_timeout_s=cfg.timeout_sec,
                 )
                 if not verify_response(item, result):
                     raise FetchError(
@@ -992,10 +1008,10 @@ def load_state() -> None:
             credibility_windows_frozen_since_s = frozen_s
         advance_all_credibility_windows(settings)
     LOG.info(
-        "loaded %d configs, %d blocked and %d deprived configs",
-        len(configs),
-        len(blocked_configs),
-        len(deprived_configs),
+        "loaded %s, %s and %s",
+        count_noun(len(configs), "config"),
+        count_noun(len(blocked_configs), "blocked config"),
+        count_noun(len(deprived_configs), "deprived config"),
     )
     if state_changed:
         flush_state(force=True)
@@ -1095,7 +1111,10 @@ def monitor_loop() -> None:
                 give_up = crash_count > 3
         if not dead:
             continue
-        LOG.error("xray stopped unexpectedly (attempt %d)", crash_count)
+        LOG.error(
+            "xray stopped unexpectedly (%s)",
+            count_noun(crash_count, "attempt"),
+        )
         if give_up:
             push_alert("xray_failed", "xray keeps stopping, see the logs")
         else:
@@ -1249,6 +1268,7 @@ refresh_running: bool = False
 refresh_phase: str = ""
 refresh_done: int = 0
 refresh_total: int = 0
+refresh_check_total: int = 0
 last_refresh_end: float | None = None  # stable_clock_s() value
 
 
@@ -1331,11 +1351,12 @@ def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
         url,
         via,
         None,
-        cfg.source_timeout_sec,
+        cfg.download_timeout_sec,
         cfg.max_redirects,
         cfg.verify_tls,
         SOURCE_MAX_BYTES,
         cfg.user_agent,
+        connect_timeout_s=cfg.timeout_sec,
     )
     if not 200 <= result.status <= 299:
         raise FetchError(f"http status {result.status}")
@@ -1383,11 +1404,12 @@ def load_source(
             return False
     found, added, filtered = add_links(extract_share_links(text), cfg)
     LOG.info(
-        "source %s: %d valid links, %d new%s",
+        "source %s: %s, %s%s",
         source.target,
-        found,
-        added,
-        f", {filtered} skipped by the add filters" if filtered else "",
+        count_noun(found, "valid link"),
+        count_noun(added, "new link"),
+        f", {count_noun(filtered, 'config')} skipped by the add "
+        "filters" if filtered else "",
     )
     return True
 
@@ -1433,11 +1455,10 @@ def prune_failed_configs(cfg: Settings) -> int:
             bump_rev()
             if deprive_enabled:
                 LOG.info(
-                    "deprived %d configs for %.2f to %.2f minutes after "
-                    "consecutive failures",
-                    len(doomed),
-                    low_min,
-                    high_min,
+                    "deprived %s for %s to %s after consecutive failures",
+                    count_noun(len(doomed), "config"),
+                    count_unit(low_min, "minute"),
+                    count_unit(high_min, "minute"),
                 )
         return len(doomed)
 
@@ -1587,7 +1608,8 @@ def restore_if_crisis(
         if any(item.check_time < 999.0 for item in snapshot):
             return False
         text = (
-            f"crisis: all {len(snapshot)} samples failed; restoring their "
+            f"crisis: all {count_noun(len(snapshot), 'sample')} failed; "
+            f"restoring their "
             f"credibility-window histories and failure counts; they stay "
             f"frozen until a refresh is not a crisis."
         )
@@ -1612,18 +1634,24 @@ def run_checks(
     returns the sample, crisis status and pre-check credibility state.
     """
     global refresh_phase, refresh_done, refresh_total
+    global refresh_check_total
     with STATE_LOCK:
         snapshot = list(configs) if selected is None else list(selected)
+        check_total = len(snapshot)
         limit = cfg.max_checks_per_refresh
         if selected is None and 0 < limit < len(snapshot):
-            LOG.info("checking a random sample of %d of %d configs",
-                     limit, len(snapshot))
+            LOG.info(
+                "checking a random sample of %s from %s",
+                count_noun(limit, "config"),
+                count_noun(len(snapshot), "config"),
+            )
             snapshot = random.sample(snapshot, limit)
         previous_states = {
             id(item): config_credibility_window_state(item) for item in snapshot
         }
         refresh_phase = phase
         refresh_done, refresh_total = 0, len(snapshot)
+        refresh_check_total = check_total
         bump_rev()
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
         futures = [pool.submit(check_task, item, cfg) for item in snapshot]
@@ -1676,7 +1704,7 @@ def run_speed_tests(
 
 def manual_check(
     key: str, with_speed: bool, notify: bool = True
-) -> bool | None:
+) -> tuple | None:
     """check (and maybe speed test) a single config from the table menu."""
     with STATE_LOCK:
         config = find_config(key)
@@ -1699,16 +1727,18 @@ def manual_check(
         if not ok:
             if notify:
                 push_alert("info", f"{name}: check failed")
-            return False
+            return False, None
         text = f"{name}: check passed in {seconds * 1000:.0f} ms"
+        speed_passed = None
         if with_speed:
-            if speed_test_config(config, cfg):
+            speed_passed = speed_test_config(config, cfg)
+            if speed_passed:
                 text += ", " + format_speed(config.speed)
             else:
                 text += ", speed test failed"
         if notify:
             push_alert("info", text)
-        return True
+        return True, speed_passed
     except Exception:
         LOG.exception("manual check failed")
         return None
@@ -1725,20 +1755,32 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
         ]
     if not found:
         return
-    passed = 0
+    passed_checks = 0
+    passed_speed_tests = 0
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
         futures = [
             pool.submit(manual_check, key, with_speed, False)
             for key in found
         ]
         for future in futures:
-            if future.result():
-                passed += 1
-    push_alert(
-        "info",
-        f"checked {len(found)} configs: {passed} passed, "
-        f"{len(found) - passed} failed",
-    )
+            result = future.result()
+            if result is None:
+                continue
+            check_passed, speed_passed = result
+            if check_passed:
+                passed_checks += 1
+            if speed_passed is True:
+                passed_speed_tests += 1
+    parts = [
+        f"checked {count_noun(len(found), 'config')}: "
+        f"{count_noun(passed_checks, 'passed check')}",
+    ]
+    if with_speed:
+        parts.append(
+            count_noun(passed_speed_tests, "passed speed test")
+        )
+    parts.append(f"{len(found) - passed_checks} failed")
+    push_alert("info", ", ".join(parts))
 
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
@@ -1813,12 +1855,16 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         total = len(configs)
     if crisis:
         LOG.warning(
-            "refresh finished: %d configs, %d working (crisis)",
-            total,
-            working,
+            "refresh finished: %s, %s (crisis)",
+            count_noun(total, "config"),
+            count_noun(working, "working config"),
         )
     else:
-        LOG.info("refresh finished: %d configs, %d working", total, working)
+        LOG.info(
+            "refresh finished: %s, %s",
+            count_noun(total, "config"),
+            count_noun(working, "working config"),
+        )
 
 
 def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
@@ -1867,6 +1913,7 @@ def run_refresh(recheck_triggered: bool = False) -> None:
 def run_refresh_locked(recheck_triggered: bool = False) -> None:
     """run a refresh, with direct crisis checks at both boundaries if enabled."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
+    global refresh_check_total
     global network_outage_reported, refresh_network_canceled
     global refresh_finalized, credibility_windows_frozen_since_s
     CANCEL_REFRESH.clear()
@@ -1884,6 +1931,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             else "reading sources"
         )
         refresh_done = refresh_total = 0
+        refresh_check_total = 0
         pre_refresh_snapshot = list(configs)
         pre_refresh_states = {
             id(item): config_credibility_window_state(item)
@@ -1925,9 +1973,8 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
                 if not any(sources_read):
                     if available:
                         LOG.warning(
-                            "all refresh sources failed; continuing with %d "
-                            "existing configs",
-                            available,
+                            "all refresh sources failed; continuing with %s",
+                            count_noun(available, "existing config"),
                         )
                     else:
                         LOG.warning(
@@ -2086,7 +2133,9 @@ def enter_crisis(cfg: Settings) -> None:
     with STATE_LOCK:
         crisis_until_s = now_s + timeout_min * SEC_PER_MIN
         crisis_paused_since_s = now_s if network_is_disconnected() else None
-    LOG.warning("entering crisis mode for %g minutes", timeout_min)
+    LOG.warning(
+        "entering crisis mode for %s", count_unit(timeout_min, "minute")
+    )
 
 
 def recheck_active() -> None:
@@ -2394,6 +2443,7 @@ def status_payload() -> dict:
             "phase": refresh_phase,
             "done": refresh_done,
             "total": refresh_total,
+            "check_total": refresh_check_total,
             "last_refresh_ts": last_ts,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,

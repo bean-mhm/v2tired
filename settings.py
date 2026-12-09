@@ -43,7 +43,7 @@ ROUTING_LIST_NAMES: tuple = (
 # defaults shared by the default settings.toml text below and by
 # OPTIONAL_KEYS (used when a key is missing from settings.toml). each value
 # is defined only here, so the two can never drift apart.
-DEFAULT_SOURCE_TIMEOUT_SEC: float = 60.0
+DEFAULT_DOWNLOAD_TIMEOUT_SEC: float = 60.0
 DEFAULT_SOCKS_USERNAME: str = ""
 DEFAULT_SOCKS_PASSWORD: str = ""
 DEFAULT_BLOCKED_DOMAINS: list = []
@@ -69,7 +69,7 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         'user_agent = "%s"' % DEFAULT_USER_AGENT,
         "verify_tls = true",
         "timeout_sec = 10.0",
-        f"source_timeout_sec = {DEFAULT_SOURCE_TIMEOUT_SEC}",
+        f"download_timeout_sec = {DEFAULT_DOWNLOAD_TIMEOUT_SEC}",
         "max_redirects = 10",
         "",
         "[control_panel]",
@@ -208,7 +208,7 @@ class Settings:
     user_agent: str
     verify_tls: bool
     timeout_sec: float
-    source_timeout_sec: float
+    download_timeout_sec: float
     max_redirects: int
     panel_host: str
     panel_port: int
@@ -246,7 +246,7 @@ class Settings:
 KNOWN_KEYS: dict = {
     "general": {
         "user_agent", "verify_tls", "timeout_sec",
-        "source_timeout_sec", "max_redirects",
+        "download_timeout_sec", "max_redirects",
     },
     "control_panel": {"listen_addr", "password"},
     "socks": {
@@ -287,7 +287,7 @@ KNOWN_KEYS: dict = {
 OPTIONAL_KEYS: dict = {
     "general": {
         "user_agent": DEFAULT_USER_AGENT,
-        "source_timeout_sec": DEFAULT_SOURCE_TIMEOUT_SEC,
+        "download_timeout_sec": DEFAULT_DOWNLOAD_TIMEOUT_SEC,
     },
     "control_panel": {"password": ""},
     "socks": {
@@ -676,17 +676,17 @@ def parse_settings_text(
     )
     verify_tls = read_value(general, "general", "verify_tls", "bool")
     timeout = read_value(general, "general", "timeout_sec", "float")
-    source_timeout = read_value(
-        general, "general", "source_timeout_sec", "float"
+    download_timeout = read_value(
+        general, "general", "download_timeout_sec", "float"
     )
     redirects = read_value(general, "general", "max_redirects", "int")
     if not math.isfinite(timeout) or timeout <= 0:
         raise SettingsError(
             "[general] 'timeout_sec' must be finite and positive"
         )
-    if not math.isfinite(source_timeout) or source_timeout <= 0:
+    if not math.isfinite(download_timeout) or download_timeout <= 0:
         raise SettingsError(
-            "[general] 'source_timeout_sec' must be finite and positive"
+            "[general] 'download_timeout_sec' must be finite and positive"
         )
     if redirects < 0:
         raise SettingsError("[general] 'max_redirects' must be >= 0")
@@ -859,7 +859,7 @@ def parse_settings_text(
         user_agent=user_agent,
         verify_tls=verify_tls,
         timeout_sec=timeout,
-        source_timeout_sec=source_timeout,
+        download_timeout_sec=download_timeout,
         max_redirects=redirects,
         panel_host=panel_host,
         panel_port=panel_port,

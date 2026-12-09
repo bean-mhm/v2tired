@@ -136,7 +136,9 @@ when a refresh finishes). It has these phases:
    starts a throwaway Xray process that only uses that one config, then
    downloads every entry in `check_urls` through it. The check passes only when
    every response matches its rules (see below). The recorded check time is the
-   average response time across those URLs.
+   average response time across those URLs. The panel progress shows the
+   completed checks out of the selected sample, followed by the total number
+   of configs available before sampling.
 4. **Speed test.** The best `top_configs_to_speed_test_after_refresh` configs
    that passed in this refresh download every entry in `speed_test_urls`. Their
    speed is the average of the individual download speeds. The default is 0,
@@ -241,8 +243,8 @@ Keys marked "required" must be present. All others have the default shown.
 |-|-|
 | `user_agent` | The `User-Agent` header sent by checks, speed tests and source downloads. Default: a Chrome-on-Windows string (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36`). |
 | `verify_tls` (required) | Verify TLS certificates of checks, speed tests and source downloads. Default file: `true`. |
-| `timeout_sec` (required) | Overall time limit in seconds for config checks and speed tests (connecting, redirects and the whole download). Default file: `10.0`. |
-| `source_timeout_sec` | Overall time limit in seconds for downloading URL sources, including redirects and the whole body. This is separate from `timeout_sec` because subscription files can be much larger than checks. Default: `60.0`. |
+| `timeout_sec` (required) | Connection-initiation time limit in seconds for checks, speed tests and source downloads. For checks, it also remains the overall download limit. Default file: `10.0`. |
+| `download_timeout_sec` | Time limit in seconds for the actual response/download stage of speed tests and URL-source downloads, including redirects and the response body. It is separate from `timeout_sec` because downloads can be much larger than connection setup. Default: `60.0`. |
 | `max_redirects` (required) | How many HTTP redirects to follow. Default file: `10`. |
 
 ### [control_panel]
@@ -576,9 +578,12 @@ Log in with the panel password, then:
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
-  block all selected configs. Selected configs stay at the top of the list
-  (below the active config, above the pinned ones) until you unselect them.
-  Clearing the selection hides the checkboxes.
+  block all selected configs. The selection bar appears as soon as selection
+  mode starts. Shift-click a row checkbox to select the inclusive range from
+  the last selected row, provided both rows are on the same page. Selected
+  configs stay at the top of the list (below the active config, above the
+  pinned ones) until you unselect them. Clearing the selection hides the
+  checkboxes and the selection bar.
 
 - The main menu can start or cancel a refresh, show logs, clear everything
   and refresh, clear every config whose latest check failed, copy working
@@ -593,7 +598,9 @@ Log in with the panel password, then:
   [Search](#search)), are split into pages, support row selection and bulk
   actions, and offer per-entry actions. The "select configs", "unblock all"
   or "undeprive all" and search buttons sit in the section header, aligned
-  with its title. Deprived configs show a live remaining-time countdown and
+  with its title. Selection mode and same-page Shift-click range selection
+  work in these tables as they do on the home page. Deprived configs show a
+  live remaining-time countdown and
   can be undeprived individually or all at once.
   The log-level selector takes effect immediately for Python and Xray; the
   command-line setting is used again on the next restart. The log dialog is
@@ -606,7 +613,9 @@ Log in with the panel password, then:
   filters reject is not added to the config list. The select button next to
   it works like "select configs" on the home page: select entries to check,
   check and speed test, copy or remove them (pinning and blocking are only
-  for the home page), with the same "select all matching" button.
+  for the home page). The selection bar appears when selection mode starts;
+  same-page Shift-click selects a range, and "select all matching" selects
+  every matching entry.
 
 - "show README.md" in the main menu shows this file, read from the script's
   folder each time, with formatting. Images next to it (a relative path
