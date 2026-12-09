@@ -1822,7 +1822,12 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
 
 
 def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
-    """check the crisis URLs directly at one refresh boundary."""
+    """check the crisis URLs directly at one refresh boundary, if enabled."""
+    if (
+        not cfg.crisis_check_urls
+        or not cfg.check_crisis_urls_during_refresh
+    ):
+        return True
     try:
         passed = check_direct_urls(cfg.crisis_check_urls, cfg)
     except Exception:
@@ -1860,7 +1865,7 @@ def run_refresh(recheck_triggered: bool = False) -> None:
 
 
 def run_refresh_locked(recheck_triggered: bool = False) -> None:
-    """run a refresh with direct crisis checks at both boundaries."""
+    """run a refresh, with direct crisis checks at both boundaries if enabled."""
     global refresh_running, refresh_phase, refresh_done, refresh_total
     global network_outage_reported, refresh_network_canceled
     global refresh_finalized, credibility_windows_frozen_since_s
@@ -1873,7 +1878,11 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
         refresh_network_canceled = False
         refresh_finalized = False
         refresh_running = True
-        refresh_phase = "checking direct connectivity"
+        refresh_phase = (
+            "checking direct connectivity"
+            if cfg.crisis_check_urls and cfg.check_crisis_urls_during_refresh
+            else "reading sources"
+        )
         refresh_done = refresh_total = 0
         pre_refresh_snapshot = list(configs)
         pre_refresh_states = {
@@ -2116,9 +2125,11 @@ def recheck_active() -> None:
             else:
                 best = None
     if in_crisis:
-        crisis_check_passed = check_direct_urls(
-            cfg.crisis_check_urls, cfg
-        )
+        crisis_check_passed = False
+        if cfg.crisis_check_urls:
+            crisis_check_passed = check_direct_urls(
+                cfg.crisis_check_urls, cfg
+            )
         expire_crisis_if_needed()
         if crisis_check_passed:
             with STATE_LOCK:

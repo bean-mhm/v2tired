@@ -78,7 +78,7 @@ then turn it back on to use YouTube.
 
 ## Command line arguments
 
-| Argument | Description |
+| Argument | Description  |
 |-|-|
 | `-s FILE`, `--settings FILE` | Use FILE instead of the default `./var/settings.toml`. |
 | `-l LEVEL`, `--log-level LEVEL` | Log verbosity, one of `error`, `warn`, `info`, `debug`. Default: `info`. |
@@ -88,7 +88,7 @@ then turn it back on to use YouTube.
 
 ## Files required next to the script
 
-| File | Description |
+| File | Description  |
 |-|-|
 | `v2tired.py` | The entry point and application coordinator. |
 | `utils.py` | Constants and helpers. |
@@ -99,7 +99,7 @@ then turn it back on to use YouTube.
 
 ## Runtime files
 
-| File | Description |
+| File | Description  |
 |-|-|
 | `var/settings.toml` | Your settings (described below). `--settings FILE` can put this file at a different path. |
 | `var/state.toml` | V2Ray configs, scores, credibility-window history, blocked configs, deprived configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
@@ -118,10 +118,12 @@ A refresh runs at startup, when you ask for one in the panel, when no working
 config is active, and every `refresh_interval_min` minutes (the timer restarts
 when a refresh finishes). It has these phases:
 
-1. **Direct crisis check.** Every refresh first checks all entries in
-   `crisis_check_urls` directly, without Xray or the SOCKS proxy. If any
-   entry fails, the refresh is canceled before sources or configs are
-   changed, and a crisis starts.
+1. **Direct crisis check.** When `crisis_check_urls` is non-empty and
+   `check_crisis_urls_during_refresh` is `true`, every refresh first checks
+   all entries in `crisis_check_urls` directly, without Xray or the SOCKS proxy.
+   If any entry fails, the refresh is canceled before sources or configs are
+   changed, and a crisis starts. When the list is empty or the option is off,
+   this check is skipped.
 2. **Read sources.** `local-configs.txt` is always read first, then each entry of
    `sources` in order. Files are read directly. URLs are fetched directly
    first and, if that fails, through the currently active config. A source can
@@ -139,12 +141,14 @@ when a refresh finishes). It has these phases:
    that passed in this refresh download every entry in `speed_test_urls`. Their
    speed is the average of the individual download speeds. The default is 0,
    which disables automatic speed tests to save traffic.
-5. **Final direct crisis check.** At the end of every refresh attempt, all
-   entries in `crisis_check_urls` are checked directly again, even if the
-   start check canceled the rest of the work. If this check fails, the
-   refresh is canceled and its pre-refresh credibility-window histories and
-   consecutive-failure counts are restored. The canceled refresh does not
-   prune configs or select a different active config.
+5. **Final direct crisis check.** When enabled (see phase 1), all entries in
+   `crisis_check_urls` are checked directly again at the end of every refresh
+   attempt, even if the start check canceled the rest of the work. If this
+   check fails, the refresh is canceled and its pre-refresh credibility-window
+   histories and consecutive-failure counts are restored. The canceled refresh
+   does not prune configs or select a different active config. When the list is
+   empty or `check_crisis_urls_during_refresh` is `false`, this check is
+   skipped.
 6. **Finish.** When `max_consecutive_fails` is greater than 0, configs that
    reach that many consecutive failed checks are removed, except the active
    and pinned configs. When `deprive_timeout_min` is greater than 0, each
@@ -159,14 +163,15 @@ once, so v2tired restores the pre-refresh credibility-window histories and
 consecutive-failure counts. Failed check times are kept, but speed-test
 results are left unchanged. A crisis never switches the active config.
 The credibility-window histories and failure counts stay frozen until a
-refresh passes its direct crisis checks and is not otherwise a crisis.
+refresh is not a crisis (including passing the direct crisis checks when they
+are enabled).
 
 v2tired also checks whether at least one non-loopback network interface is
 operational, without requiring extra permissions. Linux uses `/sys/class/net`;
 Android uses the unprivileged `SIOCGIFFLAGS` interface ioctl; Windows uses
 `GetAdaptersAddresses` from the IP Helper API.
 
-When either direct crisis check fails, the refresh is canceled, a warning is
+When a direct crisis check runs and fails, the refresh is canceled, a warning is
 logged and a panel toast is shown. The pre-refresh credibility-window
 histories and consecutive-failure counts are restored, an outage freeze is
 started or preserved, and crisis mode begins. This guard also catches a
@@ -196,12 +201,14 @@ Every `recheck_interval_min` minutes (skipped while a refresh is running):
 When a recheck-triggered refresh becomes a crisis, v2tired enters crisis mode
 for `crisis_timeout_min` minutes. A refresh canceled because the network is
 down also enters crisis mode, even when it was not started by a recheck.
-During crisis mode, rechecks only check `crisis_check_urls` directly, without
-Xray or the SOCKS proxy. If every URL passes, crisis mode ends and a refresh
-starts unless one is already running. A failed crisis check leaves crisis mode
-active until another recheck succeeds or the timeout expires, when v2tired
-logs that crisis mode timed out. The timeout pauses while the network interfaces
-are down.
+During crisis mode, rechecks check `crisis_check_urls` directly, without Xray
+or the SOCKS proxy, unless the list is empty. If every URL passes, crisis mode
+ends and a refresh starts unless one is already running. A failed crisis check
+leaves crisis mode active until another recheck succeeds or the timeout
+expires, when v2tired logs that crisis mode timed out. When `crisis_check_urls`
+is empty, the checks are skipped and crisis mode ends only when its timeout
+expires. The credibility-window freeze still lasts until a refresh is not a
+crisis. The timeout pauses while the network interfaces are down.
 
 The regular `refresh_interval_min` timer continues normally during crisis mode.
 Both timers (refresh and recheck) use a clock that is not affected by changes
@@ -230,7 +237,7 @@ Keys marked "required" must be present. All others have the default shown.
 
 ### [general]
 
-| Field | Description |
+| Field | Description  |
 |-|-|
 | `user_agent` | The `User-Agent` header sent by checks, speed tests and source downloads. Default: a Chrome-on-Windows string (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36`). |
 | `verify_tls` (required) | Verify TLS certificates of checks, speed tests and source downloads. Default file: `true`. |
@@ -240,14 +247,14 @@ Keys marked "required" must be present. All others have the default shown.
 
 ### [control_panel]
 
-| Field | Description |
+| Field | Description  |
 |-|-|
 | `listen_addr` (required) | `"host:port"` of the web panel, IPv6 as `"[::1]:port"`. Default file: `"127.0.0.1:7344"`. |
 | `password` | Panel password. Default: `""`. An empty password turns the login check off. The default file sets `"admin"`, change it. |
 
 ### [socks]
 
-| Field | Description |
+| Field | Description  |
 |-|-|
 | `listen_addr` (required) | `"host:port"` of the SOCKS proxy. Use `127.0.0.1` for this device only, `0.0.0.0` for everything on the LAN. Default file: `"127.0.0.1:10505"`. |
 | `username`, `password` | Optional SOCKS authentication. Default: `""`. Either set both or leave both empty. |
@@ -288,12 +295,13 @@ ignored.
 
 ### [configs]
 
-| Field | Description |
+| Field | Description  |
 |-|-|
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
 | `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
-| `crisis_check_urls` | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. Every refresh checks these URLs directly at its beginning and end; crisis-mode rechecks use them too. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty, every refresh checks these URLs directly at its beginning and end (unless `check_crisis_urls_during_refresh` is `false`); crisis-mode rechecks use them too. When empty, those refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip only those two refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty. Default: `true`. |
 | `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
 | `credibility_window_duration_min` | Duration of each credibility window, independent of `refresh_interval_min`. Must be finite and positive. Default: `30`. |
 | `n_credibility_windows` | How many of the latest credibility windows are remembered. A credibility window is successful when it has at least one check and none of its checks failed. One with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Outage freeze during consecutive crises](#outage-freeze-during-consecutive-crises)). Default: `48`. |
@@ -405,7 +413,7 @@ fragment_interval = "10-20"
 tcp_fast_open = true
 ```
 
-| Field | Description |
+| Field | Description  |
 |-|-|
 | `mux_concurrency` | Enable Xray multiplexing with this many concurrent streams. `0` (the default) disables it. It is applied only to VLESS and VMess outbounds; some flows and servers do not support multiplexing. |
 | `fragment` | Enable TCP fragmentation for the configured outbound. Default: `false`. The remaining fragment fields are ignored when this is `false`. |
@@ -513,14 +521,14 @@ you can undeprive one config or all of them in Settings. Setting
 `deprive_timeout_min = 0` disables this temporary source exclusion. Set
 `max_consecutive_fails = 0` to disable automatic removal altogether.
 
-A refresh canceled by a failed direct crisis check, one that fails every
-sampled config check, or one canceled because the network is down is a
-**crisis**. v2tired restores the pre-refresh credibility-window histories
-and consecutive-failure counts. Those failed checks therefore do not count
-towards removal or enter the credibility-window history, and the refresh
-does not switch the active config. Failed check times are kept. Speed-test
-results remain the last actual speed-test results; a failed connectivity
-check does not mark an unattempted speed test as failed.
+A refresh canceled by a failed direct crisis check (when those checks are
+enabled), one that fails every sampled config check, or one canceled because
+the network is down is a **crisis**. v2tired restores the pre-refresh
+credibility-window histories and consecutive-failure counts. Those failed
+checks therefore do not count towards removal or enter the credibility-window
+history, and the refresh does not switch the active config. Failed check times
+are kept. Speed-test results remain the last actual speed-test results; a
+failed connectivity check does not mark an unattempted speed test as failed.
 
 ### Outage freeze during consecutive crises
 
@@ -583,10 +591,10 @@ Log in with the panel password, then:
   configs. The titles of the blocked and deprived sections show how many
   entries they hold. Both archive tables can be searched (see
   [Search](#search)), are split into pages, support row selection and bulk
-  actions, and offer per-entry actions. Next to their "select configs" button
-  are an icon-only "unblock all" or "undeprive all" button and a search
-  button. Deprived configs show a live remaining-time countdown and can be
-  undeprived individually or all at once.
+  actions, and offer per-entry actions. The "select configs", "unblock all"
+  or "undeprive all" and search buttons sit in the section header, aligned
+  with its title. Deprived configs show a live remaining-time countdown and
+  can be undeprived individually or all at once.
   The log-level selector takes effect immediately for Python and Xray; the
   command-line setting is used again on the next restart. The log dialog is
   opened from the home page three-dots menu. Clicking its dimmed background
@@ -603,7 +611,11 @@ Log in with the panel password, then:
 - "show README.md" in the main menu shows this file, read from the script's
   folder each time, with formatting. Images next to it (a relative path
   such as `docs/panel.png`) are served from that folder, and no extra
-  download is needed.
+  download is needed. Markdown tables take their column proportions from
+  trailing whitespace in the header row: `| Argument | Description   |` makes
+  the description column three times as wide as the argument column. The extra
+  whitespace is not displayed. Cells wrap long text, and tables scroll
+  horizontally on narrow screens instead of squeezing the columns further.
 
 ### Search
 
@@ -656,7 +668,7 @@ curl -b cookies.txt \
 
 ### Read-only routes
 
-| Method and route | Purpose |
+| Method and route | Purpose  |
 |-|-|
 | `GET /api/status` | Runtime summary: refresh state, active config, SOCKS address, config count, next refresh time and alerts. |
 | `GET /api/configs` | Current config rows and their score, check, speed-test, credibility and selection data. Returns `rev` and `configs`. |
@@ -671,7 +683,7 @@ All action routes below use `POST` with a JSON object. A config can be named
 with a single `key` or a `keys` array. Operations on blocked and deprived
 configs also accept `{"all":true}`.
 
-| Route | Body | Purpose |
+| Route   | Body   | Purpose       |
 |-|-|-|
 | `/api/login` | `{"password":"..."}` | Create a session cookie. |
 | `/api/settings` | `{"text":"...settings.toml contents..."}` | Validate, save and apply settings. |

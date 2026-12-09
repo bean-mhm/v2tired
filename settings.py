@@ -53,6 +53,7 @@ DEFAULT_RECHECK_INTERVAL_MIN: int = 1
 DEFAULT_CRISIS_TIMEOUT_MIN: int = 30
 DEFAULT_CRISIS_CHECK_URL: str = "https://www.google.com/generate_204"
 DEFAULT_CRISIS_CHECK_STATUS_CODE: int = 204
+DEFAULT_CHECK_CRISIS_URLS_DURING_REFRESH: bool = True
 DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
 DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN: float = 30.0
 DEFAULT_N_CREDIBILITY_WINDOWS: int = 48
@@ -102,6 +103,10 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f'  {{ url = "{DEFAULT_CRISIS_CHECK_URL}", '
         f"status_code = {DEFAULT_CRISIS_CHECK_STATUS_CODE} }},",
         "]",
+        (
+            "check_crisis_urls_during_refresh = "
+            f"{str(DEFAULT_CHECK_CRISIS_URLS_DURING_REFRESH).lower()}"
+        ),
         f"max_checks_per_refresh = {DEFAULT_MAX_CHECKS_PER_REFRESH}",
         "credibility_window_duration_min = "
         f"{DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN}",
@@ -222,6 +227,7 @@ class Settings:
     recheck_interval_min: float
     crisis_timeout_min: float
     crisis_check_urls: list
+    check_crisis_urls_during_refresh: bool
     max_checks_per_refresh: int
     credibility_window_duration_min: float
     n_credibility_windows: int
@@ -252,6 +258,7 @@ KNOWN_KEYS: dict = {
         "recheck_interval_min",
         "crisis_timeout_min",
         "crisis_check_urls",
+        "check_crisis_urls_during_refresh",
         "max_checks_per_refresh",
         "n_credibility_windows",
         "max_consecutive_fails",
@@ -302,6 +309,9 @@ OPTIONAL_KEYS: dict = {
                 "status_code": DEFAULT_CRISIS_CHECK_STATUS_CODE,
             },
         ],
+        "check_crisis_urls_during_refresh": (
+            DEFAULT_CHECK_CRISIS_URLS_DURING_REFRESH
+        ),
         "max_checks_per_refresh": DEFAULT_MAX_CHECKS_PER_REFRESH,
         "credibility_window_duration_min": (
             DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN
@@ -498,10 +508,12 @@ def parse_check_url(item: dict, where: str) -> CheckUrl:
     )
 
 
-def parse_check_urls(configs: dict, key: str) -> list:
-    """parse a non-empty list of check-URL tables from [configs]."""
+def parse_check_urls(
+    configs: dict, key: str, allow_empty: bool = False
+) -> list:
+    """parse a list of check-URL tables from [configs]."""
     value = read_value(configs, "configs", key, "list")
-    if not value:
+    if not value and not allow_empty:
         raise SettingsError(
             f"[configs] '{key}' must contain at least one table"
         )
@@ -794,7 +806,10 @@ def parse_settings_text(
     # each check/speed-test list uses the same table format
     check_urls = parse_check_urls(configs, "check_urls")
     crisis_check_urls = parse_check_urls(
-        configs, "crisis_check_urls"
+        configs, "crisis_check_urls", allow_empty=True
+    )
+    check_crisis_urls_during_refresh = read_value(
+        configs, "configs", "check_crisis_urls_during_refresh", "bool"
     )
     speed_test_urls = parse_check_urls(configs, "speed_test_urls")
     xray = parse_xray_extras(data)
@@ -864,6 +879,7 @@ def parse_settings_text(
         recheck_interval_min=recheck,
         crisis_timeout_min=crisis_timeout,
         crisis_check_urls=crisis_check_urls,
+        check_crisis_urls_during_refresh=check_crisis_urls_during_refresh,
         max_checks_per_refresh=max_checks,
         n_credibility_windows=credibility_windows,
         max_consecutive_fails=max_consecutive_fails,

@@ -329,8 +329,19 @@
       box-shadow: var(--shadow); padding: 14px; margin: 0 0 22px; }
     .card-head { display: flex; align-items: center;
       justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-    .card-head.end { justify-content: flex-end; }
     .card-tools { display: flex; gap: 10px; }
+    details.card > summary { display: flex; align-items: center; gap: 10px; }
+    details.card > summary::before {
+      content: ""; flex: none; width: 0; height: 0;
+      border-left: 7px solid currentColor;
+      border-top: 5px solid transparent;
+      border-bottom: 5px solid transparent;
+      transition: transform 0.12s ease;
+    }
+    details.card[open] > summary::before { transform: rotate(90deg); }
+    .card-summary { display: flex; align-items: center; flex: 1;
+      justify-content: space-between; gap: 12px; min-width: 0; }
+    .card-summary .card-tools { flex: none; }
     .hint { color: var(--mute); font-size: 13px; margin: 0 0 10px; }
     .error { margin-top: 12px; padding: 10px 12px; background: var(--pop);
       color: var(--on-pop); border: var(--bd) solid var(--ink);
@@ -435,8 +446,12 @@
     .md hr { border: 0; border-top: var(--bd) solid var(--ink);
       margin: 22px 0; }
     .md img { max-width: 100%; height: auto; }
-    .md table { table-layout: auto; width: max-content; min-width: 100%; }
-    .md th { cursor: default; white-space: normal; }
+    .md table { table-layout: fixed; width: 100%; min-width: 560px; }
+    .md th, .md td {
+      white-space: normal; overflow-wrap: anywhere; vertical-align: middle;
+      text-align: left;
+    }
+    .md th { cursor: default; }
     .md tbody tr:last-child td { border-bottom: 0; }
 
     /* narrow screens */
@@ -588,6 +603,15 @@ const SCOPES = {
 
 function scope_of(element) {
     return SCOPES[element.dataset.scope] || SCOPES.main;
+}
+
+// actions in a card header work even while the card is collapsed; the ones
+// that show something inside it open the card first
+function open_card(element) {
+    const card = element.closest("details.card");
+    if (card) {
+        card.open = true;
+    }
 }
 
 function esc(text) {
@@ -1960,9 +1984,9 @@ function render_archive_scope(scope) {
         return;
     }
     const label = state.selecting ? "cancel selection" : "select configs";
-    const summary = $("#" + scope.name + "-summary");
-    if (summary) {
-        summary.textContent = scope.name + " configs (" +
+    const title = $("#" + scope.name + "-title");
+    if (title) {
+        title.textContent = scope.name + " configs (" +
             state.rows.length + ")";
     }
     box.innerHTML = archive_table_html(scope);
@@ -2040,20 +2064,21 @@ function log_level_html(level) {
 }
 
 // the blocked or deprived configs: a collapsible card with the select,
-// "undo all" and search buttons above the table
+// "undo all" and search buttons in the title row
 function archive_card_html(name, count) {
     const attrs = 'data-scope="' + name + '"';
     const all_action = name === "blocked" ? "unblock-all" : "undeprive-all";
     return '<details class="card"><summary id="' + name + '-summary">' +
-        name + " configs (" + count + ")</summary>" +
-        '<div style="margin-top:12px">' +
-        '<div class="card-head end"><div class="card-tools">' +
+        '<span class="card-summary"><span id="' + name + '-title">' +
+        name + " configs (" + count + ')</span>' +
+        '<span class="card-tools">' +
         btn("select-configs", "select", "select configs", "",
             'id="' + name + '-select" ' + attrs + ' aria-pressed="false"') +
         btn(all_action, "undo", all_action.replace("-", " ")) +
         btn("card-search", "search", "search " + name + " configs", "",
             attrs) +
-        "</div></div>" +
+        "</span></span></summary>" +
+        '<div style="margin-top:12px">' +
         '<div class="card-search" id="' + name + '-search" hidden>' +
         '<input type="text" id="' + name + '-query" autocomplete="off" ' +
         'placeholder="search by name or share link">' +
@@ -2104,16 +2129,17 @@ async function show_settings() {
         'autocomplete="off"></textarea></div>' +
         '<div id="settings-error" class="error" hidden></div></section>' +
         '<details class="card"><summary id="local-summary">' +
-        'local configs</summary><div style="margin-top:12px">' +
-        '<p class="hint">always included in every refresh. stored in ' +
-        'local-configs.txt</p>' +
-        '<div class="card-head end"><div class="card-tools">' +
+        '<span class="card-summary"><span id="local-title">' +
+        'local configs</span><span class="card-tools">' +
         btn("select-configs", "select", "select configs", "",
             'id="local-select" data-scope="local" aria-pressed="false"') +
         btn("local-add", "plus", "add share links") +
         btn("card-search", "search", "search local configs", "",
             'data-scope="local"') +
-        "</div></div>" +
+        "</span></span></summary>" +
+        '<div style="margin-top:12px">' +
+        '<p class="hint">always included in every refresh. stored in ' +
+        'local-configs.txt</p>' +
         '<div class="card-search" id="local-search" hidden>' +
         '<input type="text" id="local-query" autocomplete="off" ' +
         'placeholder="search by name or share link">' +
@@ -2195,9 +2221,9 @@ function render_local() {
     if (!box) {
         return;
     }
-    const summary = $("#local-summary");
-    if (summary) {
-        summary.textContent = "local configs (" + S.local.rows.length + ")";
+    const title = $("#local-title");
+    if (title) {
+        title.textContent = "local configs (" + S.local.rows.length + ")";
     }
 
     // the toggle button of the settings shows whether the mode is on
@@ -2665,9 +2691,10 @@ function md_quote_html(inner, ctx) {
         "</div>";
 }
 
-// cells of a table row. \| is a pipe inside a cell
-function md_split_row(line) {
-    let text = line.trim();
+// cells of a table row. \| is a pipe inside a cell. header cells keep their
+// trailing whitespace, which encodes the column width proportions.
+function md_split_row(line, keep_trailing = false) {
+    let text = keep_trailing ? line.trimStart() : line.trim();
     if (text.startsWith("|")) {
         text = text.slice(1);
     }
@@ -2678,45 +2705,60 @@ function md_split_row(line) {
             cell += "|";
             i++;
         } else if (text[i] === "|") {
-            cells.push(cell.trim());
+            cells.push(keep_trailing ? cell.trimStart() : cell.trim());
             cell = "";
         } else {
             cell += text[i];
         }
     }
     if (cell.trim()) {
-        cells.push(cell.trim());
+        cells.push(keep_trailing ? cell.trimStart() : cell.trim());
     }
     return cells;
 }
 
 function md_table(lines, start, ctx) {
-    const head = md_split_row(lines[start]);
+    const raw_head = md_split_row(lines[start], true);
     const marks = md_split_row(lines[start + 1]);
-    if (head.length !== marks.length) {
+    if (raw_head.length !== marks.length) {
         return null;
     }
-    const aligns = marks.map((mark) => {
-        if (mark.startsWith(":") && mark.endsWith(":")) {
-            return "center";
-        }
-        return mark.endsWith(":") ? "right" : (mark.startsWith(":") ?
-            "left" : "");
+    const head = raw_head.map((text) => text.trim());
+    const widths = raw_head.map((text) => {
+        const trailing = (/\s*$/.exec(text) || [""])[0].length;
+        return Math.max(1, trailing);
     });
-    const cell = (tag, text, index) => "<" + tag +
-        (aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "") +
-        ">" + md_inline(text, ctx) + "</" + tag + ">";
+    const cell = (tag, html) => "<" + tag + ">" + html + "</" + tag + ">";
+    const head_html = head.map((text) => md_inline(text, ctx));
     const rows = [];
     let next = start + 2;
     while (next < lines.length && lines[next].trim() &&
         lines[next].includes("|") && !md_starts_block(lines[next])) {
         const cells = md_split_row(lines[next]);
         rows.push("<tr>" + head.map((_, index) =>
-            cell("td", cells[index] || "", index)).join("") + "</tr>");
+            cell("td", md_inline(cells[index] || "", ctx))).join("") +
+            "</tr>");
         next++;
     }
-    const html = '<div class="table-wrap"><table><thead><tr>' +
-        head.map((text, index) => cell("th", text, index)).join("") +
+
+    // the colgroup fixes each column's share of the table width. the header
+    // whitespace sets the proportions; when the table cannot get narrower
+    // than its balanced minimum, the wrapper scrolls horizontally instead
+    // of squeezing the columns further.
+    const total = widths.reduce((sum, width) => sum + width, 0);
+    let used = 0;
+    const cols = widths.map((width, index) => {
+        const percent = index === widths.length - 1 ?
+            100 - used :
+            Math.round((100 * width / total) * 10000) / 10000;
+        used += percent;
+        return '<col style="width:' + percent.toFixed(4) + '%">';
+    }).join("");
+    const min_width = Math.max(560, head.length * 88);
+    const html = '<div class="table-wrap"><table style="min-width:' +
+        min_width + 'px"><colgroup>' + cols +
+        '</colgroup><thead><tr>' +
+        head.map((_, index) => cell("th", head_html[index])).join("") +
         "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
     return {html: html, next: next};
 }
@@ -3086,6 +3128,7 @@ const ACTIONS = {
     "local-add": show_add_dialog,
     "card-search": (el) => {
         const scope = scope_of(el);
+        open_card(el);
         const box = $("#" + scope.name + "-search");
         box.hidden = !box.hidden;
         if (!box.hidden) {
@@ -3176,6 +3219,7 @@ const ACTIONS = {
     },
     "select-configs": (el) => {
         const scope = scope_of(el);
+        open_card(el);
         scope.state.selecting = !scope.state.selecting;
         scope.state.selected.clear();
         scope.render();
@@ -3403,6 +3447,11 @@ document.addEventListener("click", (event) => {
     hide_tip();
     if (!target) {
         return;
+    }
+    // the action buttons of a card live in its <summary>; do not also
+    // toggle the card when one of them is pressed
+    if (target.closest("summary")) {
+        event.preventDefault();
     }
     const action = target.dataset.action;
     if (had_menu && target === anchor) {
