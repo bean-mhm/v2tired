@@ -6,6 +6,32 @@
   <title>v2tired</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
+    *, *::before, *::after, *::backdrop {
+      box-sizing: border-box;
+    }
+    * {
+      border: 0 solid;
+      border-radius: 0;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html {
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
+    }
+    body {
+      line-height: 1.5;
+    }
+    img, picture, video, canvas, svg {
+      display: block;
+      max-width: 100%;
+    }
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
     @font-face {
       font-family: "Lato"; font-weight: 400; font-style: normal;
       font-display: swap; src: url("/fonts/Lato/Lato-Regular.ttf");
@@ -23,9 +49,7 @@
       font-family: "Space Mono"; font-weight: 700; font-style: normal;
       font-display: swap; src: url("/fonts/SpaceMono/SpaceMono-Bold.ttf");
     }
-    * {
-        -webkit-tap-highlight-color: transparent;
-    }
+
     :root {
       --sans: "Lato", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       --mono: "Space Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -57,11 +81,7 @@
       --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
       --shadow-ink: #303030;
     }
-    * { border-radius: 0; }
-    *, *::before, *::after {
-      box-sizing: border-box;
-    }
-    html { -webkit-text-size-adjust: 100%; }
+
     body {
       margin: 0; background: var(--paper); color: var(--ink);
       font: 15px/1.4 var(--sans);
