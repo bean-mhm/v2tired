@@ -57,7 +57,10 @@
       --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
       --shadow-ink: #303030;
     }
-    * { box-sizing: border-box; border-radius: 0; }
+    * { border-radius: 0; }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
     html { -webkit-text-size-adjust: 100%; }
     body {
       margin: 0; background: var(--paper); color: var(--ink);
