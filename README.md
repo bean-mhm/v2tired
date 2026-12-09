@@ -578,12 +578,9 @@ Log in with the panel password, then:
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
-  block all selected configs. The selection bar appears as soon as selection
-  mode starts. Shift-click a row checkbox to select the inclusive range from
-  the last selected row, provided both rows are on the same page. Selected
-  configs stay at the top of the list (below the active config, above the
-  pinned ones) until you unselect them. Clearing the selection hides the
-  checkboxes and the selection bar.
+  block all selected configs. Selected configs stay at the top of the list
+  (below the active config, above the pinned ones) until you unselect them.
+  Clearing the selection hides the checkboxes and the selection bar.
 
 - The main menu can start or cancel a refresh, show logs, clear everything
   and refresh, clear every config whose latest check failed, copy working

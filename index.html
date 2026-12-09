@@ -534,7 +534,6 @@ function table_state() {
         rows: [], query: "", regex: false, regex_hit: null,
         regex_seq: 0, regex_timer: null, page: 1,
         selected: new Set(), selecting: false,
-        last_selected_key: null, last_selected_page: null
     };
 }
 
@@ -548,8 +547,6 @@ function reset_table_state(state) {
     state.page = 1;
     state.selected = new Set();
     state.selecting = false;
-    state.last_selected_key = null;
-    state.last_selected_page = null;
 }
 
 const S = {
@@ -565,7 +562,6 @@ const S = {
     deprived_loading: false,
     local: table_state(),
     table_html: null, selected: new Set(), selecting: false,
-    last_selected_key: null, last_selected_page: null
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -1551,6 +1547,28 @@ function visible_configs() {
     }).map((pair) => pair[0]);
 }
 
+function selection_order(scope) {
+    const matcher = make_matcher(scope.state);
+    const rows = scope.items().filter(matcher.test);
+    if (scope.name !== "main") {
+        return rows;
+    }
+
+    // rank configs by the chosen sort, without active/selected/pinned priority.
+    const direction = S.sort_dir;
+    return rows.map((item, index) => [item, index]).sort((a, b) => {
+        const left = sort_value(a[0]);
+        const right = sort_value(b[0]);
+        if (left < right) {
+            return -direction;
+        }
+        if (left > right) {
+            return direction;
+        }
+        return a[1] - b[1];
+    }).map((pair) => pair[0]);
+}
+
 function selected_items(scope) {
     return scope.items().filter((item) => scope.state.selected.has(item.key));
 }
@@ -1571,8 +1589,6 @@ function set_selected(state, keys, on) {
     });
     if (had_selection && !state.selected.size) {
         state.selecting = false;
-        state.last_selected_key = null;
-        state.last_selected_page = null;
     }
 }
 
@@ -1585,8 +1601,6 @@ function prune_selection(state, items) {
     );
     if (had_selected && !state.selected.size) {
         state.selecting = false;
-        state.last_selected_key = null;
-        state.last_selected_page = null;
     }
 }
 
@@ -3119,8 +3133,6 @@ async function archive_selected(scope) {
     if (data) {
         scope.state.selected.clear();
         scope.state.selecting = false;
-        scope.state.last_selected_key = null;
-        scope.state.last_selected_page = null;
         toast(label + " " + count_noun(
             data.count, "config"
         ));
@@ -3240,34 +3252,21 @@ const ACTIONS = {
         const scope = scope_of(el);
         const state = scope.state;
         const key = row_key(el);
-        const rows = scope.rows();
-        const start = (state.page - 1) * N_ENTRIES_PER_PAGE;
-        const page_rows = rows.slice(
-            start, start + N_ENTRIES_PER_PAGE
-        );
-        const anchor_index = page_rows.findIndex(
-            (item) => item.key === state.last_selected_key
-        );
-        const target_index = page_rows.findIndex(
-            (item) => item.key === key
-        );
-        const can_extend = event.shiftKey &&
-            state.last_selected_page === state.page &&
-            anchor_index >= 0 && target_index >= 0;
-        if (can_extend) {
-            const first = Math.min(anchor_index, target_index);
-            const last = Math.max(anchor_index, target_index);
-            const range = page_rows.slice(first, last + 1);
-            set_selected(state, range.map((item) => item.key), true);
+        if (event.shiftKey) {
+            const rows = selection_order(scope);
+            const target_index = rows.findIndex(
+                (item) => item.key === key
+            );
+            if (target_index >= 0) {
+                const prefix = rows.slice(0, target_index + 1);
+                set_selected(
+                    state, prefix.map((item) => item.key), true
+                );
+            } else {
+                set_selected(state, [key], el.checked);
+            }
         } else {
             set_selected(state, [key], el.checked);
-        }
-        if (el.checked || can_extend) {
-            state.last_selected_key = key;
-            state.last_selected_page = state.page;
-        } else if (state.last_selected_key === key) {
-            state.last_selected_key = null;
-            state.last_selected_page = null;
         }
         scope.render();
     },
@@ -3284,8 +3283,6 @@ const ACTIONS = {
         const scope = scope_of(el);
         scope.state.selected.clear();
         scope.state.selecting = false;
-        scope.state.last_selected_key = null;
-        scope.state.last_selected_page = null;
         scope.render();
     },
     "select-configs": (el) => {
@@ -3293,8 +3290,6 @@ const ACTIONS = {
         open_card(el);
         scope.state.selecting = !scope.state.selecting;
         scope.state.selected.clear();
-        scope.state.last_selected_key = null;
-        scope.state.last_selected_page = null;
         scope.render();
     },
     "selection-menu": (el) => {
@@ -3359,8 +3354,6 @@ const ACTIONS = {
                 if (data) {
                     scope.state.selected.clear();
                     scope.state.selecting = false;
-                    scope.state.last_selected_key = null;
-                    scope.state.last_selected_page = null;
                     toast("removed " + count_noun(
                         data.count, "config"
                     ));
@@ -3381,8 +3374,6 @@ const ACTIONS = {
                 if (data) {
                     S.selected.clear();
                     S.selecting = false;
-                    S.last_selected_key = null;
-                    S.last_selected_page = null;
                     toast("blocked " + count_noun(data.count, "config"));
                 }
             });
@@ -3487,8 +3478,6 @@ const ACTIONS = {
         if (data) {
             S.blocked.selected.clear();
             S.blocked.selecting = false;
-            S.blocked.last_selected_key = null;
-            S.blocked.last_selected_page = null;
             await load_archives();
         }
     },
@@ -3503,8 +3492,6 @@ const ACTIONS = {
         if (data) {
             S.deprived.selected.clear();
             S.deprived.selecting = false;
-            S.deprived.last_selected_key = null;
-            S.deprived.last_selected_page = null;
             await load_archives();
         }
     },
