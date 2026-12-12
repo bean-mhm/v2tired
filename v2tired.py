@@ -548,7 +548,9 @@ def format_speed(speed: float) -> str:
     return "%.2f %s" % (speed, units[index])
 
 
-def speed_test_config(config: Config, cfg: Settings) -> bool:
+def speed_test_config(
+    config: Config, cfg: Settings, in_refresh: bool = False
+) -> bool:
     """download every speed test URL; return true when all succeed."""
     try:
         outbound = outbound_from_link(config.share_link, cfg)
@@ -583,7 +585,7 @@ def speed_test_config(config: Config, cfg: Settings) -> bool:
             return False
         with STATE_LOCK:
             update_config_score(
-                config, cfg, speed_test_passed=False
+                config, cfg, speed_test_passed=False, in_refresh=in_refresh
             )
             bump_rev()
         return False
@@ -1476,9 +1478,12 @@ def update_config_score(
     during an outage, refresh checks are recorded temporarily. a crisis
     restores the pre-refresh credibility state afterwards.
 
+    a failed speed test counts as a failed check: it fails the check time,
+    adds a consecutive failure, and makes the credibility window fail.
+
     pruning is not done here: refresh pruning happens when the refresh
-    ends, recheck pruning when a recheck fails, and check pruning when the
-    user asks for checks.
+    ends, recheck pruning when a recheck fails, and speed-test pruning in
+    the caller after the tests finish.
     """
     if check_result is not None:
         ok, check_time = check_result
@@ -1498,15 +1503,28 @@ def update_config_score(
 
     if speed_test_passed is not None:
         config.speed_test_attempted = True
-        if config.checked and config.check_time >= 999.0:
+        if not speed_test_passed:
+            # a failed speed test fails the latest check too: it is recorded
+            # as a failed check, counts towards consecutive failures, and the
+            # callers prune configs that reached max_consecutive_fails
             config.speed = 0.0
             config.speed_test_passed = False
+            config.checked = True
+            config.check_time = 999.0
+            if in_refresh or credibility_windows_frozen_since_s is None:
+                advance_config_credibility_window(config, cfg)
+                config.credibility_window_checked = True
+                config.credibility_window_failed = True
+                config.consecutive_fails += 1
         else:
-            config.speed_test_passed = speed_test_passed
-            if not speed_test_passed:
+            if config.checked and config.check_time >= 999.0:
+                # the latest check failed, so this result is not usable
                 config.speed = 0.0
-            elif speed is not None:
-                config.speed = speed
+                config.speed_test_passed = False
+            else:
+                config.speed_test_passed = True
+                if speed is not None:
+                    config.speed = speed
 
 
 def check_task(config: Config, cfg: Settings) -> None:
@@ -1663,17 +1681,20 @@ def run_checks(
     return snapshot, crisis, previous_states
 
 
-def speed_task(config: Config, cfg: Settings) -> None:
+def speed_task(
+    config: Config, cfg: Settings, in_refresh: bool = False
+) -> None:
     """one unit of the speed test loop."""
     global refresh_done
     if aborted():
         return
     try:
-        speed_test_config(config, cfg)
+        speed_test_config(config, cfg, in_refresh=in_refresh)
     except Exception:
         LOG.exception("unexpected error during a speed test")
     with STATE_LOCK:
-        refresh_done += 1
+        if in_refresh:
+            refresh_done += 1
         bump_rev()
 
 
@@ -1682,24 +1703,30 @@ def run_speed_tests(
     checked: list,
     limit: int | None = None,
     phase: str = "speed testing",
-) -> None:
-    """speed test the best scoring configs that passed this refresh."""
+    in_refresh: bool = False,
+) -> list:
+    """speed test the best scoring configs among the given checked ones."""
     global refresh_phase, refresh_done, refresh_total
     if limit is None:
         limit = cfg.top_configs_to_speed_test_after_refresh
     if limit <= 0:
-        return
+        return []
     with STATE_LOCK:
         passed = [c for c in checked if c.check_time < 999.0]
         passed.sort(key=lambda item: -item.score())
         candidates = passed[:limit]
-        refresh_phase = phase
-        refresh_done, refresh_total = 0, len(candidates)
+        if in_refresh:
+            refresh_phase = phase
+            refresh_done, refresh_total = 0, len(candidates)
         bump_rev()
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
-        futures = [pool.submit(speed_task, item, cfg) for item in candidates]
+        futures = [
+            pool.submit(speed_task, item, cfg, in_refresh)
+            for item in candidates
+        ]
         for future in futures:
             future.result()
+    return candidates
 
 
 def manual_check(
@@ -1732,6 +1759,10 @@ def manual_check(
         speed_passed = None
         if with_speed:
             speed_passed = speed_test_config(config, cfg)
+            with STATE_LOCK:
+                # a failed speed test counts as a failed check
+                prune_failed_configs(cfg)
+                bump_rev()
             if speed_passed:
                 text += ", " + format_speed(config.speed)
             else:
@@ -1767,7 +1798,7 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
             if result is None:
                 continue
             check_passed, speed_passed = result
-            if check_passed:
+            if check_passed and (not with_speed or speed_passed is True):
                 passed_checks += 1
             if speed_passed is True:
                 passed_speed_tests += 1
@@ -1781,6 +1812,76 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
         )
     parts.append(f"{len(found) - passed_checks} failed")
     push_alert("info", ", ".join(parts))
+
+
+def speed_test_top(count: int, activate_fastest: bool) -> None:
+    """speed test the best scoring working configs.
+
+    optionally activate the fastest config among the tested ones that
+    passed, unless every tested config failed its speed test.
+    """
+    with STATE_LOCK:
+        cfg = settings
+        working = [
+            item for item in configs
+            if item.checked and item.check_time < 999.0
+        ]
+        working.sort(key=lambda item: (-item.score(), item.check_time))
+        candidates = working[:count]
+        working_total = len(working)
+    if not candidates:
+        LOG.info("no working configs to speed test")
+        push_alert("info", "no working configs to speed test")
+        return
+    LOG.info(
+        "speed testing the top %s of %s",
+        count_noun(len(candidates), "config"),
+        count_noun(working_total, "working config"),
+    )
+    tested = run_speed_tests(cfg, candidates, limit=len(candidates))
+    if aborted():
+        LOG.info("speed tests were canceled; not picking a fastest config")
+        return
+    if not tested:
+        LOG.info("no configs were speed tested")
+        push_alert("info", "no configs were speed tested")
+        return
+    with STATE_LOCK:
+        prune_failed_configs(cfg)
+        present = {item.key for item in configs}
+        fastest = max(
+            (
+                item for item in tested
+                if item.speed_test_passed and item.key in present
+            ),
+            key=lambda item: item.speed,
+            default=None,
+        )
+        fastest_key = fastest.key if fastest is not None else None
+    activated = False
+    if activate_fastest and fastest_key is not None:
+        try:
+            activated = activate_config(fastest_key)
+        except KeyError:
+            activated = False
+        if not activated:
+            deactivate_config()
+            LOG.warning(
+                "could not activate the fastest config after speed tests"
+            )
+    passed = sum(1 for item in tested if item.speed_test_passed)
+    text = (
+        f"speed tested {count_noun(len(tested), 'config')}: "
+        f"{count_noun(passed, 'passed speed test')}"
+    )
+    if activated and fastest is not None:
+        text += (
+            f", activated '{fastest.name}' ({format_speed(fastest.speed)})"
+        )
+    elif activate_fastest and fastest_key is None:
+        text += ", no tested config passed"
+    LOG.info("%s", text)
+    push_alert("info", text)
 
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
@@ -1875,13 +1976,10 @@ def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
     ):
         return True
     try:
-        passed = check_direct_urls(cfg.crisis_check_urls, cfg)
+        return check_direct_urls(cfg.crisis_check_urls, cfg)
     except Exception:
         LOG.exception("direct crisis check failed %s", phase)
         return False
-    if not passed:
-        LOG.warning("direct crisis check failed %s", phase)
-    return passed
 
 
 def cancel_refresh_for_crisis(
@@ -1896,8 +1994,7 @@ def cancel_refresh_for_crisis(
             snapshot, previous_states, reset_unsnapshotted=True
         )
     LOG.warning(
-        "crisis: direct crisis_check_urls failed %s; refresh canceled",
-        phase,
+        "direct crisis_check_urls failed %s; refresh canceled", phase
     )
     push_alert("warning", "direct crisis check failed; refresh canceled")
     CANCEL_REFRESH.set()
@@ -1994,21 +2091,23 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
                     snapshot, crisis, _check_states = run_checks(cfg)
                     if not aborted():
                         if not crisis:
-                            run_speed_tests(cfg, snapshot)
+                            run_speed_tests(cfg, snapshot, in_refresh=True)
                         if network_is_disconnected():
                             cancel_refresh_for_network()
 
-        if not check_refresh_crisis_urls(cfg, "at refresh end"):
-            if not crisis_probe_failed:
+        # a start check that failed already canceled the refresh; do not
+        # check the same crisis URLs again at the end
+        if not crisis_probe_failed and not aborted():
+            if not check_refresh_crisis_urls(cfg, "at refresh end"):
+                crisis_probe_failed = True
                 cancel_refresh_for_crisis(
                     pre_refresh_snapshot,
                     pre_refresh_states,
                     "at refresh end",
                 )
-            crisis_probe_failed = True
-        elif not aborted():
-            finish_refresh(cfg, crisis=crisis)
-            crisis_to_enter = crisis and recheck_triggered
+            else:
+                finish_refresh(cfg, crisis=crisis)
+                crisis_to_enter = crisis and recheck_triggered
 
         with STATE_LOCK:
             network_canceled = refresh_network_canceled
@@ -2021,8 +2120,6 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
                     pre_refresh_states,
                     reset_unsnapshotted=True,
                 )
-            crisis_to_enter = True
-        if crisis_probe_failed:
             crisis_to_enter = True
     finally:
         watch_stop.set()
@@ -2138,6 +2235,59 @@ def enter_crisis(cfg: Settings) -> None:
     )
 
 
+def best_working_configs(exclude_key: str | None = None) -> list:
+    """configs whose latest check passed, best score first."""
+    with STATE_LOCK:
+        rows = [
+            item for item in configs
+            if item.key != exclude_key
+            and item.checked and item.check_time < 999.0
+        ]
+        rows.sort(key=lambda item: (-item.score(), item.check_time))
+        return rows
+
+
+def recheck_one(config: Config, cfg: Settings) -> bool | None:
+    """check one config during a recheck; None when the check was aborted."""
+    result = check_config_link(config.share_link, cfg)
+    if result is None:
+        return None
+    with STATE_LOCK:
+        update_config_score(config, cfg, check_result=result)
+        if not result[0]:
+            prune_failed_configs(cfg)
+        bump_rev()
+    return result[0]
+
+
+def activate_replacement(config: Config) -> bool:
+    """switch to a config that just passed its check."""
+    try:
+        started = activate_config(config.key)
+    except KeyError:
+        started = False
+    if not started:
+        deactivate_config()
+        LOG.warning("could not activate replacement config '%s'", config.name)
+    return started
+
+
+def recheck_replacements(
+    cfg: Settings, exclude_key: str | None
+) -> bool | None:
+    """check the two best working configs and switch to the first one that
+    passes. None means the check was aborted."""
+    for config in best_working_configs(exclude_key)[:2]:
+        passed = recheck_one(config, cfg)
+        if passed is None:
+            return None
+        if passed and activate_replacement(config):
+            return True
+        if not passed:
+            LOG.info("replacement config '%s' failed its check", config.name)
+    return False
+
+
 def recheck_active() -> None:
     """recheck the active config or find one when the proxy is inactive."""
     global crisis_until_s, crisis_paused_since_s
@@ -2147,32 +2297,17 @@ def recheck_active() -> None:
         if refresh_running and CANCEL_REFRESH.is_set():
             return
         in_crisis = crisis_until_s is not None
-        if not in_crisis:
-            link, key, name = active_link, active_key, active_name
-            busy = refresh_running
-            select_best = auto_select
-            active_config = find_config(key) if link else None
+        link, key, name = active_link, active_key, active_name
+        busy = refresh_running
+        select_best = auto_select
+        active_config = find_config(key) if link else None
 
-            # the latest check of the active config failed
-            active_failed = (
-                active_config is not None
-                and active_config.checked
-                and active_config.check_time >= 999.0
-            )
-            if not link:
-                best = (
-                    max(configs, key=lambda item: item.score())
-                    if configs else None
-                )
-            elif busy and active_failed:
-                # the failed active config must not pick itself again
-                best = max(
-                    (item for item in configs if item is not active_config),
-                    key=lambda item: item.score(),
-                    default=None,
-                )
-            else:
-                best = None
+        # the latest check of the active config failed
+        active_failed = (
+            active_config is not None
+            and active_config.checked
+            and active_config.check_time >= 999.0
+        )
     if in_crisis:
         crisis_check_passed = False
         if cfg.crisis_check_urls:
@@ -2193,104 +2328,37 @@ def recheck_active() -> None:
                     request_refresh()
         return
     if busy:
-        # no active config, or its latest check failed
-        if (not link or active_failed) and select_best and best is not None:
-            try:
-                started = activate_config(best.key)
-            except KeyError:
-                started = False
-            if not started:
-                deactivate_config()
-                LOG.warning(
-                    "could not activate the best-scoring config '%s' "
-                    "during refresh",
-                    best.name,
-                )
+        # while a refresh runs, only replace an active config that failed,
+        # and only when auto select is on
+        if (
+            (active_config is not None and not active_failed)
+            or not select_best
+        ):
+            return
+        recheck_replacements(cfg, key)
         return
 
-    if not link:
-        if best is not None:
-            LOG.info(
-                "no active config; checking the best-scoring config '%s'",
-                best.name,
-            )
-            result = check_config_link(best.share_link, cfg)
-            if result is None:
-                return
-            with STATE_LOCK:
-                update_config_score(best, cfg, check_result=result)
-                if not result[0]:
-                    prune_failed_configs(cfg)
-                bump_rev()
-            if result[0]:
-                try:
-                    started = activate_config(best.key)
-                except KeyError:
-                    started = False
-                if started:
-                    return
-                deactivate_config()
-                LOG.warning(
-                    "the best-scoring config '%s' passed its check but "
-                    "could not be activated",
-                    best.name,
-                )
-            else:
-                LOG.warning(
-                    "the best-scoring config '%s' failed its check", best.name
-                )
-        LOG.info("no working config is active, starting a refresh")
-        push_alert("info", "no working config is active, refreshing")
-        request_refresh(recheck_triggered=True)
-        return
-
-    outcome = check_config_link(link, cfg)
-    if outcome is None:
-        return
-    with STATE_LOCK:
-        active_config = find_config(key)
-        if active_config is not None:
-            update_config_score(
-                active_config, cfg, check_result=outcome
-            )
-            if not outcome[0]:
-                prune_failed_configs(cfg)
-            bump_rev()
-        if outcome[0]:
+    if active_config is not None:
+        passed = recheck_one(active_config, cfg)
+        if passed is None:
+            return
+        if passed:
             LOG.info("active config still working: '%s'", name)
             return
         LOG.warning("active config '%s' no longer working", name)
-        others = [
-            item
-            for item in configs
-            if item.key != key and item.checked and item.check_time < 999.0
-        ]
-        best = (
-            max(others, key=lambda item: item.score())
-            if others else None
-        )
+    elif link:
+        LOG.warning("active config '%s' is not in the config list", name)
+    else:
+        LOG.info("no active config; checking the best-scoring config")
 
-    # try the best other config that passed its last check
-    if best is not None:
-        result = check_config_link(best.share_link, cfg)
-        if result is None:
-            return
-        with STATE_LOCK:
-            update_config_score(best, cfg, check_result=result)
-            if not result[0]:
-                prune_failed_configs(cfg)
-            bump_rev()
-        if result[0]:
-            try:
-                started = activate_config(best.key)
-            except KeyError:
-                started = False
-            if started:
-                return
-            deactivate_config()
-            LOG.warning("could not activate replacement config '%s'", best.name)
+    switched = recheck_replacements(cfg, key)
+    if switched is None or switched:
+        return
     LOG.info("no working replacement found, starting a refresh")
-    push_alert("info", "active config failed, refreshing")
+    if link:
+        push_alert("info", "active config failed, refreshing")
+    else:
+        push_alert("info", "no working config is active, refreshing")
     request_refresh(recheck_triggered=True)
 
 
@@ -2735,6 +2803,28 @@ def api_check(body: dict) -> dict:
     return {"ok": True, "count": len(found)}
 
 
+def api_speed_test_top(body: dict) -> dict:
+    """speed test the best scoring working configs in the background."""
+    try:
+        wanted = int(body.get("count", 0))
+    except (TypeError, ValueError):
+        raise ApiError("count must be a number") from None
+    activate_fastest = bool(body.get("activate", True))
+    with STATE_LOCK:
+        working = sum(
+            1 for item in configs
+            if item.checked and item.check_time < 999.0
+        )
+    count = max(0, min(wanted, working))
+    if count > 0:
+        threading.Thread(
+            target=speed_test_top,
+            args=(count, activate_fastest),
+            daemon=True,
+        ).start()
+    return {"ok": True, "count": count, "working": working}
+
+
 def api_search(body: dict) -> dict:
     """regex search for the panel, using the same engine as the filters.
 
@@ -3034,6 +3124,7 @@ POST_ROUTES: dict = {
     "/api/unblock": api_unblock,
     "/api/undeprive": api_undeprive,
     "/api/check": api_check,
+    "/api/speed_test_top": api_speed_test_top,
     "/api/search": api_search,
     "/api/local/add": api_local_add,
     "/api/local/remove": api_local_remove,

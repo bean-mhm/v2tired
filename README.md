@@ -39,7 +39,8 @@ Every 60 minutes (by default), a "refresh" runs:
 
 It then rechecks the active config regularly (by default, every minute). If it
 stops working, we switch to the next best-scoring config that still works. If
-that replacement fails too, we start a new refresh.
+that replacement fails too, we try the second next best config. If that fails
+too, we start a new refresh.
 
 If a config fails `max_consecutive_fails` times in a row, it is removed and
 "deprived" for about `deprive_timeout_min` minutes (each config gets its own
@@ -163,12 +164,15 @@ when a refresh finishes). It has these phases:
    of configs available before sampling.
 4. **Speed test.** The best `top_configs_to_speed_test_after_refresh` configs
    that passed in this refresh download every entry in `speed_test_urls`. Their
-   speed is the average of the individual download speeds. The default is 0,
-   which disables automatic speed tests to save traffic.
+   speed is the average of the individual download speeds. A failed speed test
+   also fails that config's check time, adds a consecutive failure and marks
+   its credibility window failed, exactly like a failed check. The default is
+   0, which disables automatic speed tests to save traffic.
 5. **Final direct crisis check.** When enabled (see phase 1), all entries in
    `crisis_check_urls` are checked directly again at the end of every refresh
-   attempt, even if the start check canceled the rest of the work. If this
-   check fails, the refresh is canceled and its pre-refresh credibility-window
+   attempt. If the start check already failed, the refresh was canceled before
+   this point, so the crisis URLs are not checked a second time. If this check
+   fails, the refresh is canceled and its pre-refresh credibility-window
    histories and consecutive-failure counts are restored. The canceled refresh
    does not prune configs or select a different active config. When the list is
    empty or `check_crisis_urls_during_refresh` is `false`, this check is
@@ -209,18 +213,24 @@ interfaces remain down.
 
 ### Recheck of the active config
 
-Every `recheck_interval_min` minutes (skipped while a refresh is running):
+Every `recheck_interval_min` minutes:
 
 - With an active config: it is checked again. If it passes, nothing else
-  happens. If it fails, the highest-scoring other config whose latest check
-  passed is rechecked. If that passes, the proxy switches to it. Otherwise a
-  refresh starts.
-- Without an active config: the highest-scoring config is checked. If it
-  passes, it becomes active. Otherwise a refresh starts.
-- If a refresh is already running, the steps above are skipped. Instead, if
-  "auto select" is on and either no config is active or the active config's
-  latest check failed, we activate the config with the highest score so far
-  (never the failed active config itself).
+  happens ("still working" is logged). If it fails, the highest-scoring
+  other config whose latest check passed is rechecked. If that passes, the
+  proxy switches to it. Otherwise the second highest-scoring other working
+  config is rechecked; if that passes, the proxy switches to it. When neither
+  replacement passes, v2tired logs that no replacement was found and starts a
+  refresh.
+- Without an active config: the highest-scoring config whose latest check
+  passed is checked. If it passes, it becomes active. Otherwise the next best
+  one is checked. If neither passes, a refresh starts.
+- While a refresh is already running: nothing happens when there is an active
+  config whose latest check has not failed, or when "auto select" is off.
+  Otherwise the next best working config is checked. If it passes, the proxy
+  switches to it; otherwise the second next best one is checked and used when
+  it passes. When neither passes, nothing happens, because the refresh is
+  already looking for a config.
 
 When a recheck-triggered refresh becomes a crisis, v2tired enters crisis mode
 for `crisis_timeout_min` minutes. A refresh canceled because the network is
@@ -324,12 +334,12 @@ ignored.
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
 | `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
-| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty, every refresh checks these URLs directly at its beginning and end (unless `check_crisis_urls_during_refresh` is `false`); crisis-mode rechecks use them too. When empty, those refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
-| `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip only those two refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty. Default: `true`. |
+| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks use them too. When empty, those refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip both refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty. Default: `true`. |
 | `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
 | `credibility_window_duration_min` | Duration of each credibility window, independent of `refresh_interval_min`. Must be finite and positive. Default: `30`. |
 | `n_credibility_windows` | How many of the latest credibility windows are remembered. A credibility window is successful when it has at least one check and none of its checks failed. One with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Outage freeze during consecutive crises](#outage-freeze-during-consecutive-crises)). Default: `48`. |
-| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not credibility windows). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
+| `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not credibility windows; a failed speed test counts as one). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
 | `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for about this many minutes (see `deprive_timeout_tolerance`). Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `720`. |
 | `deprive_timeout_tolerance` | Minutes of randomness in the deprivation timeout. When a config gets deprived, its timeout is picked at random, separately for each config, between `deprive_timeout_min - deprive_timeout_tolerance` and `deprive_timeout_min + deprive_timeout_tolerance` minutes (never below 0). It has no effect when `deprive_timeout_min` is `0`. Must be finite and `0` or greater. `0` gives every config exactly `deprive_timeout_min`. Default: `120`. |
 | `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
@@ -495,7 +505,8 @@ or a failed latest check contributes 0.
 
 The speed component rewards a fast download and is less than 1. For example, a
 successful speed test at 4 MiB/s (32 Mbps) contributes `4 / 6 = 0.6667`. A
-failed speed-test attempt contributes 0. A failed connectivity check does not
+failed speed-test attempt contributes 0 and also fails the config's check time,
+so the check component becomes 0 too. A failed connectivity check does not
 change the stored speed-test result; when no speed test has ever run, the speed
 component is 0. The component is based on the latest speed-test attempt, not on
 an earlier successful test.
@@ -531,7 +542,9 @@ it and passed), and its latest check takes 0.4 seconds:
 Every config counts its consecutive failed checks. Each failed check adds one,
 and a passed check resets the count to zero. Checks come from refreshes,
 rechecks of the active config and the check actions in the panel, and every
-check counts.
+check counts. A failed speed test also counts as a failed check: it sets the
+config's check time to failed, adds a consecutive failure and marks its
+credibility window failed.
 
 When the count reaches `max_consecutive_fails`, the config is removed. The
 active and pinned configs are exempt. With `deprive_timeout_min` greater than
@@ -571,17 +584,20 @@ freeze is saved in `state.toml`, so it also survives a restart.
 ### How scores are used
 
 - Sorting: at the end of a refresh configs are sorted by score, highest first.
-  Ties are broken by the latest average response time, lowest first. The panel
-  table can also be sorted by name, average check time, speed, or credibility.
-  When sorting by speed, measured speeds come first, then `N/A` (never tested),
-  then `failed`.
+  Ties are broken by the latest average response time, lowest first. Clicking a
+  column header in the home page or settings tables sorts by that column, and
+  clicking it again reverses the order. When sorting by speed, measured speeds
+  come first, then `N/A` (never tested), then `failed`.
 - Choosing the active config: after a refresh, the first config in that order
   whose latest check passed becomes active, if "auto select" is on.
 - Speed tests: only configs that passed a check in the same refresh are
-  candidates, highest score first.
+  candidates, highest score first. "speed test top N configs" in the main menu
+  speed tests the best-scoring working configs on demand and can activate the
+  fastest one among them.
 - Pruning: the consecutive-failure rule is checked at the end of a refresh,
-  when a config fails during a recheck, and after checks requested from the
-  control panel. The active and pinned configs are exempt.
+  when a config fails during a recheck, after checks requested from the control
+  panel, and after on-demand speed tests. The active and pinned configs are
+  exempt.
 
 ## Control panel
 
@@ -595,8 +611,8 @@ Log in with the panel password, then:
   and never added again), copied, checked or checked with a speed test, or have
   its details shown in a popup. The speed column shows `N/A` until a speed test
   has actually been attempted, and `failed` only when that speed test itself
-  failed. A failed connectivity check does not turn an untested speed 
-  into `failed`.
+  failed. A failed connectivity check does not turn an untested speed
+  into `failed`, while a failed speed test also makes the check time `failed`.
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, check and speed test, copy, pin, unpin, remove or
@@ -606,16 +622,19 @@ Log in with the panel password, then:
 
 - The main menu can start or cancel a refresh, show logs, clear everything
   and refresh, clear every config whose latest check failed, copy working
-  or all configs into `local-configs.txt`, toggle "auto select highest score",
-  show this README.md, open the settings, or shut v2tired down.
+  or all configs into `local-configs.txt`, speed test the top N best-scoring
+  working configs (optionally activating the fastest one; the checkbox starts
+  checked only when "auto select highest score" is on), toggle "auto select
+  highest score", show this README.md, open the settings, or shut v2tired down.
 
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`
   editor (including routing rules), the blocked configs and the deprived
   configs. The titles of the blocked and deprived sections show how many
-  entries they hold. Both archive tables can be searched (see
-  [Search](#search)), are split into pages, support row selection and bulk
-  actions, and offer per-entry actions. The "select configs", "unblock all"
+  entries they hold. All settings tables can be searched (see
+  [Search](#search)) and sorted by clicking a column header, are split into
+  pages, support row selection and bulk actions, and offer per-entry actions.
+  The "select configs", "unblock all"
   or "undeprive all" and search buttons sit in the section header, aligned
   with its title. Selection mode and same-page Shift-click range selection
   work in these tables as they do on the home page. Deprived configs show a
@@ -724,6 +743,7 @@ configs also accept `{"all":true}`.
 | `/api/unblock` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | Unblock one, several or all blocked configs. |
 | `/api/undeprive` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | End the temporary source exclusion for one, several or all deprived configs. |
 | `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs. Set `speed` to `true` to also run speed tests. |
+| `/api/speed_test_top` | `{"count":50,"activate":true}` | Speed test the best-scoring working configs in the background, clamped between 0 and the number of working configs. With `activate`, the fastest tested config that passed becomes active unless every tested config failed. |
 | `/api/search` | `{"pattern":"...","scope":"configs"}`, or a `scope` of `"local"`, `"blocked"` or `"deprived"` | Regex-search names and share links of the current configs (the default), local configs, blocked configs or deprived configs; returns matching config keys. |
 | `/api/refresh` | `{}` | Start a refresh. |
 | `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |

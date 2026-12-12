@@ -178,11 +178,12 @@
       white-space: nowrap;
     }
     th.plain { cursor: default; }
-    th .ic { width: 12px; height: 12px; margin-left: 6px; fill: currentColor;
-      stroke: none; }
+    th .ic { display: inline-block; vertical-align: -1px; width: 12px;
+      height: 12px; margin-left: 6px; fill: currentColor; stroke: none; }
     td { padding: 8px 12px; border-bottom: 2px solid var(--ink);
       vertical-align: middle; }
-    td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    td.num { font-variant-numeric: tabular-nums; white-space: nowrap;
+      text-align: right; }
     .name-cell { display: flex; align-items: flex-start; gap: 7px;
       min-width: 0; }
     .name-cell .clamp { flex: 1; min-width: 0; }
@@ -200,7 +201,7 @@
     td.act-col { background: var(--card); }
     col.w-name { width: auto; }
     col.w-select { width: 42px; }
-    col.w-score { width: 84px; } col.w-time { width: 104px; }
+    col.w-score { width: 84px; } col.w-time { width: 116px; }
     col.w-speed { width: 112px; } col.w-cred { width: 124px; }
     col.w-act { width: 282px; }
     col.w-lact { width: 170px; }
@@ -297,6 +298,7 @@
       position: fixed; z-index: 60; background: var(--card);
       border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
       min-width: 230px; max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 16px); overflow-y: auto;
     }
     .menu button {
       display: flex; width: 100%; align-items: center; gap: 10px;
@@ -336,6 +338,9 @@
     .sheet-head .btn { color: var(--ink); }
     .sheet-body { padding: 14px; overflow: auto; display: flex;
       flex-direction: column; gap: 14px; }
+    .check-row { display: flex; align-items: center; gap: 10px;
+      font-weight: 700; cursor: pointer; user-select: none;
+      -webkit-user-select: none; }
     .sheet.tall { height: 100%; max-width: 1000px; }
     pre.logs { margin: 0; padding: 12px; overflow: auto; flex: 1;
       font: 12.5px/1.5 var(--mono); white-space: pre; }
@@ -483,11 +488,11 @@
       col.w-name { width: 150px; }
       col.w-act { width: 56px; } col.w-score { width: 70px; }
       col.w-lact { width: 56px; } .narrow-only { display: inline-flex; }
-      col.w-time { width: 90px; } col.w-speed { width: 96px; }
+      col.w-time { width: 108px; } col.w-speed { width: 96px; }
       col.w-cred { width: 108px; }
       td, th { padding: 8px; }
-      table.main-table { min-width: 570px; }
-      table.main-table.selecting { min-width: 612px; }
+      table.main-table { min-width: 588px; }
+      table.main-table.selecting { min-width: 630px; }
     }
     @media (max-width: 560px) {
       .wide-only { display: none !important; }
@@ -507,6 +512,9 @@ const ICONS = {
         '<rect x="5" y="10" width="5" height="4" fill="currentColor"/>',
     toggle_on: '<rect x="2" y="7" width="20" height="10"/>' +
         '<rect x="14" y="10" width="5" height="4" fill="currentColor"/>',
+    radio_on: '<circle cx="12" cy="12" r="9"/>' +
+        '<circle cx="12" cy="12" r="4" fill="currentColor"/>',
+    radio_off: '<circle cx="12" cy="12" r="9"/>',
     pin: '<path d="M8 3h8l-1 7 4 4H5l4-4z"/><path d="M12 14v7"/>',
     pin_on: '<path d="M8 3h8l-1 7 4 4H5l4-4z" fill="currentColor"/>' +
         '<path d="M12 14v7"/>',
@@ -556,6 +564,7 @@ function table_state() {
     return {
         rows: [], query: "", regex: false, regex_hit: null,
         regex_seq: 0, regex_timer: null, page: 1,
+        sort_key: null, sort_dir: 1,
         selected: new Set(), selecting: false,
     };
 }
@@ -568,6 +577,8 @@ function reset_table_state(state) {
     state.regex_hit = null;
     state.regex_seq++;
     state.page = 1;
+    state.sort_key = null;
+    state.sort_dir = 1;
     state.selected = new Set();
     state.selecting = false;
 }
@@ -974,8 +985,11 @@ function main_menu_items() {
         label: "make working configs local"});
     items.push({action: "make-local-all", icon: "save",
         label: "make all configs local"});
+    items.push({action: "speed-test-top", icon: "bolt",
+        label: "speed test top N configs"});
     const on = S.status && S.status.auto_select;
-    items.push({action: "auto-select", icon: "bolt",
+    items.push({action: "auto-select",
+        icon: on ? "radio_on" : "radio_off",
         label: "auto select highest score: " + (on ? "on" : "off")});
     items.push({action: "show-logs", icon: "terminal",
         label: "show logs"});
@@ -1152,13 +1166,19 @@ function confirm_box(text, yes_label, on_yes) {
     };
 }
 
-function input_box(title, label, initial, ok_label, on_ok) {
+function input_box(title, label, initial, ok_label, on_ok, options) {
+    const opts = options || {};
+    const check_html = opts.checkbox ?
+        '<label class="check-row"><input type="checkbox" class="nb-check" ' +
+        'id="input-check"' + (opts.checked === false ? "" : " checked") +
+        '><span>' + esc(opts.checkbox) + "</span></label>" : "";
     const overlay = open_overlay(
         '<div class="sheet" style="max-width:420px">' +
         '<div class="sheet-head"><h2>' + esc(title) + "</h2></div>" +
         '<div class="sheet-body"><div>' + esc(label) + "</div>" +
         '<input type="text" id="input-value" inputmode="numeric" ' +
         'autocomplete="off" value="' + esc(initial) + '">' +
+        check_html +
         '<div class="row"><button class="btn" id="input-ok">' +
         esc(ok_label) + '</button><button class="btn" ' +
         'data-action="close-overlay">cancel</button></div></div></div>');
@@ -1174,8 +1194,10 @@ function input_box(title, label, initial, ok_label, on_ok) {
             toast("enter a number", {bad: true});
             return;
         }
+        const box = overlay.querySelector("#input-check");
+        const checked = box ? box.checked : false;
         close_overlay();
-        on_ok(Number(value));
+        on_ok(Number(value), checked);
     };
     overlay.querySelector("#input-ok").onclick = submit;
     input.onkeydown = (event) => {
@@ -1570,12 +1592,44 @@ function visible_configs() {
     }).map((pair) => pair[0]);
 }
 
-function selection_order(scope) {
-    const matcher = make_matcher(scope.state);
-    const rows = scope.items().filter(matcher.test);
-    if (scope.name !== "main") {
+// sorts rows by the sort state of a settings table. ties keep their
+// original order, so repeated sorts are stable.
+function sorted_rows(rows, state, value_of) {
+    if (!state.sort_key) {
         return rows;
     }
+    const direction = state.sort_dir;
+    return rows.map((item, index) => [item, index]).sort((a, b) => {
+        const left = value_of(a[0]);
+        const right = value_of(b[0]);
+        if (left < right) {
+            return -direction;
+        }
+        if (left > right) {
+            return direction;
+        }
+        return a[1] - b[1];
+    }).map((pair) => pair[0]);
+}
+
+function name_sort_value(item) {
+    return String(item.name).toLowerCase();
+}
+
+function archive_sort_value(state, item) {
+    if (state.sort_key === "remaining") {
+        return Number(item.expires_at) || 0;
+    }
+    return name_sort_value(item);
+}
+
+function selection_order(scope) {
+    if (scope.name !== "main") {
+        // the settings tables select in the order they are displayed
+        return scope.rows();
+    }
+    const matcher = make_matcher(scope.state);
+    const rows = scope.items().filter(matcher.test);
 
     // rank configs by the chosen sort, without active/selected/pinned priority.
     const direction = S.sort_dir;
@@ -1793,11 +1847,12 @@ function row_html(config) {
         "</div></td></tr>";
 }
 
-function head_html(key, label, cls) {
-    const arrow = S.sort_key === key ?
-        icon(S.sort_dir < 0 ? "down" : "up") : "";
+function head_html(state, key, label, cls, scope_name) {
+    const arrow = state.sort_key === key ?
+        icon(state.sort_dir < 0 ? "down" : "up") : "";
     return '<th class="' + (cls || "") + '" data-action="sort" ' +
-        'data-name="' + key + '">' + label + arrow + "</th>";
+        'data-name="' + key + '" data-scope="' + (scope_name || "main") +
+        '">' + label + arrow + "</th>";
 }
 
 function render_table() {
@@ -1826,9 +1881,11 @@ function render_table() {
             '<col class="w-cred"><col class="w-act"></colgroup>' +
             "<thead><tr>" +
             (S.selecting ? select_head_html(SCOPES.main, rows) : "") +
-            head_html("name", "name") + head_html("score", "score") +
-            head_html("time", "check time") + head_html("speed", "speed") +
-            head_html("cred", "credibility") +
+            head_html(S, "name", "name", "", "main") +
+            head_html(S, "score", "score", "", "main") +
+            head_html(S, "time", "check time", "", "main") +
+            head_html(S, "speed", "speed", "", "main") +
+            head_html(S, "cred", "credibility", "", "main") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
             shown.map(row_html).join("") + "</tbody></table></div>");
     }
@@ -2012,7 +2069,10 @@ function archive_row_html(item, scope) {
 function visible_archive(scope) {
     const matcher = make_matcher(scope.state);
     flag_query_box($("#" + scope.name + "-query"), matcher.error);
-    return scope.state.rows.filter(matcher.test);
+    const rows = scope.state.rows.filter(matcher.test);
+    return sorted_rows(
+        rows, scope.state, (item) => archive_sort_value(scope.state, item)
+    );
 }
 
 function archive_table_html(scope) {
@@ -2034,8 +2094,9 @@ function archive_table_html(scope) {
         '<col>' + (deprived ? '<col class="w-time">' : "") +
         '<col class="w-lact"></colgroup><thead><tr>' +
         (state.selecting ? select_head_html(scope, rows) : "") +
-        '<th class="plain">name</th>' +
-        (deprived ? '<th class="plain">remaining</th>' : "") +
+        head_html(state, "name", "name", "", scope.name) +
+        (deprived ? head_html(state, "remaining", "remaining", "",
+            scope.name) : "") +
         '<th class="plain act-col"></th></tr></thead><tbody>' +
         shown.map((item) => archive_row_html(item, scope)).join("") +
         '</tbody></table></div>');
@@ -2053,7 +2114,7 @@ function render_archive_scope(scope) {
     if (title) {
         title.textContent = count_noun(
             state.rows.length, scope.name + " config"
-        ) + " (" + state.rows.length + ")";
+        );
     }
     box.innerHTML = archive_table_html(scope);
     const select_button = $("#" + scope.name + "-select");
@@ -2136,8 +2197,7 @@ function archive_card_html(name, count) {
     const all_action = name === "blocked" ? "unblock-all" : "undeprive-all";
     return '<details class="card"><summary id="' + name + '-summary">' +
         '<span class="card-summary"><span id="' + name + '-title">' +
-        count_noun(count, name + " config", name + " configs") +
-        " (" + count + ')</span>' +
+        count_noun(count, name + " config") + '</span>' +
         '<span class="card-tools">' +
         btn("select-configs", "select", "select configs", "",
             'id="' + name + '-select" ' + attrs + ' aria-pressed="false"') +
@@ -2276,7 +2336,9 @@ function local_row_html(item) {
 function visible_local() {
     const matcher = make_matcher(S.local);
     flag_query_box($("#local-query"), matcher.error);
-    const rows = S.local.rows.filter(matcher.test);
+    const rows = sorted_rows(
+        S.local.rows.filter(matcher.test), S.local, name_sort_value
+    );
     const picked = (item) => S.local.selected.has(item.key);
     return rows.filter(picked).concat(
         rows.filter((item) => !picked(item))
@@ -2318,7 +2380,8 @@ function render_local() {
         (S.local.selecting ? '<col class="w-select">' : "") +
         '<col><col class="w-lact"></colgroup><thead><tr>' +
         (S.local.selecting ? select_head_html(SCOPES.local, rows) : "") +
-        '<th class="plain">name</th><th class="plain act-col"></th>' +
+        head_html(S.local, "name", "name", "", "local") +
+        '<th class="plain act-col"></th>' +
         "</tr></thead>" +
         "<tbody>" + shown.map(local_row_html).join("") +
         "</tbody></table></div>");
@@ -2376,6 +2439,34 @@ async function make_local(mode) {
             await load_local();
         }
     }
+}
+
+function show_speed_test_top_dialog() {
+    const total = S.configs.length;
+    const working = S.configs.filter((item) =>
+        item.checked && item.check_time < 999).length;
+    input_box(
+        "speed test top configs",
+        "how many of the best scoring configs to speed test? (" +
+            count_noun(total, "config") + ", " + working + " working)",
+        50, "speed test",
+        async (value, activate_fastest) => {
+            const count = Math.max(
+                0, Math.min(working, Math.round(Number(value)))
+            );
+            if (count <= 0) {
+                toast("no working configs to speed test");
+                return;
+            }
+            await act("speed_test_top", {
+                count: count, activate: activate_fastest
+            }, "speed testing " + count_noun(count, "config") + "...");
+        },
+        {
+            checkbox: "activate the fastest one",
+            checked: Boolean(S.status && S.status.auto_select)
+        }
+    );
 }
 
 function show_table() {
@@ -3183,6 +3274,7 @@ const ACTIONS = {
         "checking and speed testing..."),
     "make-local-working": () => make_local("working"),
     "make-local-all": () => make_local("all"),
+    "speed-test-top": show_speed_test_top_dialog,
     "local-copy": async (el) => {
         const item = S.local.rows.find((row) => row.key === row_key(el));
         if (item && await copy_text(item.share_link)) {
@@ -3406,15 +3498,19 @@ const ACTIONS = {
     "remove": (el) => act("remove", {key: row_key(el)}, "removed"),
     "block": (el) => act("block", {key: row_key(el)}, "blocked"),
     "sort": (el) => {
+        const scope = scope_of(el);
+        const state = scope.state;
         const key = el.dataset.name;
-        if (S.sort_key === key) {
-            S.sort_dir = -S.sort_dir;
+        if (state.sort_key === key) {
+            state.sort_dir = -state.sort_dir;
         } else {
-            S.sort_key = key;
-            S.sort_dir = key === "name" ? 1 : (key === "time" ? 1 : -1);
+            state.sort_key = key;
+            state.sort_dir = (
+                key === "name" || key === "time" || key === "remaining"
+            ) ? 1 : -1;
         }
-        S.page = 1;
-        render_table();
+        state.page = 1;
+        scope.render();
     },
     "refresh": async () => {
         if (S.status && S.status.refreshing) {
