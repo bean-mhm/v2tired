@@ -1,5 +1,7 @@
 **I disclose that this project is mostly written with the help of Large Lanuage Models, with testing and guidance from my side.**
 
+**Everything in this README up to [Technical Yappery](#technical-yappery) is written by me, not a clanker.**
+
 **Disclaimer: USE AT YOUR OWN RISK. I AM NOT RESPONSIBLE FOR USERS VIOLATING ANY LAWS WITH THIS TOOL.**
 
 # Who's this for?
@@ -73,6 +75,26 @@ then turn it back on to use YouTube.
 > through itself! For example, use direct connections for `python`, `python3`,
 > and `xray` (on Windows: `python.exe` and `xray.exe`). On Android, tell your
 > VPN to bypass the Termux app.
+
+# What to do when ~~the company~~ cuts off the internet nation-wide?
+
+Of course, it's only cut off for the peasants, and higher ups can still enjoy whatever the heck they do on the internet.
+
+1. Don't perform the next steps if they break any laws.
+
+2. Before anything, hit *make all configs local* in the menu on the home page, because the source(s) we use to gather configs may no longer work in the first place!
+
+3. Adjust your [settings](#settingstoml-reference) for the situation:
+   1. Use higher values for `timeout_sec`, `download_timeout_sec`, and `max_redirects` (e.g. 60, 120, and 100).
+   2. A faster refresh interval can also help, because, in my experience, configs start and stop working at random times in these situations (as ~~the company~~ performs experiments, I guess). I would set `refresh_interval_min` to 30.
+   3. Set `crisis_timeout_min` to 0 to disable crises. We're already in a super crisis!
+   4. Crank `max_checks_per_refresh` as high as you can, like 100000.
+   5. Set `credibility_window_duration_min` to 10 and `n_credibility_windows` to 144.
+   6. Set `max_consecutive_fails` to 48 or higher.
+   7. Strip `check_urls` down to a single item, like `https://www.google.com/generate_204`. In a blackout, even a faulty config that only loads a handful of websites is useful.
+   8. To reduce chances of waking up big DPI (Deep Packet Inspection, used to detect and block VPN connections), set `max_concurrent_checks` to 1. This will slow down scans to a crawl, but it should make detection less likely.
+
+4. Pray.
 
 # Technical yappery
 
