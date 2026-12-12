@@ -1131,7 +1131,7 @@ function selection_menu_items(scope) {
     const items = [
         {action: "check-selected", icon: "check", label: "check selected"},
         {action: "check-speed-selected", icon: "bolt",
-            label: "check + speed test selected"},
+            label: "speed test selected"},
         {action: "copy-selected", icon: "copy",
             label: "copy selected share links"}
     ];
@@ -1162,7 +1162,7 @@ function row_menu_items(key) {
     const checks = [
         {action: "check", icon: "check", key: key, label: "check"},
         {action: "check-speed", icon: "bolt", key: key,
-            label: "check + speed test"},
+            label: "speed test"},
         {action: "show-details", icon: "doc", key: key,
             label: "show details"}
     ];
@@ -2566,9 +2566,9 @@ function show_speed_test_top_dialog() {
     const working = S.configs.filter((item) =>
         item.checked && item.check_time < 999).length;
     input_box(
-        "speed test top configs",
-        "how many of the best scoring configs to speed test? (" +
-            count_noun(total, "config") + ", " + working + " working)",
+        "speed test top N configs",
+        "how many? (" + count_noun(total, "config") + ", " +
+            working + " working)",
         50, "speed test",
         async (value, activate_fastest) => {
             const count = Math.max(
@@ -3390,8 +3390,9 @@ const ACTIONS = {
     },
     "check": (el) => act("check", {key: row_key(el), speed: false},
         "checking..."),
-    "check-speed": (el) => act("check", {key: row_key(el), speed: true},
-        "checking and speed testing..."),
+    "check-speed": (el) => act("check",
+        {key: row_key(el), speed: true, check: false},
+        "speed testing..."),
     "make-local-working": () => make_local("working"),
     "make-local-all": () => make_local("all"),
     "speed-test-top": show_speed_test_top_dialog,
@@ -3552,8 +3553,9 @@ const ACTIONS = {
         const scope = scope_of(el);
         const keys = selected_keys(scope);
         if (keys.length) {
-            act(scope.check_api, {keys: keys, speed: true},
-                "checking and speed testing " +
+            act(scope.check_api,
+                {keys: keys, speed: true, check: false},
+                "speed testing " +
             count_noun(keys.length, "config") + "...");
         }
     },

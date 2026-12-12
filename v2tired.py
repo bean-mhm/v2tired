@@ -1857,6 +1857,10 @@ def speed_task(
             refresh_done += 1
             if refresh_task is not None:
                 refresh_task.done = refresh_done
+        else:
+            task = current_task()
+            if task is not None:
+                task.done += 1
         bump_rev()
 
 
@@ -1899,9 +1903,12 @@ def run_speed_tests(
 
 
 def manual_check(
-    key: str, with_speed: bool, notify: bool = True
+    key: str,
+    with_speed: bool,
+    notify: bool = True,
+    with_check: bool = True,
 ) -> tuple | None:
-    """check (and maybe speed test) a single config from the table menu."""
+    """check and/or speed test a single config from the table menu."""
     with STATE_LOCK:
         config = find_config(key)
         if config is None:
@@ -1909,6 +1916,24 @@ def manual_check(
         cfg = settings
         name, link = config.name, config.share_link
     try:
+        if not with_check:
+            speed_passed = speed_test_config(config, cfg)
+            if speed_passed is None:
+                return None
+            with STATE_LOCK:
+                # a failed speed test counts as a failed check
+                prune_failed_configs(cfg)
+                bump_rev()
+            if notify:
+                if speed_passed:
+                    push_alert(
+                        "info",
+                        f"{name}: speed test passed "
+                        f"({format_speed(config.speed)})",
+                    )
+                else:
+                    push_alert("info", f"{name}: speed test failed")
+            return True, speed_passed
         outcome = check_config_link(link, cfg)
         if outcome is None:
             return
@@ -1953,9 +1978,12 @@ def manual_check(
 
 
 def manual_check_many(
-    keys: list, with_speed: bool, task: Task | None = None
+    keys: list,
+    with_speed: bool,
+    task: Task | None = None,
+    with_check: bool = True,
 ) -> None:
-    """check a selected batch with the configured concurrency limit."""
+    """check and/or speed test a selected batch with the concurrency limit."""
     with STATE_LOCK:
         cfg = settings
         wanted = set(keys)
@@ -1971,7 +1999,7 @@ def manual_check_many(
 
     def check_one(key: str) -> tuple | None:
         with task_context(task):
-            return manual_check(key, with_speed, False)
+            return manual_check(key, with_speed, False, with_check)
 
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
         futures = [pool.submit(check_one, key) for key in found]
@@ -1984,11 +2012,23 @@ def manual_check_many(
             if result is None:
                 continue
             check_passed, speed_passed = result
-            if check_passed and (not with_speed or speed_passed is True):
+            if (
+                with_check
+                and check_passed
+                and (not with_speed or speed_passed is True)
+            ):
                 passed_checks += 1
             if speed_passed is True:
                 passed_speed_tests += 1
     if task is not None and task.cancel_event.is_set():
+        return
+    if not with_check:
+        parts = [
+            f"speed tested {count_noun(len(found), 'config')}: "
+            f"{count_noun(passed_speed_tests, 'passed speed test')}",
+            f"{len(found) - passed_speed_tests} failed",
+        ]
+        push_alert("info", ", ".join(parts))
         return
     parts = [
         f"checked {count_noun(len(found), 'config')}: "
@@ -2003,15 +2043,17 @@ def manual_check_many(
 
 
 def run_manual_check_task(
-    task: Task, keys: list, with_speed: bool
+    task: Task, keys: list, with_speed: bool, with_check: bool = True
 ) -> None:
-    """run a manual check batch as a cancellable running task."""
+    """run a manual check or speed test batch as a cancellable task."""
     try:
         with task_context(task):
             if len(keys) > 1:
-                manual_check_many(keys, with_speed, task)
+                manual_check_many(keys, with_speed, task, with_check)
             else:
-                manual_check(keys[0], with_speed)
+                manual_check(
+                    keys[0], with_speed, with_check=with_check
+                )
                 with STATE_LOCK:
                     task.done = max(task.done, task.total)
                     bump_rev()
@@ -2089,6 +2131,19 @@ def speed_test_top(count: int, activate_fastest: bool) -> None:
         text += ", no tested config passed"
     LOG.info("%s", text)
     push_alert("info", text)
+
+
+def run_speed_test_top_task(
+    task: Task, count: int, activate_fastest: bool
+) -> None:
+    """run a top-N speed test as a cancellable running task."""
+    try:
+        with task_context(task):
+            speed_test_top(count, activate_fastest)
+    except Exception:
+        LOG.exception("speed test top task failed")
+    finally:
+        finish_task(task)
 
 
 def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
@@ -3083,7 +3138,7 @@ def api_undeprive(body: dict) -> dict:
 
 
 def api_check(body: dict) -> dict:
-    """check (and maybe speed test) selected configs in the background."""
+    """check and/or speed test selected configs in the background."""
     wanted = set(keys_from_body(body))
     with STATE_LOCK:
         found = [
@@ -3092,15 +3147,22 @@ def api_check(body: dict) -> dict:
         if not found:
             raise ApiError("config not found", 404)
     with_speed = bool(body.get("speed"))
-    task = create_task(
-        "check + speed test" if with_speed else "check", "check"
-    )
+    with_check = bool(body.get("check", True))
+    if not with_speed and not with_check:
+        raise ApiError("nothing to do")
+    if with_check and with_speed:
+        name = "check + speed test"
+    elif with_speed:
+        name = "speed test"
+    else:
+        name = "check"
+    task = create_task(name, "check")
     with STATE_LOCK:
-        task.stage = "checking"
+        task.stage = "checking" if with_check else "speed testing"
         task.total = len(found)
     threading.Thread(
         target=run_manual_check_task,
-        args=(task, found, with_speed),
+        args=(task, found, with_speed, with_check),
         daemon=True,
     ).start()
     return {"ok": True, "count": len(found), "task": task.id}
@@ -3119,13 +3181,25 @@ def api_speed_test_top(body: dict) -> dict:
             if item.checked and item.check_time < 999.0
         )
     count = max(0, min(wanted, working))
+    task = None
     if count > 0:
+        task = create_task(
+            "speed test top " + count_noun(count, "config"), "check"
+        )
+        with STATE_LOCK:
+            task.stage = "speed testing"
+            task.total = count
         threading.Thread(
-            target=speed_test_top,
-            args=(count, activate_fastest),
+            target=run_speed_test_top_task,
+            args=(task, count, activate_fastest),
             daemon=True,
         ).start()
-    return {"ok": True, "count": count, "working": working}
+    return {
+        "ok": True,
+        "count": count,
+        "working": working,
+        "task": task.id if task is not None else None,
+    }
 
 
 def api_search(body: dict) -> dict:
@@ -3202,10 +3276,10 @@ def api_local_remove(body: dict) -> dict:
 
 
 def api_local_check(body: dict) -> dict:
-    """check selected local configs, like api_check does for the list.
+    """check or speed test selected local configs, like api_check.
 
     like activate_local, a local config that is missing from the config
-    list joins it first, so that it can be checked.
+    list joins it first, so that it can be checked or speed tested.
     """
     wanted = set(keys_from_body(body))
     rows = [row for row in local_entries() if row["key"] in wanted]

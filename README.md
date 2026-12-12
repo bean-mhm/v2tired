@@ -616,14 +616,14 @@ Log in with the panel password, then:
   0.79 shows as `79%`), and `N/A` when `n_credibility_windows` is `0`. Search
   by name or share link (see [Search](#search)). The table is split into
   pages. Each row can be activated, pinned to the top, removed, blocked (removed
-  and never added again), copied, checked or checked with a speed test, or have
-  its details shown in a popup. The speed column shows `N/A` until a speed test
+  and never added again), copied, checked, speed tested, or have its details
+  shown in a popup. The speed column shows `N/A` until a speed test
   has actually been attempted, and `failed` only when that speed test itself
   failed. A failed connectivity check does not turn an untested speed
   into `failed`, while a failed speed test also makes the check time `failed`.
 
 - Use "select configs" in the main menu to show the checkboxes, then select
-  one or more rows to check, check and speed test, copy, pin, unpin, remove or
+  one or more rows to check, speed test, copy, pin, unpin, remove or
   block all selected configs. Selected configs stay at the top of the list
   (below the active config, above the pinned ones) until you unselect them.
   Clearing the selection hides the checkboxes and the selection bar.
@@ -631,19 +631,21 @@ Log in with the panel password, then:
 - The main menu can start or cancel a refresh, show logs, clear everything
   and refresh, clear every config whose latest check failed, copy working
   or all configs into `local-configs.txt`, speed test the top N best-scoring
-  working configs (optionally activating the fastest one; the checkbox starts
-  checked only when "auto select highest score" is on), toggle "auto select
-  highest score", show this README.md, open the settings, or shut v2tired down.
+  working configs as a running task (optionally activating the fastest one;
+  the checkbox starts checked only when "auto select highest score" is on),
+  toggle "auto select highest score", show this README.md, open the settings,
+  or shut v2tired down.
 
-- A refresh and every manual check or check-plus-speed-test batch are running
-  tasks. While at least one task is running, a clock button appears in the
-  title bar to the left of search and blinks between full and half opacity.
-  It opens "running tasks (N)", which lists each task with its name, current
-  stage, progress bar and a cancel button. When the last task finishes, the
-  open window shows "no running tasks". Canceling a manual check stops the
-  remaining work but keeps the check times and speed-test results that already
-  finished; it does not restore the values from before the task. Canceling a
-  refresh works like the refresh cancel action in the main menu.
+- A refresh, every manual check or speed-test batch, and "speed test top N
+  configs" are running tasks. While at least one task is running, a clock
+  button appears in the title bar to the left of search and blinks between
+  full and half opacity. It opens "running tasks (N)", which lists each task
+  with its name, current stage, progress bar and a cancel button. When the
+  last task finishes, the open window shows "no running tasks". Canceling a
+  manual check or speed test stops the remaining work but keeps the check
+  times and speed-test results that already finished; it does not restore the
+  values from before the task. Canceling a refresh works like the refresh
+  cancel action in the main menu.
 
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`
@@ -668,7 +670,7 @@ Log in with the panel password, then:
   links are always saved to `local-configs.txt`, but a link that the add
   filters reject is not added to the config list. The select button next to
   it works like "select configs" on the home page: select entries to check,
-  check and speed test, copy or remove them (pinning and blocking are only
+  speed test, copy or remove them (pinning and blocking are only
   for the home page). The selection bar appears when selection mode starts;
   same-page Shift-click selects a range, and "select all matching" selects
   every matching entry.
@@ -760,8 +762,8 @@ configs also accept `{"all":true}`.
 | `/api/block` | `{"key":"..."}` or `{"keys":[...]}` | Remove configs and prevent source imports from adding them again. |
 | `/api/unblock` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | Unblock one, several or all blocked configs. |
 | `/api/undeprive` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | End the temporary source exclusion for one, several or all deprived configs. |
-| `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs as a running task. Set `speed` to `true` to also run speed tests. The response includes the task `id`. |
-| `/api/speed_test_top` | `{"count":50,"activate":true}` | Speed test the best-scoring working configs in the background, clamped between 0 and the number of working configs. With `activate`, the fastest tested config that passed becomes active unless every tested config failed. |
+| `/api/check` | `{"key":"...","speed":false}` or `{"keys":[...],"speed":true,"check":false}` | Queue checks and/or speed tests for current configs as a running task. Set `speed` to `true` to also run speed tests, or set `check` to `false` for a speed test only. The response includes the task `id`. |
+| `/api/speed_test_top` | `{"count":50,"activate":true}` | Speed test the best-scoring working configs as a running task, clamped between 0 and the number of working configs. With `activate`, the fastest tested config that passed becomes active unless every tested config failed. The response includes the task `id` when there is work to do. |
 | `/api/search` | `{"pattern":"...","scope":"configs"}`, or a `scope` of `"local"`, `"blocked"` or `"deprived"` | Regex-search names and share links of the current configs (the default), local configs, blocked configs or deprived configs; returns matching config keys. |
 | `/api/refresh` | `{}` | Start a refresh. |
 | `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |
@@ -772,14 +774,15 @@ configs also accept `{"all":true}`.
 | `/api/quit` | `{}` | Shut down v2tired and its proxy process. |
 | `/api/local/add` | `{"text":"...share links or pasted text..."}` | Extract valid share links and append them to `local-configs.txt`. |
 | `/api/local/remove` | `{"key":"..."}` or `{"keys":[...]}` | Remove local share links. |
-| `/api/local/check` | `{"keys":[...],"speed":true}` | Add selected local configs to the current list if needed, then check them. |
+| `/api/local/check` | `{"keys":[...],"speed":true,"check":false}` | Add selected local configs to the current list if needed, then check and/or speed test them. |
 | `/api/local/activate` | `{"key":"..."}` | Activate a config from `local-configs.txt`. |
 | `/api/local/from_configs` | `{"mode":"working"}` or `{"mode":"all"}` | Copy working configs, or every current config, into `local-configs.txt`. |
 
 Most state-changing actions return `{"ok":true}` and often a `count` or
-`note`. Checks and refreshes run asynchronously as running tasks; poll
-`/api/status` and `/api/configs` to observe their progress and results. A
-manual check returns the task `id`, which can be passed to `/api/cancel_task`.
+`note`. Checks, speed tests and refreshes run asynchronously as running tasks;
+poll `/api/status` and `/api/configs` to observe their progress and results. A
+manual check or speed test returns the task `id`, which can be passed to
+`/api/cancel_task`.
 The `rev` field changes when config state changes and can be used to avoid
 re-fetching the config list unnecessarily. Treat config keys as opaque
 identifiers and pass share links back only to endpoints that explicitly accept
