@@ -2209,19 +2209,30 @@ def cancel_refresh_for_crisis(
 def run_refresh(recheck_triggered: bool = False) -> None:
     """run a refresh without overlapping another scoring operation."""
     global refresh_task
+    finished = False
     with REFRESH_LOCK:
         task = create_task("refresh", "refresh")
         with STATE_LOCK:
             refresh_task = task
         try:
             with task_context(task):
-                run_refresh_locked(recheck_triggered)
+                finished = run_refresh_locked(recheck_triggered)
         finally:
             finish_task(task)
+        if finished and not STOP.is_set():
+            # a recheck from before the refresh is stale now; stop it and
+            # verify the freshly selected config before the next interval
+            cancel_recheck()
+            if recheck_has_target():
+                run_recheck(force=True)
 
 
-def run_refresh_locked(recheck_triggered: bool = False) -> None:
-    """run a refresh, with direct crisis checks at both boundaries if enabled."""
+def run_refresh_locked(recheck_triggered: bool = False) -> bool:
+    """run a refresh, with direct crisis checks at both boundaries if enabled.
+
+    returns True when the refresh finished normally and may be followed by
+    an immediate recheck of the active config.
+    """
     global refresh_running, refresh_phase, refresh_done, refresh_total
     global refresh_check_total
     global network_outage_reported, refresh_network_canceled
@@ -2229,6 +2240,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
     CANCEL_REFRESH.clear()
     crisis_to_enter = False
     crisis_probe_failed = False
+    finished = False
     with STATE_LOCK:
         cfg = settings
         network_outage_reported = False
@@ -2328,6 +2340,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             else:
                 finish_refresh(cfg, crisis=crisis)
                 crisis_to_enter = crisis and recheck_triggered
+                finished = not crisis
 
         with STATE_LOCK:
             network_canceled = refresh_network_canceled
@@ -2357,8 +2370,10 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
 
     if network_canceled or crisis_probe_failed:
         crisis_to_enter = True
+        finished = False
     if crisis_to_enter:
         enter_crisis(cfg)
+    return finished
 
 
 def request_refresh(
@@ -2467,10 +2482,73 @@ def best_working_configs(exclude_key: str | None = None) -> list:
         return rows
 
 
+RECHECK_LOCK: threading.Lock = threading.Lock()
+recheck_task: Task | None = None  # internal, not listed in the panel
+last_recheck_s: float | None = None  # stable_clock_s() value
+
+
+def cancel_recheck() -> bool:
+    """stop the recheck that is running; false if none is running."""
+    with STATE_LOCK:
+        task = recheck_task
+        if task is None:
+            return False
+        task.cancel_event.set()
+    kill_task_processes(task.id)
+    return True
+
+
+def recheck_due() -> bool:
+    """true when the periodic recheck interval has elapsed."""
+    with STATE_LOCK:
+        interval_s = settings.recheck_interval_min * SEC_PER_MIN
+        last_s = last_recheck_s
+    return (
+        interval_s > 0
+        and last_s is not None
+        and stable_clock_s() - last_s >= interval_s
+    )
+
+
+def recheck_has_target() -> bool:
+    """true when there is an active or working config to recheck."""
+    with STATE_LOCK:
+        return active_link is not None or any(
+            item.checked and item.check_time < 999.0 for item in configs
+        )
+
+
+def run_recheck(force: bool = False) -> None:
+    """run one recheck, serializing rechecks and resetting their timer.
+
+    when force is false the interval is checked again after waiting for a
+    running recheck, so a refresh-triggered recheck also postpones a
+    periodic one that was about to start.
+    """
+    global recheck_task, last_recheck_s
+    with RECHECK_LOCK:
+        if not force and not recheck_due():
+            return
+        # rechecks are cancellable like tasks, but stay out of the panel
+        task = Task(0, "recheck", "recheck")
+        with STATE_LOCK:
+            recheck_task = task
+        try:
+            with task_context(task):
+                recheck_active()
+        except Exception:
+            LOG.exception("recheck of the active config failed")
+        finally:
+            with STATE_LOCK:
+                if recheck_task is task:
+                    recheck_task = None
+                last_recheck_s = stable_clock_s()
+
+
 def recheck_one(config: Config, cfg: Settings) -> bool | None:
     """check one config during a recheck; None when the check was aborted."""
     result = check_config_link(config.share_link, cfg)
-    if result is None:
+    if result is None or aborted():
         return None
     with STATE_LOCK:
         update_config_score(config, cfg, check_result=result)
@@ -2501,7 +2579,7 @@ def recheck_replacements(
         passed = recheck_one(config, cfg)
         if passed is None:
             return None
-        if passed and activate_replacement(config):
+        if passed and not aborted() and activate_replacement(config):
             return True
         if not passed:
             LOG.info("replacement config '%s' failed its check", config.name)
@@ -2584,22 +2662,15 @@ def recheck_active() -> None:
 
 def recheck_loop() -> None:
     """background thread running recheck_active() on its own interval."""
-    last_s = stable_clock_s()
+    global last_recheck_s
+    with STATE_LOCK:
+        if last_recheck_s is None:
+            last_recheck_s = stable_clock_s()
     while not STOP.wait(1.0):
         expire_crisis_if_needed()
-        with STATE_LOCK:
-            interval_s = (
-                settings.recheck_interval_min * SEC_PER_MIN
-            )
-        if interval_s <= 0:
+        if not recheck_due():
             continue
-        if stable_clock_s() - last_s < interval_s:
-            continue
-        try:
-            recheck_active()
-        except Exception:
-            LOG.exception("recheck of the active config failed")
-        last_s = stable_clock_s()
+        run_recheck()
 
 
 # a blocking wait is not interrupted by ctrl+c on Windows, so the main

@@ -35,12 +35,12 @@ Every 60 minutes (by default), a "refresh" runs:
 3. Configs are scored on check time (≈ ping), speed (if enabled), and
    credibility (how well it has worked in the near past)
 
-4. The one with the highest score is activated.
+4. The one with the highest score is activated (unless "auto select" is off).
 
-It then rechecks the active config regularly (by default, every minute). If it
-stops working, we switch to the next best-scoring config that still works. If
-that replacement fails too, we try the second next best config. If that fails
-too, we start a new refresh.
+It immediately rechecks the active config, then rechecks it regularly (by
+default, every minute). If it stops working, we switch to the next
+best-scoring config that still works. If that replacement fails too, we try
+the second next best config. If that fails too, we start a new refresh.
 
 If a config fails `max_consecutive_fails` times in a row, it is removed and
 "deprived" for about `deprive_timeout_min` minutes (each config gets its own
@@ -183,7 +183,9 @@ when a refresh finishes). It has these phases:
    removed config is kept in the deprived list and skipped by future source
    imports until its own randomized timeout expires. The list is then sorted,
    and when "auto select" is on, the proxy switches to the best config whose
-   latest check passed.
+   latest check passed. Immediately afterwards the active config is rechecked
+   and the recheck timer restarts. A recheck that was still running is canceled
+   first, so two rechecks never overlap.
 
 A refresh is also a **crisis** when every sampled config fails its checks.
 That suggests a connection-wide problem rather than every config failing at
@@ -213,7 +215,8 @@ interfaces remain down.
 
 ### Recheck of the active config
 
-Every `recheck_interval_min` minutes:
+Every `recheck_interval_min` minutes, and immediately after every successful
+refresh:
 
 - With an active config: it is checked again. If it passes, nothing else
   happens ("still working" is logged). If it fails, the highest-scoring
@@ -243,6 +246,11 @@ expires, when v2tired logs that crisis mode timed out. When `crisis_check_urls`
 is empty, the checks are skipped and crisis mode ends only when its timeout
 expires. The credibility-window freeze still lasts until a refresh is not a
 crisis. The timeout pauses while the network interfaces are down.
+
+Rechecks never overlap. If a recheck is still running when a refresh finishes,
+it is canceled and a new recheck starts after it has stopped. The refresh's
+immediate recheck restarts the recheck timer, so the next periodic recheck
+happens one full interval later.
 
 The regular `refresh_interval_min` timer continues normally during crisis mode.
 Both timers (refresh and recheck) use a clock that is not affected by changes
@@ -332,7 +340,7 @@ ignored.
 | Field | Description  |
 |-|-|
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
-| `recheck_interval_min` | Minutes between rechecks of the active config. `0` disables periodic rechecks. Default: `1`. |
+| `recheck_interval_min` | Minutes between rechecks of the active config. A successful refresh triggers one immediately and restarts this timer. `0` disables periodic rechecks. Default: `1`. |
 | `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
 | `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks use them too. When empty, those refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
 | `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip both refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty. Default: `true`. |
