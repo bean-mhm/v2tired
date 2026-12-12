@@ -366,6 +366,10 @@
       background: var(--pop); }
     .task-card .btn.icon { width: 34px; min-height: 34px;
       border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
+    .task-card .btn.icon:hover { transform: translate(-1px, -1px);
+      box-shadow: 3px 3px 0 var(--shadow-ink); }
+    .task-card .btn.icon:active { transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--shadow-ink); }
     .tasks-empty { display: flex; align-items: center; justify-content: center;
       min-height: 120px; text-align: center; font-weight: 700; }
 
@@ -1050,7 +1054,7 @@ function update_running_tasks_button(count) {
         }
         current.style.opacity =
             current.style.opacity === "0.7" ? "1" : "0.7";
-    }, 400);
+    }, 500);
 }
 
 function update_running_tasks_ui() {
