@@ -369,6 +369,7 @@ class XrayProcess:
         self.quiet: bool = quiet
         self.process: subprocess.Popen | None = None
         self.stopping: bool = False
+        self.task_id: int | None = None
         self.output: collections.deque = collections.deque(maxlen=30)
 
     def read_output(self) -> None:
@@ -490,6 +491,17 @@ class XrayProcess:
                 pass
         with LIVE_LOCK:
             LIVE_PROCESSES.discard(self)
+
+
+def kill_task_processes(task_id: int) -> None:
+    """stop the temporary Xray children that belong to one running task."""
+    with LIVE_LOCK:
+        victims = [
+            p for p in LIVE_PROCESSES
+            if p.label != "main" and p.task_id == task_id
+        ]
+    for victim in victims:
+        victim.stop()
 
 
 def kill_temporary_processes() -> None:

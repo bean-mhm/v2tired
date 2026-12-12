@@ -627,6 +627,16 @@ Log in with the panel password, then:
   checked only when "auto select highest score" is on), toggle "auto select
   highest score", show this README.md, open the settings, or shut v2tired down.
 
+- A refresh and every manual check or check-plus-speed-test batch are running
+  tasks. While at least one task is running, a clock button appears in the
+  title bar to the left of search and blinks between full and half opacity.
+  It opens "running tasks (N)", which lists each task with its name, current
+  stage, progress bar and a cancel button. When the last task finishes, the
+  open window shows "no running tasks". Canceling a manual check stops the
+  remaining work but keeps the check times and speed-test results that already
+  finished; it does not restore the values from before the task. Canceling a
+  refresh works like the refresh cancel action in the main menu.
+
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`
   editor (including routing rules), the blocked configs and the deprived
@@ -717,7 +727,7 @@ curl -b cookies.txt \
 
 | Method and route | Purpose  |
 |-|-|
-| `GET /api/status` | Runtime summary: refresh state, active config, SOCKS address, config count, next refresh time and alerts. |
+| `GET /api/status` | Runtime summary: refresh state, running tasks (id, name, stage and progress), active config, SOCKS address, config count, next refresh time and alerts. |
 | `GET /api/configs` | Current config rows and their score, check, speed-test, credibility and selection data. Returns `rev` and `configs`. |
 | `GET /api/logs?after=N` | Log lines newer than sequence number `N`, plus the latest sequence number. Omit `after` to read from the beginning of the retained ring buffer. |
 | `GET /api/settings` | Current `settings.toml` text, version, active log level, blocked entries and deprived entries with absolute expiry and remaining seconds. |
@@ -742,12 +752,13 @@ configs also accept `{"all":true}`.
 | `/api/block` | `{"key":"..."}` or `{"keys":[...]}` | Remove configs and prevent source imports from adding them again. |
 | `/api/unblock` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | Unblock one, several or all blocked configs. |
 | `/api/undeprive` | `{"key":"..."}`, `{"keys":[...]}` or `{"all":true}` | End the temporary source exclusion for one, several or all deprived configs. |
-| `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs. Set `speed` to `true` to also run speed tests. |
+| `/api/check` | `{"key":"...","speed":true}` or `{"keys":[...],"speed":false}` | Queue checks for current configs as a running task. Set `speed` to `true` to also run speed tests. The response includes the task `id`. |
 | `/api/speed_test_top` | `{"count":50,"activate":true}` | Speed test the best-scoring working configs in the background, clamped between 0 and the number of working configs. With `activate`, the fastest tested config that passed becomes active unless every tested config failed. |
 | `/api/search` | `{"pattern":"...","scope":"configs"}`, or a `scope` of `"local"`, `"blocked"` or `"deprived"` | Regex-search names and share links of the current configs (the default), local configs, blocked configs or deprived configs; returns matching config keys. |
 | `/api/refresh` | `{}` | Start a refresh. |
 | `/api/clear_refresh` | `{}` | Clear the current config list and refresh from sources. |
 | `/api/cancel_refresh` | `{}` | Cancel a running refresh. |
+| `/api/cancel_task` | `{"id":1}` | Cancel the running task with that id. Tasks already finished return `ok: false`. |
 | `/api/clear_failing` | `{}` | Remove every config whose latest check failed, regardless of consecutive failures. |
 | `/api/auto_select` | `{"value":true}` | Enable or disable automatic selection of the highest-scoring working config. |
 | `/api/quit` | `{}` | Shut down v2tired and its proxy process. |
@@ -758,8 +769,10 @@ configs also accept `{"all":true}`.
 | `/api/local/from_configs` | `{"mode":"working"}` or `{"mode":"all"}` | Copy working configs, or every current config, into `local-configs.txt`. |
 
 Most state-changing actions return `{"ok":true}` and often a `count` or
-`note`. Checks and refreshes run asynchronously; poll `/api/status` and
-`/api/configs` to observe their progress and results. The `rev` field changes
-when config state changes and can be used to avoid re-fetching the config list
-unnecessarily. Treat config keys as opaque identifiers and pass share links
-back only to endpoints that explicitly accept text or links.
+`note`. Checks and refreshes run asynchronously as running tasks; poll
+`/api/status` and `/api/configs` to observe their progress and results. A
+manual check returns the task `id`, which can be passed to `/api/cancel_task`.
+The `rev` field changes when config state changes and can be used to avoid
+re-fetching the config list unnecessarily. Treat config keys as opaque
+identifiers and pass share links back only to endpoints that explicitly accept
+text or links.

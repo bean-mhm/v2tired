@@ -350,6 +350,25 @@
     [data-palette="raven"] pre.logs .log-error { color: indianred; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; }
 
+    /* running tasks */
+    .task-card {
+      display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+      background: var(--paper); border: var(--bd) solid var(--ink);
+      box-shadow: var(--shadow);
+    }
+    .task-head { display: flex; align-items: flex-start; gap: 12px;
+      justify-content: space-between; }
+    .task-name { align-self: center; font-weight: 700; overflow-wrap: anywhere; }
+    .task-stage { font: 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+    .task-progress { height: 12px; background: var(--card);
+      border: 2px solid var(--ink); }
+    .task-progress i { display: block; height: 100%; width: 0;
+      background: var(--pop); }
+    .task-card .btn.icon { width: 34px; min-height: 34px;
+      border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
+    .tasks-empty { display: flex; align-items: center; justify-content: center;
+      min-height: 120px; text-align: center; font-weight: 700; }
+
     /* settings */
     .page-head { display: flex; align-items: center; gap: 14px;
       margin-bottom: 18px; }
@@ -529,6 +548,7 @@ const ICONS = {
     log_debug: '<path d="M8 5L3 12l5 7M16 5l5 7-5 7"/>' +
         '<path d="M13 4l-2 16"/>',
     search: '<circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     dots: '<rect x="10" y="3" width="4" height="4" fill="currentColor"/>' +
         '<rect x="10" y="10" width="4" height="4" fill="currentColor"/>' +
         '<rect x="10" y="17" width="4" height="4" fill="currentColor"/>',
@@ -592,6 +612,7 @@ const S = {
     menu_anchor: null,
     log_after: 0, log_timer: null, log_selecting: false, offline: false,
     log_session: 0, log_loading: false, stopped: false,
+    tasks_blink: null,
     blocked: table_state(), deprived: table_state(),
     deprived_loading: false,
     local: table_state(),
@@ -965,6 +986,104 @@ function refresh_label() {
     const ago = Math.floor((now - status.last_refresh_ts) / 60);
     const left = Math.max(0, Math.ceil(status.next_refresh_ts - now));
     return "refresh (" + ago + " m ago, next: " + fmt_clock(left) + ")";
+}
+
+// running tasks: the refresh and every manual check batch
+function running_tasks() {
+    return (S.status && S.status.tasks) || [];
+}
+
+function task_percent(task) {
+    if (!task.total) {
+        return 0;
+    }
+    return Math.max(0, Math.min(
+        100, Math.round(100 * task.done / task.total)
+    ));
+}
+
+function task_card_html(task) {
+    return '<div class="task-card">' +
+        '<div class="task-head"><span class="task-name">' +
+        esc(task.name) + "</span>" +
+        btn("cancel-task", "x", "cancel task", "icon",
+            'data-task-id="' + task.id + '"') +
+        "</div>" +
+        '<div class="task-stage">' + esc(task.stage || "") + "</div>" +
+        '<div class="task-progress"><i style="width:' +
+        task_percent(task) + '%"></i></div></div>';
+}
+
+function tasks_body_html(tasks) {
+    if (!tasks.length) {
+        return '<div class="tasks-empty">no running tasks</div>';
+    }
+    return tasks.map(task_card_html).join("");
+}
+
+function update_running_tasks_button(count) {
+    const button = $("#running-tasks-button");
+    if (!button) {
+        return;
+    }
+    const visible = count > 0;
+    button.hidden = !visible;
+    if (!visible) {
+        if (S.tasks_blink) {
+            clearInterval(S.tasks_blink);
+            S.tasks_blink = null;
+        }
+        button.style.opacity = "1";
+        return;
+    }
+    if (S.tasks_blink) {
+        return;
+    }
+    button.style.opacity = "1";
+    // blinking while a task is running
+    S.tasks_blink = setInterval(() => {
+        const current = $("#running-tasks-button");
+        if (!current || current.hidden) {
+            clearInterval(S.tasks_blink);
+            S.tasks_blink = null;
+            return;
+        }
+        current.style.opacity =
+            current.style.opacity === "0.7" ? "1" : "0.7";
+    }, 400);
+}
+
+function update_running_tasks_ui() {
+    const tasks = running_tasks();
+    update_running_tasks_button(tasks.length);
+    const sheet = $("#tasks-sheet");
+    if (!sheet) {
+        return;
+    }
+    const title = sheet.querySelector(".sheet-head h2");
+    if (title) {
+        title.textContent = "running tasks (" + tasks.length + ")";
+    }
+    const body = sheet.querySelector(".tasks-body");
+    if (body) {
+        body.innerHTML = tasks_body_html(tasks);
+    }
+}
+
+function show_running_tasks() {
+    const tasks = running_tasks();
+    const overlay = open_overlay(
+        '<div class="sheet" id="tasks-sheet" style="max-width:560px">' +
+        '<div class="sheet-head"><h2>running tasks (' + tasks.length +
+        ")</h2>" + btn("close-overlay", "x", "close", "icon") +
+        '</div><div class="sheet-body tasks-body">' +
+        tasks_body_html(tasks) + "</div></div>"
+    );
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            close_overlay();
+        }
+    });
 }
 
 function main_menu_items() {
@@ -1967,6 +2086,7 @@ async function poll() {
         S.status = status;
         S.offline = false;
         handle_alerts(status.alerts, status.boot_id);
+        update_running_tasks_ui();
         if (status.rev !== S.rev) {
             const data = await api("configs");
             if (S.stopped) {
@@ -3354,6 +3474,14 @@ const ACTIONS = {
         render_table();
     },
     "main-menu": (el) => open_menu(el, main_menu_items()),
+    "running-tasks": show_running_tasks,
+    "cancel-task": async (el) => {
+        const task_id = Number(el.dataset.taskId);
+        const data = await act("cancel_task", {id: task_id});
+        if (data && !data.ok) {
+            toast("the task had already finished");
+        }
+    },
     "row-menu": (el) => open_menu(el, row_menu_items(row_key(el))),
     "copy": async (el) => {
         const config = S.configs.find((item) => item.key === row_key(el));
@@ -3689,6 +3817,8 @@ function build_shell() {
         '<header id="bar"><button class="logo" data-action="home" ' +
         'data-tip="home">v2tired</button>' +
         '<div class="bar-actions">' +
+        btn("running-tasks", "clock", "running tasks", "icon",
+            'id="running-tasks-button" hidden') +
         btn("toggle-search", "search", "search", "icon wide-only") +
         btn("main-menu", "dots", "menu", "icon") + "</div></header>" +
         '<div id="progress" style="display:none"><i style="width:0"></i>' +

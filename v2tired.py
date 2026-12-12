@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -85,6 +85,7 @@ from proxy import (
     fetch,
     guess_lan_ip,
     kill_all_processes,
+    kill_task_processes,
     kill_temporary_processes,
     outbound_from_link,
     pick_free_port,
@@ -480,9 +481,111 @@ CANCEL_REFRESH: threading.Event = threading.Event()
 WAKE: threading.Event = threading.Event()
 
 
-def aborted() -> bool:
-    """true when the program is stopping or a refresh was canceled."""
-    return STOP.is_set() or CANCEL_REFRESH.is_set()
+# running tasks (refresh and manual checks)
+
+@dataclass
+class Task:
+    """a cancellable background operation shown in the control panel."""
+
+    id: int
+    name: str
+    kind: str
+    stage: str = ""
+    done: int = 0
+    total: int = 0
+    check_total: int = 0
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+TASKS: dict = {}  # task id -> Task
+TASK_COUNTER: int = 0
+CURRENT_TASK: threading.local = threading.local()
+refresh_task: Task | None = None
+
+
+def current_task() -> Task | None:
+    """the task running on this thread, if any."""
+    return getattr(CURRENT_TASK, "task", None)
+
+
+@contextlib.contextmanager
+def task_context(task: Task | None):
+    """make a task current for this thread; None is a no-op."""
+    if task is None:
+        yield
+        return
+    previous = current_task()
+    CURRENT_TASK.task = task
+    try:
+        yield
+    finally:
+        CURRENT_TASK.task = previous
+
+
+def create_task(name: str, kind: str) -> Task:
+    global TASK_COUNTER
+    with STATE_LOCK:
+        TASK_COUNTER += 1
+        task = Task(TASK_COUNTER, name, kind)
+        TASKS[task.id] = task
+    bump_rev()
+    return task
+
+
+def finish_task(task: Task) -> None:
+    global refresh_task
+    with STATE_LOCK:
+        TASKS.pop(task.id, None)
+        if refresh_task is task:
+            refresh_task = None
+    bump_rev()
+
+
+def task_stage_text(task: Task) -> str:
+    """the current stage, with its progress and the total config count."""
+    if task.total <= 0:
+        return task.stage
+    prefix = task.stage + " " if task.stage else ""
+    text = f"{prefix}{task.done}/{task.total}"
+    if task.stage == "checking" and task.check_total:
+        text += f" ({task.check_total})"
+    return text
+
+
+def tasks_payload_locked() -> list:
+    return [
+        {
+            "id": task.id,
+            "name": task.name,
+            "stage": task_stage_text(task),
+            "done": task.done,
+            "total": task.total,
+        }
+        for task in TASKS.values()
+    ]
+
+
+def cancel_task(task_id: int) -> bool:
+    """cancel one running task; false when it already finished."""
+    with STATE_LOCK:
+        task = TASKS.get(task_id)
+        if task is None:
+            return False
+        task.cancel_event.set()
+        if task.kind == "refresh":
+            CANCEL_REFRESH.set()
+    kill_task_processes(task.id)
+    return True
+
+
+def aborted(task: Task | None = None) -> bool:
+    """true when the program is stopping or the current task was canceled."""
+    if STOP.is_set():
+        return True
+    task = task or current_task()
+    if task is not None:
+        return task.cancel_event.is_set()
+    return CANCEL_REFRESH.is_set()
 
 
 @contextlib.contextmanager
@@ -493,6 +596,8 @@ def temporary_proxy(outbound: dict):
     for _attempt in range(2):
         port = pick_free_port()
         process = XrayProcess(build_test_config(outbound, port), "temp", True)
+        task = current_task()
+        process.task_id = task.id if task is not None else None
         error = process.start("127.0.0.1", port, 8.0)
         if error is None:
             break
@@ -510,11 +615,15 @@ def temporary_proxy(outbound: dict):
 
 def check_config_link(share_link: str, cfg: Settings) -> tuple | None:
     """check one config; returns (ok, average seconds), or None."""
+    if aborted():
+        return None
     try:
         outbound = outbound_from_link(share_link, cfg)
         elapsed: list = []
         with temporary_proxy(outbound) as port:
             for item in cfg.check_urls:
+                if aborted():
+                    return None
                 result = fetch(
                     item.url,
                     ("127.0.0.1", port),
@@ -550,13 +659,17 @@ def format_speed(speed: float) -> str:
 
 def speed_test_config(
     config: Config, cfg: Settings, in_refresh: bool = False
-) -> bool:
-    """download every speed test URL; return true when all succeed."""
+) -> bool | None:
+    """download every speed test URL; None when the task was canceled."""
+    if aborted():
+        return None
     try:
         outbound = outbound_from_link(config.share_link, cfg)
         speeds: list = []
         with temporary_proxy(outbound) as port:
             for item in cfg.speed_test_urls:
+                if aborted():
+                    return None
                 result = fetch(
                     item.url,
                     ("127.0.0.1", port),
@@ -581,8 +694,8 @@ def speed_test_config(
     except Exception as error:
         LOG.debug("speed test failed: %s", error)
         if aborted():
-            # a canceled refresh or shutdown is not a failed speed test
-            return False
+            # a canceled task or shutdown is not a failed speed test
+            return None
         with STATE_LOCK:
             update_config_score(
                 config, cfg, speed_test_passed=False, in_refresh=in_refresh
@@ -1274,6 +1387,46 @@ refresh_check_total: int = 0
 last_refresh_end: float | None = None  # stable_clock_s() value
 
 
+def set_refresh_progress(
+    phase: str | None = None,
+    done: int | None = None,
+    total: int | None = None,
+    check_total: int | None = None,
+) -> None:
+    """update the refresh status and its running task together."""
+    global refresh_phase, refresh_done, refresh_total, refresh_check_total
+    with STATE_LOCK:
+        task = refresh_task
+        if phase is not None:
+            refresh_phase = phase
+            if task is not None:
+                task.stage = phase
+        if done is not None:
+            refresh_done = done
+            if task is not None:
+                task.done = done
+        if total is not None:
+            refresh_total = total
+            if task is not None:
+                task.total = total
+        if check_total is not None:
+            refresh_check_total = check_total
+            if task is not None:
+                task.check_total = check_total
+        bump_rev()
+
+
+def set_refresh_cancel() -> None:
+    """stop the running refresh without touching other tasks."""
+    with STATE_LOCK:
+        CANCEL_REFRESH.set()
+        task = refresh_task
+        if task is not None:
+            task.cancel_event.set()
+    if task is not None:
+        kill_task_processes(task.id)
+
+
 def cancel_refresh_for_network() -> bool:
     """cancel an offline refresh and preserve outage state."""
     global network_outage_reported, refresh_network_canceled
@@ -1294,8 +1447,7 @@ def cancel_refresh_for_network() -> bool:
         bump_rev()
     LOG.warning("network is disconnected; cancelling the refresh as a crisis")
     push_alert("warning", "network disconnected; refresh canceled")
-    CANCEL_REFRESH.set()
-    kill_temporary_processes()
+    set_refresh_cancel()
     return True
 
 
@@ -1541,6 +1693,8 @@ def check_task(config: Config, cfg: Settings) -> None:
         return
     with STATE_LOCK:
         refresh_done += 1
+        if refresh_task is not None:
+            refresh_task.done = refresh_done
         update_config_score(
             config, cfg, check_result=outcome, in_refresh=True
         )
@@ -1651,8 +1805,6 @@ def run_checks(
     when selected is omitted, max_checks_per_refresh may limit the sample.
     returns the sample, crisis status and pre-check credibility state.
     """
-    global refresh_phase, refresh_done, refresh_total
-    global refresh_check_total
     with STATE_LOCK:
         snapshot = list(configs) if selected is None else list(selected)
         check_total = len(snapshot)
@@ -1667,12 +1819,20 @@ def run_checks(
         previous_states = {
             id(item): config_credibility_window_state(item) for item in snapshot
         }
-        refresh_phase = phase
-        refresh_done, refresh_total = 0, len(snapshot)
-        refresh_check_total = check_total
-        bump_rev()
+        set_refresh_progress(
+            phase=phase,
+            done=0,
+            total=len(snapshot),
+            check_total=check_total,
+        )
+    task = current_task()
+
+    def check_one(item: Config) -> None:
+        with task_context(task):
+            check_task(item, cfg)
+
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
-        futures = [pool.submit(check_task, item, cfg) for item in snapshot]
+        futures = [pool.submit(check_one, item) for item in snapshot]
         for future in futures:
             future.result()
     crisis = False
@@ -1695,6 +1855,8 @@ def speed_task(
     with STATE_LOCK:
         if in_refresh:
             refresh_done += 1
+            if refresh_task is not None:
+                refresh_task.done = refresh_done
         bump_rev()
 
 
@@ -1706,7 +1868,6 @@ def run_speed_tests(
     in_refresh: bool = False,
 ) -> list:
     """speed test the best scoring configs among the given checked ones."""
-    global refresh_phase, refresh_done, refresh_total
     if limit is None:
         limit = cfg.top_configs_to_speed_test_after_refresh
     if limit <= 0:
@@ -1716,12 +1877,20 @@ def run_speed_tests(
         passed.sort(key=lambda item: -item.score())
         candidates = passed[:limit]
         if in_refresh:
-            refresh_phase = phase
-            refresh_done, refresh_total = 0, len(candidates)
-        bump_rev()
+            set_refresh_progress(
+                phase=phase, done=0, total=len(candidates)
+            )
+        else:
+            bump_rev()
+    task = current_task()
+
+    def speed_one(item: Config) -> None:
+        with task_context(task):
+            speed_task(item, cfg, in_refresh)
+
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
         futures = [
-            pool.submit(speed_task, item, cfg, in_refresh)
+            pool.submit(speed_one, item)
             for item in candidates
         ]
         for future in futures:
@@ -1758,7 +1927,15 @@ def manual_check(
         text = f"{name}: check passed in {seconds * 1000:.0f} ms"
         speed_passed = None
         if with_speed:
+            task = current_task()
+            if task is not None and task.total <= 1:
+                with STATE_LOCK:
+                    task.stage = "speed testing"
+                    bump_rev()
             speed_passed = speed_test_config(config, cfg)
+            if speed_passed is None:
+                # canceled during the speed test; the check result stays
+                return True, None
             with STATE_LOCK:
                 # a failed speed test counts as a failed check
                 prune_failed_configs(cfg)
@@ -1775,7 +1952,9 @@ def manual_check(
         return None
 
 
-def manual_check_many(keys: list, with_speed: bool) -> None:
+def manual_check_many(
+    keys: list, with_speed: bool, task: Task | None = None
+) -> None:
     """check a selected batch with the configured concurrency limit."""
     with STATE_LOCK:
         cfg = settings
@@ -1788,13 +1967,20 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
         return
     passed_checks = 0
     passed_speed_tests = 0
+    task = task or current_task()
+
+    def check_one(key: str) -> tuple | None:
+        with task_context(task):
+            return manual_check(key, with_speed, False)
+
     with ThreadPoolExecutor(max_workers=cfg.max_concurrent_checks) as pool:
-        futures = [
-            pool.submit(manual_check, key, with_speed, False)
-            for key in found
-        ]
-        for future in futures:
+        futures = [pool.submit(check_one, key) for key in found]
+        for future in as_completed(futures):
             result = future.result()
+            if task is not None:
+                with STATE_LOCK:
+                    task.done += 1
+                    bump_rev()
             if result is None:
                 continue
             check_passed, speed_passed = result
@@ -1802,6 +1988,8 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
                 passed_checks += 1
             if speed_passed is True:
                 passed_speed_tests += 1
+    if task is not None and task.cancel_event.is_set():
+        return
     parts = [
         f"checked {count_noun(len(found), 'config')}: "
         f"{count_noun(passed_checks, 'passed check')}",
@@ -1812,6 +2000,25 @@ def manual_check_many(keys: list, with_speed: bool) -> None:
         )
     parts.append(f"{len(found) - passed_checks} failed")
     push_alert("info", ", ".join(parts))
+
+
+def run_manual_check_task(
+    task: Task, keys: list, with_speed: bool
+) -> None:
+    """run a manual check batch as a cancellable running task."""
+    try:
+        with task_context(task):
+            if len(keys) > 1:
+                manual_check_many(keys, with_speed, task)
+            else:
+                manual_check(keys[0], with_speed)
+                with STATE_LOCK:
+                    task.done = max(task.done, task.total)
+                    bump_rev()
+    except Exception:
+        LOG.exception("manual check task failed")
+    finally:
+        finish_task(task)
 
 
 def speed_test_top(count: int, activate_fastest: bool) -> None:
@@ -1920,8 +2127,7 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             "network is disconnected; cancelling the refresh as a crisis"
         )
         push_alert("warning", "network disconnected; refresh canceled")
-        CANCEL_REFRESH.set()
-        kill_temporary_processes()
+        set_refresh_cancel()
     switched = False
     if wanted and best is not None:
         try:
@@ -1997,14 +2203,21 @@ def cancel_refresh_for_crisis(
         "direct crisis_check_urls failed %s; refresh canceled", phase
     )
     push_alert("warning", "direct crisis check failed; refresh canceled")
-    CANCEL_REFRESH.set()
-    kill_temporary_processes()
+    set_refresh_cancel()
 
 
 def run_refresh(recheck_triggered: bool = False) -> None:
     """run a refresh without overlapping another scoring operation."""
+    global refresh_task
     with REFRESH_LOCK:
-        run_refresh_locked(recheck_triggered)
+        task = create_task("refresh", "refresh")
+        with STATE_LOCK:
+            refresh_task = task
+        try:
+            with task_context(task):
+                run_refresh_locked(recheck_triggered)
+        finally:
+            finish_task(task)
 
 
 def run_refresh_locked(recheck_triggered: bool = False) -> None:
@@ -2029,6 +2242,10 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
         )
         refresh_done = refresh_total = 0
         refresh_check_total = 0
+        task = refresh_task
+        if task is not None:
+            task.stage = refresh_phase
+            task.done = task.total = task.check_total = 0
         pre_refresh_snapshot = list(configs)
         pre_refresh_states = {
             id(item): config_credibility_window_state(item)
@@ -2049,6 +2266,9 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             cancel_refresh_for_crisis(
                 pre_refresh_snapshot, pre_refresh_states, "at refresh start"
             )
+
+        if not aborted():
+            set_refresh_progress(phase="reading sources")
 
         if not aborted() and network_is_disconnected():
             cancel_refresh_for_network()
@@ -2128,6 +2348,8 @@ def run_refresh_locked(recheck_triggered: bool = False) -> None:
             refresh_running = False
             refresh_finalized = False
             refresh_phase = ""
+            if refresh_task is not None:
+                refresh_task.stage = ""
             bump_rev()
         if not STOP.is_set():
             CANCEL_REFRESH.clear()
@@ -2144,10 +2366,10 @@ def request_refresh(
 ) -> bool:
     """ask the scheduler to refresh now; false if one is already running."""
     global refresh_requested, refresh_requested_by_recheck
+    if clear:
+        set_refresh_cancel()
     with STATE_LOCK:
         if clear:
-            CANCEL_REFRESH.set()
-            kill_temporary_processes()
             configs.clear()
             bump_rev()
         elif refresh_running:
@@ -2168,9 +2390,7 @@ def cancel_refresh() -> bool:
     with STATE_LOCK:
         if not refresh_running:
             return False
-        CANCEL_REFRESH.set()
-    # kill temporary Xray processes so in-flight checks end right away
-    kill_temporary_processes()
+    set_refresh_cancel()
     return True
 
 
@@ -2512,6 +2732,7 @@ def status_payload() -> dict:
             "done": refresh_done,
             "total": refresh_total,
             "check_total": refresh_check_total,
+            "tasks": tasks_payload_locked(),
             "last_refresh_ts": last_ts,
             "next_refresh_ts": next_ts,
             "auto_select": auto_select,
@@ -2730,6 +2951,14 @@ def api_cancel_refresh(_body: dict) -> dict:
     return {"ok": cancel_refresh()}
 
 
+def api_cancel_task(body: dict) -> dict:
+    try:
+        task_id = int(body.get("id", 0))
+    except (TypeError, ValueError):
+        raise ApiError("task id must be a number") from None
+    return {"ok": cancel_task(task_id)}
+
+
 def api_clear_failing(_body: dict) -> dict:
     return {"ok": True, "removed": clear_failing_configs()}
 
@@ -2792,15 +3021,18 @@ def api_check(body: dict) -> dict:
         if not found:
             raise ApiError("config not found", 404)
     with_speed = bool(body.get("speed"))
-    target = manual_check_many if len(found) > 1 else manual_check
-    if len(found) > 1:
-        args = (found, with_speed)
-    else:
-        args = (found[0], with_speed)
+    task = create_task(
+        "check + speed test" if with_speed else "check", "check"
+    )
+    with STATE_LOCK:
+        task.stage = "checking"
+        task.total = len(found)
     threading.Thread(
-        target=target, args=args, daemon=True
+        target=run_manual_check_task,
+        args=(task, found, with_speed),
+        daemon=True,
     ).start()
-    return {"ok": True, "count": len(found)}
+    return {"ok": True, "count": len(found), "task": task.id}
 
 
 def api_speed_test_top(body: dict) -> dict:
@@ -3118,6 +3350,7 @@ POST_ROUTES: dict = {
     "/api/refresh": api_refresh,
     "/api/clear_refresh": api_clear_refresh,
     "/api/cancel_refresh": api_cancel_refresh,
+    "/api/cancel_task": api_cancel_task,
     "/api/clear_failing": api_clear_failing,
     "/api/auto_select": api_auto_select,
     "/api/quit": api_quit,
