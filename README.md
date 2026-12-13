@@ -128,7 +128,8 @@ Of course, it's only cut off for the peasants, and higher ups can still enjoy wh
 | `var/state.toml` | V2Ray configs, scores, credibility-window history, blocked configs, deprived configs and the active config. Managed automatically, saved a few seconds after every change. This path is fixed under `var/`. |
 | `var/local-configs.txt` | Your own list of share links, one per line. It is read on every refresh and is always kept under `var/`. |
 | `var/log.txt` | The default log file. `--log-file FILE` can put it at a different path, and `--log-file none` disables file logging. |
-| `var/geosite-ir.txt`| Optional list of Iranian IP and domain patterns used by the default config's direct routing list. |
+| `var/geosite-ir.txt`| Optional list of Iranian IP and domain patterns used in the direct routing list in the default settings. |
+| `var/geosite-ads.txt`| A geosite matching advertisement and tracking services and porn, used in the block list in the default settings. |
 | `xray-bin/` | Downloaded Xray release (`xray` or `xray.exe`). |
 | `fonts/` | Control panel fonts. |
 | `cacert.pem` | [Windows only] An extra bundle of root certificates. TLS may be finicky on a fresh Windows install until, for example, Windows Update grabs the necessary certificates when it wants. |
