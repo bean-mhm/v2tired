@@ -2630,14 +2630,21 @@ def recheck_replacements(
 ) -> bool | None:
     """check the two best working configs and switch to the first one that
     passes. None means the check was aborted."""
-    for config in best_working_configs(exclude_key)[:2]:
+    to_recheck = best_working_configs(exclude_key)[:2]
+    for i in range(len(to_recheck)):
+        config = to_recheck[i]
         passed = recheck_one(config, cfg)
         if passed is None:
             return None
         if passed and not aborted() and activate_replacement(config):
             return True
         if not passed:
-            LOG.info("replacement config '%s' failed its check", config.name)
+            LOG.info(
+                "replacement config %d/%d failed its check: '%s'",
+                i + 1,
+                len(to_recheck),
+                config.name
+            )
     return False
 
 
