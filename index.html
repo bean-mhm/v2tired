@@ -981,7 +981,7 @@ function refresh_label() {
     if (status.refreshing) {
         const progress = status.total ?
             " " + refresh_progress_text(status) : "";
-        return "refreshing: " + status.phase + progress;
+        return "refresh: " + status.phase + progress;
     }
     if (!status.last_refresh_ts) {
         return "refresh";
