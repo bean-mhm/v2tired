@@ -77,7 +77,7 @@ then turn it back on to use YouTube.
 > and `xray` (on Windows: `python.exe` and `xray.exe`). On Android, tell your
 > VPN to bypass the Termux app.
 
-# What to do when ~~the company~~ cuts off the internet nation-wide?
+# What to do when *the company* cuts off the internet nation-wide?
 
 Of course, it's only cut off for the peasants, and higher ups can still enjoy whatever the heck they do on the internet.
 
@@ -87,7 +87,7 @@ Of course, it's only cut off for the peasants, and higher ups can still enjoy wh
 
 3. Adjust your [settings](#settingstoml-reference) for the situation:
    1. Use higher values for `timeout_sec`, `download_timeout_sec`, and `max_redirects` (e.g. 60, 120, and 100).
-   2. A faster refresh interval can also help, because, in my experience, configs start and stop working at random times in these situations (as ~~the company~~ performs experiments, I guess). I would set `refresh_interval_min` to 30.
+   2. A faster refresh interval can also help, because, in my experience, configs start and stop working at random times in these situations (as *the company* performs experiments, I guess). I would set `refresh_interval_min` to 30.
    3. Set `crisis_timeout_min` to 0 to disable crises. We're already in a super crisis!
    4. Crank `max_checks_per_refresh` as high as you can, like 100000.
    5. Set `credibility_window_duration_min` to 10 and `n_credibility_windows` to 144.
