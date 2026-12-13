@@ -88,7 +88,7 @@ Of course, it's only cut off for the peasants, and higher ups can still enjoy wh
 3. Adjust your [settings](#settingstoml-reference) for the situation:
    1. Use higher values for `timeout_sec`, `download_timeout_sec`, and `max_redirects` (e.g. 60, 120, and 100).
    2. A faster refresh interval can also help, because, in my experience, configs start and stop working at random times in these situations (as *the company* performs experiments, I guess). I would set `refresh_interval_min` to 30.
-   3. Set `crisis_timeout_min` to 0 to disable crises. We're already in a super crisis!
+   3. Set `crisis_timeout_min` to 0 to disable crises entirely (crisis mode, outage freeze, and direct `crisis_check_urls` checks during refreshes). We're already in a super crisis!
    4. Crank `max_checks_per_refresh` as high as you can, like 100000.
    5. Set `credibility_window_duration_min` to 10 and `n_credibility_windows` to 144.
    6. Set `max_consecutive_fails` to 48 or higher.
@@ -145,8 +145,8 @@ when a refresh finishes). It has these phases:
    `check_crisis_urls_during_refresh` is `true`, every refresh first checks
    all entries in `crisis_check_urls` directly, without Xray or the SOCKS proxy.
    If any entry fails, the refresh is canceled before sources or configs are
-   changed, and a crisis starts. When the list is empty or the option is off,
-   this check is skipped.
+   changed, and a crisis starts. When the list is empty, the option is off, or
+   `crisis_timeout_min` is `0`, this check is skipped.
 2. **Read sources.** `local-configs.txt` is always read first, then each entry of
    `sources` in order. Files are read directly. URLs are fetched directly
    first and, if that fails, through the currently active config. A source can
@@ -175,8 +175,8 @@ when a refresh finishes). It has these phases:
    fails, the refresh is canceled and its pre-refresh credibility-window
    histories and consecutive-failure counts are restored. The canceled refresh
    does not prune configs or select a different active config. When the list is
-   empty or `check_crisis_urls_during_refresh` is `false`, this check is
-   skipped.
+   empty, `check_crisis_urls_during_refresh` is `false`, or `crisis_timeout_min`
+   is `0`, this check is skipped.
 6. **Finish.** When `max_consecutive_fails` is greater than 0, configs that
    reach that many consecutive failed checks are removed, except the active
    and pinned configs. When `deprive_timeout_min` is greater than 0, each
@@ -194,7 +194,9 @@ consecutive-failure counts. Failed check times are kept, but speed-test
 results are left unchanged. A crisis never switches the active config.
 The credibility-window histories and failure counts stay frozen until a
 refresh is not a crisis (including passing the direct crisis checks when they
-are enabled).
+are enabled). When `crisis_timeout_min` is `0`, an all-failing refresh is not
+treated as a crisis: it does not restore histories or failure counts and does
+not start an outage freeze.
 
 v2tired also checks whether at least one non-loopback network interface is
 operational, without requiring extra permissions. Linux uses `/sys/class/net`;
@@ -212,6 +214,10 @@ Separately, when every non-loopback interface is down (for example, airplane
 mode is on), the network watcher cancels the refresh immediately and enters
 crisis mode. Crisis mode's timeout is paused while all non-loopback
 interfaces remain down.
+
+With `crisis_timeout_min = 0`, none of these paths enters crisis mode or starts
+an outage freeze. A crisis and an outage freeze that were already active end
+immediately.
 
 ### Recheck of the active config
 
@@ -245,7 +251,10 @@ leaves crisis mode active until another recheck succeeds or the timeout
 expires, when v2tired logs that crisis mode timed out. When `crisis_check_urls`
 is empty, the checks are skipped and crisis mode ends only when its timeout
 expires. The credibility-window freeze still lasts until a refresh is not a
-crisis. The timeout pauses while the network interfaces are down.
+crisis. The timeout pauses while the network interfaces are down. When
+`crisis_timeout_min` is `0`, crisis mode and the outage freeze are disabled:
+a crisis is never entered, an existing one ends immediately, and no
+`crisis_check_urls` recheck runs.
 
 Rechecks never overlap. If a recheck is still running when a refresh finishes,
 it is canceled and a new recheck starts after it has stopped. The refresh's
@@ -341,9 +350,9 @@ ignored.
 |-|-|
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. A successful refresh triggers one immediately and restarts this timer. `0` disables periodic rechecks. Default: `1`. |
-| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Default: `30`. |
-| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks use them too. When empty, those refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
-| `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip both refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty. Default: `true`. |
+| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Must be finite and `0` or greater. `0` disables crisis mode and the outage freeze; any crisis or freeze that is already active ends immediately, and refreshes never start the direct `crisis_check_urls` checks. Default: `30`. |
+| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty and `crisis_timeout_min` is greater than `0`, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks use them too. When empty, the refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. When `crisis_timeout_min` is `0`, none of these checks run. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip both refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty or `crisis_timeout_min` is `0`. Default: `true`. |
 | `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
 | `credibility_window_duration_min` | Duration of each credibility window, independent of `refresh_interval_min`. Must be finite and positive. Default: `30`. |
 | `n_credibility_windows` | How many of the latest credibility windows are remembered. A credibility window is successful when it has at least one check and none of its checks failed. One with no checks at all counts as failed. Must be `0` or greater. `0` disables the bonus and records no history. The history is frozen during an outage (see [Outage freeze during consecutive crises](#outage-freeze-during-consecutive-crises)). Default: `48`. |
@@ -588,6 +597,10 @@ cannot fill the histories with failures. It ends when a refresh is not a crisis.
 That refresh's own checks are recorded normally, then the clock resumes where it
 stopped, so the time spent frozen does not close a credibility window. The
 freeze is saved in `state.toml`, so it also survives a restart.
+
+Setting `crisis_timeout_min` to `0` disables the outage freeze. It is never
+started, and an existing one ends immediately (its paused time does not count
+towards a credibility window).
 
 ### How scores are used
 

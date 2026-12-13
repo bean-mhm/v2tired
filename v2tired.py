@@ -838,6 +838,19 @@ def thaw_credibility_windows_locked() -> bool:
     return True
 
 
+def end_crisis_and_outage_freeze_locked() -> bool:
+    """end crisis mode and thaw the outage freeze (hold STATE_LOCK)."""
+    global crisis_until_s, crisis_paused_since_s
+    ended = False
+    if crisis_until_s is not None:
+        crisis_until_s = None
+        crisis_paused_since_s = None
+        ended = True
+    if thaw_credibility_windows_locked():
+        ended = True
+    return ended
+
+
 def dump_state_locked() -> str:
     """serialize the persistent state (caller holds STATE_LOCK)."""
     lines = [
@@ -1121,6 +1134,8 @@ def load_state() -> None:
             if not math.isfinite(frozen_s) or not 0 < frozen_s <= now_s:
                 frozen_s = now_s
             credibility_windows_frozen_since_s = frozen_s
+        if settings.crisis_timeout_min <= 0:
+            end_crisis_and_outage_freeze_locked()
         advance_all_credibility_windows(settings)
     LOG.info(
         "loaded %s, %s and %s",
@@ -1440,12 +1455,20 @@ def cancel_refresh_for_network() -> bool:
         network_outage_reported = True
         refresh_network_canceled = True
         now_s = stable_clock_s()
-        if credibility_windows_frozen_since_s is None:
+        if (
+            settings.crisis_timeout_min > 0
+            and credibility_windows_frozen_since_s is None
+        ):
             credibility_windows_frozen_since_s = now_s
         if crisis_until_s is not None and crisis_paused_since_s is None:
             crisis_paused_since_s = now_s
         bump_rev()
-    LOG.warning("network is disconnected; cancelling the refresh as a crisis")
+    if settings.crisis_timeout_min > 0:
+        LOG.warning(
+            "network is disconnected; cancelling the refresh as a crisis"
+        )
+    else:
+        LOG.warning("network is disconnected; cancelling the refresh")
     push_alert("warning", "network disconnected; refresh canceled")
     set_refresh_cancel()
     return True
@@ -1777,6 +1800,8 @@ def restore_if_crisis(
     """restore the pre-refresh credibility state after an all-failing check."""
     global credibility_windows_frozen_since_s
     with STATE_LOCK:
+        if settings.crisis_timeout_min <= 0:
+            return False
         if any(item.check_time < 999.0 for item in snapshot):
             return False
         text = (
@@ -2157,7 +2182,10 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             if not network_outage_reported:
                 network_outage_reported = True
                 outage_alert = True
-            if credibility_windows_frozen_since_s is None:
+            if (
+                settings.crisis_timeout_min > 0
+                and credibility_windows_frozen_since_s is None
+            ):
                 credibility_windows_frozen_since_s = stable_clock_s()
         crisis = crisis or refresh_network_canceled
         if not crisis:
@@ -2178,9 +2206,12 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         refresh_finalized = True
         bump_rev()
     if outage_alert:
-        LOG.warning(
-            "network is disconnected; cancelling the refresh as a crisis"
-        )
+        if settings.crisis_timeout_min > 0:
+            LOG.warning(
+                "network is disconnected; cancelling the refresh as a crisis"
+            )
+        else:
+            LOG.warning("network is disconnected; cancelling the refresh")
         push_alert("warning", "network disconnected; refresh canceled")
         set_refresh_cancel()
     switched = False
@@ -2232,7 +2263,8 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
 def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
     """check the crisis URLs directly at one refresh boundary, if enabled."""
     if (
-        not cfg.crisis_check_urls
+        cfg.crisis_timeout_min <= 0
+        or not cfg.crisis_check_urls
         or not cfg.check_crisis_urls_during_refresh
     ):
         return True
@@ -2249,7 +2281,10 @@ def cancel_refresh_for_crisis(
     """cancel a refresh and restore its pre-refresh credibility state."""
     global credibility_windows_frozen_since_s
     with STATE_LOCK:
-        if credibility_windows_frozen_since_s is None:
+        if (
+            settings.crisis_timeout_min > 0
+            and credibility_windows_frozen_since_s is None
+        ):
             credibility_windows_frozen_since_s = stable_clock_s()
         restore_refresh_credibility_window_states_locked(
             snapshot, previous_states, reset_unsnapshotted=True
@@ -2304,7 +2339,11 @@ def run_refresh_locked(recheck_triggered: bool = False) -> bool:
         refresh_running = True
         refresh_phase = (
             "checking direct connectivity"
-            if cfg.crisis_check_urls and cfg.check_crisis_urls_during_refresh
+            if (
+                cfg.crisis_timeout_min > 0
+                and cfg.crisis_check_urls
+                and cfg.check_crisis_urls_during_refresh
+            )
             else "reading sources"
         )
         refresh_done = refresh_total = 0
@@ -2401,7 +2440,10 @@ def run_refresh_locked(recheck_triggered: bool = False) -> bool:
             network_canceled = refresh_network_canceled
         if network_canceled:
             with STATE_LOCK:
-                if credibility_windows_frozen_since_s is None:
+                if (
+                    settings.crisis_timeout_min > 0
+                    and credibility_windows_frozen_since_s is None
+                ):
                     credibility_windows_frozen_since_s = stable_clock_s()
                 restore_refresh_credibility_window_states_locked(
                     pre_refresh_snapshot,
@@ -2424,7 +2466,7 @@ def run_refresh_locked(recheck_triggered: bool = False) -> bool:
         flush_state()
 
     if network_canceled or crisis_probe_failed:
-        crisis_to_enter = True
+        crisis_to_enter = settings.crisis_timeout_min > 0
         finished = False
     if crisis_to_enter:
         enter_crisis(cfg)
@@ -2489,8 +2531,17 @@ def clear_failing_configs() -> int:
 
 
 def expire_crisis_if_needed() -> bool:
-    """end crisis mode after its deadline, excluding network outages."""
+    """end crisis mode after its deadline (paused during outages), or
+    immediately when crises are disabled."""
     global crisis_until_s, crisis_paused_since_s
+    if settings.crisis_timeout_min <= 0:
+        with STATE_LOCK:
+            ended = end_crisis_and_outage_freeze_locked()
+        if ended:
+            LOG.info(
+                "crises are disabled; crisis mode and outage freeze ended"
+            )
+        return ended
     now_s = stable_clock_s()
     offline = network_is_disconnected()
     with STATE_LOCK:
@@ -2515,8 +2566,12 @@ def expire_crisis_if_needed() -> bool:
 def enter_crisis(cfg: Settings) -> None:
     """start or extend crisis mode after an outage or all-failing refresh."""
     global crisis_until_s, crisis_paused_since_s
-    now_s = stable_clock_s()
     timeout_min = cfg.crisis_timeout_min
+    if timeout_min <= 0:
+        with STATE_LOCK:
+            end_crisis_and_outage_freeze_locked()
+        return
+    now_s = stable_clock_s()
     with STATE_LOCK:
         crisis_until_s = now_s + timeout_min * SEC_PER_MIN
         crisis_paused_since_s = now_s if network_is_disconnected() else None
@@ -3406,6 +3461,10 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
         old = settings
         advance_all_credibility_windows(old)
         settings = new
+        crises_ended = (
+            new.crisis_timeout_min <= 0
+            and end_crisis_and_outage_freeze_locked()
+        )
         for config in configs:
             if new.n_credibility_windows:
                 del config.recent_credibility_windows[
@@ -3415,6 +3474,8 @@ def apply_settings(new: Settings, new_server: Any, current_token: str) -> str:
                 config.recent_credibility_windows.clear()
         bump_rev()
     notes: list = []
+    if crises_ended:
+        LOG.info("crises are disabled; crisis mode and outage freeze ended")
 
     # new password: everybody except the saving browser must log in again
     if new.panel_password != old.panel_password:

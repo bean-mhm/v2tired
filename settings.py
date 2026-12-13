@@ -30,7 +30,7 @@ def toml_loads(text: str) -> dict:
 DEFAULT_DIRECT_DOMAINS: list = []
 DEFAULT_DIRECT_IPS: list = []
 DEFAULT_DIRECT_GEOSITES: list = ["[local]", "./geosite-ir.txt"]
-DEFAULT_BLOCKED_GEOSITES: list = []
+DEFAULT_BLOCKED_GEOSITES: list = [ "./geosite-ads.txt" ]
 ROUTING_LIST_NAMES: tuple = (
     "direct_domains",
     "direct_ips",
@@ -98,7 +98,8 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         f"refresh_interval_min = {DEFAULT_REFRESH_INTERVAL_MIN}",
         f"recheck_interval_min = {DEFAULT_RECHECK_INTERVAL_MIN}"
         "  # 0 disables rechecks",
-        f"crisis_timeout_min = {DEFAULT_CRISIS_TIMEOUT_MIN}",
+        f"crisis_timeout_min = {DEFAULT_CRISIS_TIMEOUT_MIN}"
+        "  # 0 disables crises",
         "crisis_check_urls = [",
         f'  {{ url = "{DEFAULT_CRISIS_CHECK_URL}", '
         f"status_code = {DEFAULT_CRISIS_CHECK_STATUS_CODE} }},",
@@ -758,9 +759,10 @@ def parse_settings_text(
             "[configs] 'recheck_interval_min' must be finite and >= 0 "
             "(0 disables rechecks)"
         )
-    if not math.isfinite(crisis_timeout) or crisis_timeout <= 0:
+    if not math.isfinite(crisis_timeout) or crisis_timeout < 0:
         raise SettingsError(
-            "[configs] 'crisis_timeout_min' must be finite and positive"
+            "[configs] 'crisis_timeout_min' must be finite and >= 0 "
+            "(0 disables crises)"
         )
     if max_checks < 0:
         raise SettingsError(
