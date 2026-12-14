@@ -61,8 +61,8 @@
       --bd: 3px; --shadow: 3px 3px 0 var(--shadow-ink);
     }
     [data-palette="penguin"] {
-      --paper: #e6edf3; --card: #f8fafc; --ink: #10151c; --pop: #d96a0b;
-      --on-pop: #ffffff; --tint: #cbd6e0; --pop2: #a85d00; --mute: #5a6775;
+      --paper: #e6edf3; --card: #f8fafc; --ink: #10151c; --pop: #ed6b01;
+      --on-pop: #ffffff; --tint: #cbd6e0; --pop2: #bc4e00; --mute: #5a6775;
       --veil: rgba(16, 21, 28, 0.55); --focus: #d96a0b;
     }
     [data-palette="chicken"] {
@@ -79,7 +79,7 @@
       --paper: #000000; --card: #10141d; --ink: #acd1e8; --pop: #103cb5;
       --on-pop: #ffffff; --tint: #14213b; --pop2: #5b82ff; --mute: #9aa8bb;
       --veil: rgba(0, 0, 0, 0.90); --focus: #5b82ff;
-      --shadow-ink: #303030;
+      --shadow-ink: #332442;
     }
 
     body {
@@ -128,8 +128,8 @@
       background: none; border: 0; padding: 0; cursor: pointer;
       user-select: none; -webkit-user-select: none;
     }
-    .logo:hover { text-decoration: underline; text-decoration-thickness: 3px; }
-    .logo:active { transform: translateY(2px); }
+    .logo:hover { transform: scaleY(1.05) }
+    .logo:active { transform: scaleX(1.05) }
     .bar-actions { display: flex; gap: 12px; }
     #searchbar {
       display: flex; gap: 12px; padding: 12px 16px; background: var(--tint);
@@ -2364,7 +2364,7 @@ async function show_settings() {
         btn("back", "back", "back to configs") + "<h1>settings</h1></div>" +
         '<section class="card"><div class="card-head"><h2>palette</h2></div><div class="row">' +
         swatch("flamingo", "#a8d8ff", "#ffe0ec") +
-        swatch("penguin", "#d96a0b", "#e6edf3") +
+        swatch("penguin", "#ed6b01", "#e6edf3") +
         swatch("chicken", "#ff6a3d", "#ffeecb") +
         swatch("panda", "#555555", "#efefef") +
         swatch("raven", "#103cb5", "#000000") + "</div></section>" +

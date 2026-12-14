@@ -654,7 +654,7 @@ def format_speed(speed: float) -> str:
     while speed >= 1024 and index < len(units) - 1:
         speed /= 1024
         index += 1
-    return "%.2f %s" % (speed, units[index])
+    return f"%.{max(0, index - 1)}f %s" % (speed, units[index])
 
 
 def speed_test_config(
@@ -1138,7 +1138,7 @@ def load_state() -> None:
             end_crisis_and_outage_freeze_locked()
         advance_all_credibility_windows(settings)
     LOG.info(
-        "loaded %s, %s and %s",
+        "loaded %s, %s, and %s",
         count_noun(len(configs), "config"),
         count_noun(len(blocked_configs), "blocked config"),
         count_noun(len(deprived_configs), "deprived config"),

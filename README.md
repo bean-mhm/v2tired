@@ -83,7 +83,7 @@ Of course, it's only cut off for the peasants, and higher ups can still enjoy wh
 
 1. Don't perform the next steps if they break any laws.
 
-2. Before anything, hit *make all configs local* in the menu, because the source(s) we use to gather configs may no longer work in the first place!
+2. Before anything, hit *make all configs local* in the menu, because the source(s) we use to gather configs may stop loading in the first place!
 
 3. Adjust your [settings](#settingstoml-reference) for the situation:
    1. Use higher values for `timeout_sec`, `download_timeout_sec`, and `max_redirects` (e.g. 60, 120, and 100).
