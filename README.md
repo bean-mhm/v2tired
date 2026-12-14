@@ -32,7 +32,7 @@ Every 60 minutes (by default), a "refresh" runs:
 
 2. A random sample of the configs (e.g. 500 out of thousands) is scanned.
 
-3. Configs are scored on check time (≈ ping), speed (if enabled), and
+3. Configs are scored on ping, speed (if enabled), and
    credibility (how well it has worked in the near past)
 
 4. The one with the highest score is activated (unless "auto select" is off).
@@ -159,14 +159,14 @@ when a refresh finishes). It has these phases:
    checked in parallel (at most `max_concurrent_checks` at a time). A check
    starts a throwaway Xray process that only uses that one config, then
    downloads every entry in `check_urls` through it. The check passes only when
-   every response matches its rules (see below). The recorded check time is the
+   every response matches its rules (see below). The recorded ping is the
    average response time across those URLs. The panel progress shows the
    completed checks out of the selected sample, followed by the total number
    of configs available before sampling.
 4. **Speed test.** The best `top_configs_to_speed_test_after_refresh` configs
    that passed in this refresh download every entry in `speed_test_urls`. Their
    speed is the average of the individual download speeds. A failed speed test
-   also fails that config's check time, adds a consecutive failure and marks
+   also fails that config's ping, adds a consecutive failure and marks
    its credibility window failed, exactly like a failed check. The default is
    0, which disables automatic speed tests to save traffic.
 5. **Final direct crisis check.** When enabled (see phase 1), all entries in
@@ -191,7 +191,7 @@ when a refresh finishes). It has these phases:
 A refresh is also a **crisis** when every sampled config fails its checks.
 That suggests a connection-wide problem rather than every config failing at
 once, so v2tired restores the pre-refresh credibility-window histories and
-consecutive-failure counts. Failed check times are kept, but speed-test
+consecutive-failure counts. Failed pings are kept, but speed-test
 results are left unchanged. A crisis never switches the active config.
 The credibility-window histories and failure counts stay frozen until a
 refresh is not a crisis (including passing the direct crisis checks when they
@@ -360,7 +360,7 @@ ignored.
 | `max_consecutive_fails` | Remove a config after this many consecutive failed checks (individual checks, not credibility windows; a failed speed test counts as one). Must be `0` or greater. `0` disables automatic removal. The active and pinned configs are exempt. Default: `2`. |
 | `deprive_timeout_min` | Keep a config removed by the consecutive-failure rule out of future source imports for about this many minutes (see `deprive_timeout_tolerance`). Its remaining time is shown in Settings, where it can be undeprived early. Must be finite and `0` or greater. `0` disables deprivation but not removal. Default: `720`. |
 | `deprive_timeout_tolerance` | Minutes of randomness in the deprivation timeout. When a config gets deprived, its timeout is picked at random, separately for each config, between `deprive_timeout_min - deprive_timeout_tolerance` and `deprive_timeout_min + deprive_timeout_tolerance` minutes (never below 0). It has no effect when `deprive_timeout_min` is `0`. Must be finite and `0` or greater. `0` gives every config exactly `deprive_timeout_min`. Default: `120`. |
-| `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's check time is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
+| `check_urls` (required) | A non-empty list of `{ url, status_code?, md5?, response_text? }` tables. A check passes only when every table passes. One table passes when the status code equals `status_code` (if given), the MD5 of the body equals `md5` (if given) and the body, read as UTF-8 plain text, equals `response_text` (if given; leading and trailing whitespace is ignored on both sides, so a trailing newline does not matter). If none of the three is given, any status from 200 to 399 passes. For example, `{ url = "http://detectportal.firefox.com/success.txt", response_text = "success" }`. The config's ping is the average response time across the list. Default file: four connectivity checks using YouTube's `generate_204`, Firefox's captive-portal success text, Microsoft's connectivity-test text and Apple's hotspot-detection success page. |
 | `speed_test_urls` (required) | A non-empty list in the same format. Every response must match its own rules, so a truncated download does not count. The config's speed is the average of the download speeds for the list. Default file: an image from the Adobe blog with its MD5. |
 | `top_configs_to_speed_test_after_refresh` | How many configs get a speed test after each refresh. `0` disables automatic speed tests. Default: `0`. |
 | `max_concurrent_checks` (required) | Size of the parallel check pool. Default file: `8`. |
@@ -497,7 +497,7 @@ actions in the panel.
 The score is the sum of three components:
 
 ```
-check_score = 1 / (avg_check_time + 1)
+check_score = 1 / (avg_ping + 1)
               or 0 if no check has run or the latest check failed
 
 speed_score = speed_mib / (speed_mib + 2)
@@ -523,7 +523,7 @@ or a failed latest check contributes 0.
 
 The speed component rewards a fast download and is less than 1. For example, a
 successful speed test at 4 MiB/s (32 Mbps) contributes `4 / 6 = 0.6667`. A
-failed speed-test attempt contributes 0 and also fails the config's check time,
+failed speed-test attempt contributes 0 and also fails the config's ping,
 so the check component becomes 0 too. A failed connectivity check does not
 change the stored speed-test result; when no speed test has ever run, the speed
 component is 0. The component is based on the latest speed-test attempt, not on
@@ -561,7 +561,7 @@ Every config counts its consecutive failed checks. Each failed check adds one,
 and a passed check resets the count to zero. Checks come from refreshes,
 rechecks of the active config and the check actions in the panel, and every
 check counts. A failed speed test also counts as a failed check: it sets the
-config's check time to failed, adds a consecutive failure and marks its
+config's ping to failed, adds a consecutive failure and marks its
 credibility window failed.
 
 When the count reaches `max_consecutive_fails`, the config is removed. The
@@ -581,7 +581,7 @@ enabled), one that fails every sampled config check, or one canceled because
 the network is down is a **crisis**. v2tired restores the pre-refresh
 credibility-window histories and consecutive-failure counts. Those failed
 checks therefore do not count towards removal or enter the credibility-window
-history, and the refresh does not switch the active config. Failed check times
+history, and the refresh does not switch the active config. Failed pings
 are kept. Speed-test results remain the last actual speed-test results; a
 failed connectivity check does not mark an unattempted speed test as failed.
 
@@ -625,16 +625,17 @@ towards a credibility window).
 
 Log in with the panel password, then:
 
-- The home page lists configs with name, score, check time, speed and
-  credibility. Credibility is the score bonus as a percentage (a bonus of
-  0.79 shows as `79%`), and `N/A` when `n_credibility_windows` is `0`. Search
-  by name or share link (see [Search](#search)). The table is split into
-  pages. Each row can be activated, pinned to the top, removed, blocked (removed
+- The home page lists configs with name, score, ping, speed and
+  credibility. The strip at the top shows the total number of configs and how
+  many are working (their latest ping passed). Credibility is the score bonus
+  as a percentage (a bonus of 0.79 shows as `79%`), and `N/A` when
+  `n_credibility_windows` is `0`. Search by name or share link (see
+  [Search](#search)). The table is split into pages. Each row can be activated, pinned to the top, removed, blocked (removed
   and never added again), copied, checked, speed tested, or have its details
   shown in a popup. The speed column shows `N/A` until a speed test
   has actually been attempted, and `failed` only when that speed test itself
   failed. A failed connectivity check does not turn an untested speed
-  into `failed`, while a failed speed test also makes the check time `failed`.
+  into `failed`, while a failed speed test also makes the ping `failed`.
 
 - Use "select configs" in the main menu to show the checkboxes, then select
   one or more rows to check, speed test, copy, pin, unpin, remove or
@@ -751,8 +752,8 @@ curl -b cookies.txt \
 
 | Method and route | Purpose  |
 |-|-|
-| `GET /api/status` | Runtime summary: refresh state, running tasks (id, name, stage and progress), active config, SOCKS address, config count, next refresh time and alerts. |
-| `GET /api/configs` | Current config rows and their score, check, speed-test, credibility and selection data. Returns `rev` and `configs`. |
+| `GET /api/status` | Runtime summary: refresh state, running tasks (id, name, stage and progress), active config, SOCKS address, config and working counts, next refresh time and alerts. |
+| `GET /api/configs` | Current config rows and their score, ping, speed-test, credibility and selection data. Returns `rev` and `configs`. |
 | `GET /api/logs?after=N` | Log lines newer than sequence number `N`, plus the latest sequence number. Omit `after` to read from the beginning of the retained ring buffer. |
 | `GET /api/settings` | Current `settings.toml` text, version, active log level, blocked entries and deprived entries with absolute expiry and remaining seconds. |
 | `GET /api/local` | Entries in `local-configs.txt`, each with `key`, `name` and `share_link`. |

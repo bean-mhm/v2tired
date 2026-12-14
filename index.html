@@ -1263,8 +1263,8 @@ async function show_config_details(key) {
         detail_copy_row("transport", data.transport) +
         detail_copy_row("TLS", data.tls) +
         detail_copy_row("score", data.score) +
-        detail_copy_row("last check time", data.check_time) +
-        detail_copy_row("last speed test result", data.speed_result) +
+        detail_copy_row("ping", data.ping) +
+        detail_copy_row("speed", data.speed_result) +
         detail_copy_row("credibility", data.credibility) +
         '</div></div></div>'
     );
@@ -1496,14 +1496,14 @@ function show_logs() {
 }
 
 // config table
-function fmt_time(config) {
+function fmt_ping(config) {
     if (!config.checked) {
         return "N/A";
     }
-    if (config.check_time >= 999) {
+    if (config.ping >= 999) {
         return "failed";
     }
-    return Math.round(config.check_time * 1000) + " ms";
+    return Math.round(config.ping * 1000) + " ms";
 }
 
 // the score bonus as a percentage, "N/A" when the bonus is disabled
@@ -1560,8 +1560,8 @@ function sort_value(config) {
     if (S.sort_key === "name") {
         return config.name.toLowerCase();
     }
-    if (S.sort_key === "time") {
-        return config.checked ? config.check_time : 1e9;
+    if (S.sort_key === "ping") {
+        return config.checked ? config.ping : 1e9;
     }
     return config.score;
 }
@@ -1933,7 +1933,7 @@ function row_html(config) {
     const active = S.status && config.key === S.status.active_key;
     const selected = S.selected.has(config.key);
     const pinned = config.pinned;
-    const time = fmt_time(config);
+    const ping_text = fmt_ping(config);
     const speed = fmt_speed(config);
     const speed_state = speed_status(config);
     const credibility = fmt_credibility(config);
@@ -1952,7 +1952,7 @@ function row_html(config) {
         "</div></div></td>" +
         '<td class="num">' + config.score.toFixed(2) + "</td>" +
         '<td class="num' + (config.checked ? "" : " muted") + '">' +
-        '<span>' + time + "</span></td>" +
+        '<span>' + ping_text + "</span></td>" +
         '<td class="num' + (speed_state === "na" ? " muted" : "") + '">' +
         '<span>' + speed + "</span></td>" +
         '<td class="num' + (credibility === "N/A" ? " muted" : "") + '">' +
@@ -2006,7 +2006,7 @@ function render_table() {
             (S.selecting ? select_head_html(SCOPES.main, rows) : "") +
             head_html(S, "name", "name", "", "main") +
             head_html(S, "score", "score", "", "main") +
-            head_html(S, "time", "check time", "", "main") +
+            head_html(S, "ping", "ping", "", "main") +
             head_html(S, "speed", "speed", "", "main") +
             head_html(S, "cred", "credibility", "", "main") +
             '<th class="plain act-col"></th></tr></thead><tbody>' +
@@ -2034,7 +2034,8 @@ function render_strip() {
         return;
     }
     const name = status.active_name || "none";
-    let right = count_noun(status.count, "config");
+    let right = count_noun(status.count, "config") + ", " +
+        status.working + " working";
     if (status.refreshing) {
         right = status.phase + (status.total ?
             " " + refresh_progress_text(status) : "");
@@ -2568,7 +2569,7 @@ async function make_local(mode) {
 function show_speed_test_top_dialog() {
     const total = S.configs.length;
     const working = S.configs.filter((item) =>
-        item.checked && item.check_time < 999).length;
+        item.checked && item.ping < 999).length;
     input_box(
         "speed test top N configs",
         "how many? (" + count_noun(total, "config") + ", " +
@@ -3640,7 +3641,7 @@ const ACTIONS = {
         } else {
             state.sort_key = key;
             state.sort_dir = (
-                key === "name" || key === "time" || key === "remaining"
+                key === "name" || key === "ping" || key === "remaining"
             ) ? 1 : -1;
         }
         state.page = 1;
@@ -3658,7 +3659,7 @@ const ACTIONS = {
     },
     "clear-failing": () => {
         const count = S.configs.filter((item) =>
-            item.checked && item.check_time >= 999).length;
+            item.checked && item.ping >= 999).length;
         if (!count) {
             toast("no configs with a failed latest check");
             return;

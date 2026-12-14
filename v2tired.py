@@ -270,15 +270,15 @@ def credibility_window_bonus(recent_credibility_windows: list) -> float:
 
 def score_value(
     checked: bool,
-    check_time: float,
+    ping: float,
     speed: float,
     speed_test_passed: bool,
     recent_credibility_windows: list,
 ) -> float:
     """the score used for display, sorting and picking the best."""
     check_score = 0.0
-    if checked and check_time < 999.0:
-        check_score = 1.0 / (check_time + 1.0)
+    if checked and ping < 999.0:
+        check_score = 1.0 / (ping + 1.0)
 
     speed_score = 0.0
     if speed_test_passed:
@@ -307,7 +307,7 @@ class Config:
     credibility_window_failed: bool = False
     # consecutive failed checks, reset by a passed check
     consecutive_fails: int = 0
-    check_time: float = 999.0
+    ping: float = 999.0
     speed: float = 0.0  # bytes per second
     speed_test_passed: bool = False
     speed_test_attempted: bool = False
@@ -326,7 +326,7 @@ class Config:
         """the score used for display, sorting and picking the best."""
         return score_value(
             self.checked,
-            self.check_time,
+            self.ping,
             self.speed,
             self.speed_test_passed,
             self.recent_credibility_windows,
@@ -339,7 +339,7 @@ class BlockedConfig:
     share_link: str
     key: str
     checked: bool = False
-    check_time: float = 999.0
+    ping: float = 999.0
     speed: float = 0.0
     speed_test_passed: bool = False
     speed_test_attempted: bool = False
@@ -354,7 +354,7 @@ class BlockedConfig:
         """the score used for display, sorting and picking the best."""
         return score_value(
             self.checked,
-            self.check_time,
+            self.ping,
             self.speed,
             self.speed_test_passed,
             self.recent_credibility_windows,
@@ -456,7 +456,7 @@ def archive_config(config: Config, archive_type: Any = BlockedConfig) -> Any:
         share_link=config.share_link,
         key=config.key,
         checked=config.checked,
-        check_time=config.check_time,
+        ping=config.ping,
         speed=config.speed,
         speed_test_passed=config.speed_test_passed,
         speed_test_attempted=config.speed_test_attempted,
@@ -735,7 +735,7 @@ def archive_state_lines(section: str, item: BlockedConfig) -> list:
         f"[[{section}]]",
         "share_link = " + toml_text(item.share_link),
         "checked = " + toml_text(item.checked),
-        "check_time = " + toml_text(float(item.check_time)),
+        "ping = " + toml_text(float(item.ping)),
         "speed = " + toml_text(float(item.speed)),
         "speed_test_passed = " + toml_text(item.speed_test_passed),
         "speed_test_attempted = " + toml_text(
@@ -888,7 +888,7 @@ def dump_state_locked() -> str:
                 config.credibility_window_failed
             ),
             "consecutive_fails = " + toml_text(config.consecutive_fails),
-            "check_time = " + toml_text(float(config.check_time)),
+            "ping = " + toml_text(float(config.ping)),
             "speed = " + toml_text(float(config.speed)),
             "speed_test_passed = " + toml_text(config.speed_test_passed),
             "speed_test_attempted = " + toml_text(
@@ -950,13 +950,13 @@ def restore_archive_item(
     if config is None:
         return None
     try:
-        check_time = float(item.get("check_time", 999.0))
+        ping = float(item.get("ping", 999.0))
         speed = float(item.get("speed", 0.0))
     except (TypeError, ValueError):
-        check_time, speed = 999.0, 0.0
+        ping, speed = 999.0, 0.0
     speed_test_passed = bool(item.get("speed_test_passed", False))
-    if not math.isfinite(check_time) or check_time < 0:
-        check_time = 999.0
+    if not math.isfinite(ping) or ping < 0:
+        ping = 999.0
     if not math.isfinite(speed) or speed < 0:
         speed = 0.0
         speed_test_passed = False
@@ -972,7 +972,7 @@ def restore_archive_item(
         "share_link": config.share_link,
         "key": config.key,
         "checked": bool(item.get("checked", False)),
-        "check_time": check_time,
+        "ping": ping,
         "speed": speed,
         "speed_test_passed": speed_test_passed,
         "speed_test_attempted": bool(
@@ -1041,12 +1041,12 @@ def load_state() -> None:
                 continue
             seen.add(config.key)
             try:
-                config.check_time = float(item.get("check_time", 999))
+                config.ping = float(item.get("ping", 999))
                 config.speed = float(item.get("speed", 0.0))
             except (TypeError, ValueError):
                 pass
-            if not math.isfinite(config.check_time) or config.check_time < 0:
-                config.check_time = 999.0
+            if not math.isfinite(config.ping) or config.ping < 0:
+                config.ping = 999.0
             if not math.isfinite(config.speed) or config.speed < 0:
                 config.speed = 0.0
                 config.speed_test_passed = False
@@ -1653,15 +1653,15 @@ def update_config_score(
     during an outage, refresh checks are recorded temporarily. a crisis
     restores the pre-refresh credibility state afterwards.
 
-    a failed speed test counts as a failed check: it fails the check time,
-    adds a consecutive failure, and makes the credibility window fail.
+    a failed speed test counts as a failed check: it fails the ping, adds a
+    consecutive failure, and makes the credibility window fail.
 
     pruning is not done here: refresh pruning happens when the refresh
     ends, recheck pruning when a recheck fails, and speed-test pruning in
     the caller after the tests finish.
     """
     if check_result is not None:
-        ok, check_time = check_result
+        ok, ping = check_result
         config.checked = True
         if in_refresh or credibility_windows_frozen_since_s is None:
             advance_config_credibility_window(config, cfg)
@@ -1672,7 +1672,7 @@ def update_config_score(
                 config.credibility_window_failed = True
                 config.consecutive_fails += 1
 
-        config.check_time = check_time if ok else 999.0
+        config.ping = ping if ok else 999.0
         # A failed connectivity check is not a speed-test result. Keep the
         # latest real speed-test result; an untested config remains N/A.
 
@@ -1685,14 +1685,14 @@ def update_config_score(
             config.speed = 0.0
             config.speed_test_passed = False
             config.checked = True
-            config.check_time = 999.0
+            config.ping = 999.0
             if in_refresh or credibility_windows_frozen_since_s is None:
                 advance_config_credibility_window(config, cfg)
                 config.credibility_window_checked = True
                 config.credibility_window_failed = True
                 config.consecutive_fails += 1
         else:
-            if config.checked and config.check_time >= 999.0:
+            if config.checked and config.ping >= 999.0:
                 # the latest check failed, so this result is not usable
                 config.speed = 0.0
                 config.speed_test_passed = False
@@ -1740,7 +1740,7 @@ def restore_config_credibility_window_state(
 ) -> None:
     """restore a config from config_credibility_window_state().
 
-    check time, speed and the checked flag are left as they are.
+    ping, speed and the checked flag are left as they are.
     """
     (
         config.recent_credibility_windows,
@@ -1802,7 +1802,7 @@ def restore_if_crisis(
     with STATE_LOCK:
         if settings.crisis_timeout_min <= 0:
             return False
-        if any(item.check_time < 999.0 for item in snapshot):
+        if any(item.ping < 999.0 for item in snapshot):
             return False
         text = (
             f"crisis: all {count_noun(len(snapshot), 'sample')} failed; "
@@ -1902,7 +1902,7 @@ def run_speed_tests(
     if limit <= 0:
         return []
     with STATE_LOCK:
-        passed = [c for c in checked if c.check_time < 999.0]
+        passed = [c for c in checked if c.ping < 999.0]
         passed.sort(key=lambda item: -item.score())
         candidates = passed[:limit]
         if in_refresh:
@@ -2098,9 +2098,9 @@ def speed_test_top(count: int, activate_fastest: bool) -> None:
         cfg = settings
         working = [
             item for item in configs
-            if item.checked and item.check_time < 999.0
+            if item.checked and item.ping < 999.0
         ]
-        working.sort(key=lambda item: (-item.score(), item.check_time))
+        working.sort(key=lambda item: (-item.score(), item.ping))
         candidates = working[:count]
         working_total = len(working)
     if not candidates:
@@ -2196,11 +2196,11 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
             advance_all_credibility_windows(cfg)
             prune_failed_configs(cfg)
         configs.sort(
-            key=lambda item: (-item.score(), item.check_time)
+            key=lambda item: (-item.score(), item.ping)
         )
         wanted = auto_select and not crisis
         best = next(
-            (c for c in configs if c.checked and c.check_time < 999.0),
+            (c for c in configs if c.checked and c.ping < 999.0),
             None,
         )
         refresh_finalized = True
@@ -2239,11 +2239,11 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         if not crisis:
             prune_failed_configs(cfg)
         configs.sort(
-            key=lambda item: (-item.score(), item.check_time)
+            key=lambda item: (-item.score(), item.ping)
         )
         working = (
             0 if crisis
-            else sum(1 for c in configs if c.check_time < 999.0)
+            else sum(1 for c in configs if c.ping < 999.0)
         )
         total = len(configs)
     if crisis:
@@ -2515,7 +2515,7 @@ def clear_failing_configs() -> int:
     with STATE_LOCK:
         doomed = [
             item for item in configs
-            if item.checked and item.check_time >= 999.0
+            if item.checked and item.ping >= 999.0
         ]
         if not doomed:
             return 0
@@ -2586,9 +2586,9 @@ def best_working_configs(exclude_key: str | None = None) -> list:
         rows = [
             item for item in configs
             if item.key != exclude_key
-            and item.checked and item.check_time < 999.0
+            and item.checked and item.ping < 999.0
         ]
-        rows.sort(key=lambda item: (-item.score(), item.check_time))
+        rows.sort(key=lambda item: (-item.score(), item.ping))
         return rows
 
 
@@ -2624,7 +2624,7 @@ def recheck_has_target() -> bool:
     """true when there is an active or working config to recheck."""
     with STATE_LOCK:
         return active_link is not None or any(
-            item.checked and item.check_time < 999.0 for item in configs
+            item.checked and item.ping < 999.0 for item in configs
         )
 
 
@@ -2721,7 +2721,7 @@ def recheck_active() -> None:
         active_failed = (
             active_config is not None
             and active_config.checked
-            and active_config.check_time >= 999.0
+            and active_config.ping >= 999.0
         )
     if in_crisis:
         crisis_check_passed = False
@@ -2912,6 +2912,10 @@ def status_payload() -> dict:
             last_ts = now_ts - (stable_clock_s() - last_refresh_end)
             if not refresh_running:
                 next_ts = last_ts + cfg.refresh_interval_min * SEC_PER_MIN
+        working = sum(
+            1 for item in configs
+            if item.checked and item.ping < 999.0
+        )
         return {
             "rev": state_rev,
             "now": now_ts,
@@ -2931,6 +2935,7 @@ def status_payload() -> dict:
             "socks_addr": format_host_port(cfg.socks_host, cfg.socks_port),
             "socks_link": socks_share_link(cfg),
             "count": len(configs),
+            "working": working,
             "alerts": list(alerts),
             "boot_id": BOOT_ID,
         }
@@ -2954,7 +2959,7 @@ def api_configs(_query: dict) -> dict:
                     round(item.bonus(), 4)
                     if settings.n_credibility_windows > 0 else None
                 ),
-                "check_time": round(item.check_time, 3),
+                "ping": round(item.ping, 3),
                 "speed": round(item.speed, 1),
                 "speed_test_passed": item.speed_test_passed,
                 "speed_test_attempted": item.speed_test_attempted,
@@ -2999,7 +3004,7 @@ def api_config_details(body: dict) -> dict:
             "share_link": config.share_link,
             "name": config.name,
             "checked": config.checked,
-            "check_time": config.check_time,
+            "ping": config.ping,
             "speed": config.speed,
             "speed_test_passed": config.speed_test_passed,
             "speed_test_attempted": config.speed_test_attempted,
@@ -3015,13 +3020,13 @@ def api_config_details(body: dict) -> dict:
     except ShareLinkError as error:
         raise ApiError(f"cannot parse config details: {error}", 400) from error
     stream = parsed.outbound.get("streamSettings", {})
-    check_time = snapshot["check_time"]
+    ping = snapshot["ping"]
     if not snapshot["checked"]:
-        check_text = "N/A"
-    elif check_time >= 999.0:
-        check_text = "failed"
+        ping_text = "N/A"
+    elif ping >= 999.0:
+        ping_text = "failed"
     else:
-        check_text = f"{check_time * 1000:.0f} ms"
+        ping_text = f"{ping * 1000:.0f} ms"
     if not snapshot["speed_test_attempted"]:
         speed_text = "N/A"
     elif not snapshot["speed_test_passed"]:
@@ -3042,7 +3047,7 @@ def api_config_details(body: dict) -> dict:
         "transport": str(stream.get("network", "raw")).lower(),
         "tls": str(stream.get("security", "none")).lower(),
         "score": f'{snapshot["score"]:.2f}',
-        "check_time": check_text,
+        "ping": ping_text,
         "speed_result": speed_text,
         "credibility": credibility,
     }
@@ -3240,7 +3245,7 @@ def api_speed_test_top(body: dict) -> dict:
     with STATE_LOCK:
         working = sum(
             1 for item in configs
-            if item.checked and item.check_time < 999.0
+            if item.checked and item.ping < 999.0
         )
     count = max(0, min(wanted, working))
     task = None
@@ -3373,7 +3378,7 @@ def api_local_from_configs(body: dict) -> dict:
         links = [
             item.share_link
             for item in configs
-            if everything or (item.checked and item.check_time < 999.0)
+            if everything or (item.checked and item.ping < 999.0)
         ]
     try:
         added = local_add(links)
