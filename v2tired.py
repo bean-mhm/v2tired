@@ -281,7 +281,8 @@ def score_value(
         check_score = 1.0 / (ping + 1.0)
 
     speed_score = 0.0
-    if speed_test_passed:
+    last_check_failed = checked and ping >= 999.0
+    if speed_test_passed and not last_check_failed:
         speed_mib = speed / 1048576.0
         speed_score = speed_mib / (speed_mib + 2.0)
 

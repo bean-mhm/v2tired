@@ -358,7 +358,7 @@
     .task-head { display: flex; align-items: flex-start; gap: 12px;
       justify-content: space-between; }
     .task-name { align-self: center; font-weight: 700; overflow-wrap: anywhere; }
-    .task-stage { font: 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+    .task-stage { font: 13px/1.4 var(--sans); overflow-wrap: anywhere; }
     .task-progress { height: 12px; background: var(--card);
       border: 2px solid var(--ink); }
     .task-progress i { display: block; height: 100%; width: 0;
@@ -955,10 +955,17 @@ function sync_server_clock(server_time, started, finished) {
     } else {
         const predicted = S.server_clock_s +
             (finished - S.server_clock_perf) / 1000;
-        // Never step the displayed clock backwards. Small forward-only
-        // corrections absorb drift without making the countdown jitter.
-        const error = Math.max(0, estimate - predicted);
-        S.server_clock_s = predicted + Math.min(0.05, error * 0.15);
+        const error = estimate - predicted;
+        if (Math.abs(error) > 0.25) {
+            // Snap large jumps, e.g. when the page timer stops during sleep
+            // while the server clock keeps running.
+            S.server_clock_s = estimate;
+        } else {
+            // Small corrections absorb drift; ignore small backwards drift
+            // so the displayed countdown does not jitter.
+            const forward = Math.max(0, error);
+            S.server_clock_s = predicted + Math.min(0.05, forward * 0.15);
+        }
     }
     S.server_clock_perf = finished;
     S.offset_s = S.server_clock_s - Date.now() / 1000;
@@ -986,7 +993,8 @@ function refresh_label() {
         return "refresh";
     }
     const now = current_server_time();
-    const ago = Math.floor((now - status.last_refresh_ts) / 60);
+    const ago = Math.max(
+        0, Math.floor((now - status.last_refresh_ts) / 60));
     const left = Math.max(0, Math.ceil(status.next_refresh_ts - now));
     return "refresh (" + ago + " m ago, next: " + fmt_clock(left) + ")";
 }

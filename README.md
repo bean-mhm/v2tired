@@ -501,7 +501,8 @@ check_score = 1 / (avg_ping + 1)
               or 0 if no check has run or the latest check failed
 
 speed_score = speed_mib / (speed_mib + 2)
-              or 0 if the latest speed test failed or has never run
+              or 0 if the latest speed test failed or has never run,
+              or if the latest check failed
 
 bonus       = passed / n_credibility_windows
               or 0 when n_credibility_windows is 0
@@ -525,9 +526,10 @@ The speed component rewards a fast download and is less than 1. For example, a
 successful speed test at 4 MiB/s (32 Mbps) contributes `4 / 6 = 0.6667`. A
 failed speed-test attempt contributes 0 and also fails the config's ping,
 so the check component becomes 0 too. A failed connectivity check does not
-change the stored speed-test result; when no speed test has ever run, the speed
-component is 0. The component is based on the latest speed-test attempt, not on
-an earlier successful test.
+change the stored speed-test result, but while the latest check has failed the
+speed component is 0. When no speed test has ever run, the speed component is
+also 0. The component is based on the latest speed-test attempt, not on an
+earlier successful test.
 
 The bonus is between 0 and 1. With the default history of 24 credibility
 windows, each successful credibility window contributes `1 / 24` to the
