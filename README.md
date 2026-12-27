@@ -247,19 +247,24 @@ for `crisis_timeout_min` minutes. A refresh canceled because the network is
 down also enters crisis mode, even when it was not started by a recheck.
 During crisis mode, rechecks check `crisis_check_urls` directly, without Xray
 or the SOCKS proxy, unless the list is empty. If every URL passes, crisis mode
-ends and a refresh starts unless one is already running. A failed crisis check
-leaves crisis mode active until another recheck succeeds or the timeout
-expires, when v2tired logs that crisis mode timed out. When `crisis_check_urls`
-is empty, the checks are skipped and crisis mode ends only when its timeout
-expires. The credibility-window freeze still lasts until a refresh is not a
-crisis. The timeout pauses while the network interfaces are down. When
+ends, a refresh starts unless one is already running, and the active config is
+rechecked immediately (even when a refresh was already running). A failed
+crisis check leaves crisis mode active until another recheck succeeds or the
+timeout expires. When the timeout expires, `crisis_check_urls` is checked
+directly before crisis mode ends. If that check fails, the timeout restarts and
+v2tired logs "crisis_check_urls failed, continuing crisis mode"; otherwise it
+logs "crisis mode timed out". When `crisis_check_urls` is empty, the checks
+are skipped and crisis mode ends when its timeout expires. The
+credibility-window freeze still lasts until a refresh is not a crisis. The
+timeout pauses while the network interfaces are down. When
 `crisis_timeout_min` is `0`, crisis mode and the outage freeze are disabled:
 a crisis is never entered, an existing one ends immediately, and no
 `crisis_check_urls` recheck runs.
 
-Rechecks never overlap. If a recheck is still running when a refresh finishes,
-it is canceled and a new recheck starts after it has stopped. The refresh's
-immediate recheck restarts the recheck timer, so the next periodic recheck
+Rechecks never overlap. If a recheck should run while one is already running
+(for example when a refresh finishes or the periodic interval elapses), the
+new recheck is skipped and the running one continues. The immediate recheck
+after a refresh restarts the recheck timer, so the next periodic recheck
 happens one full interval later.
 
 The regular `refresh_interval_min` timer continues normally during crisis mode.
@@ -351,8 +356,8 @@ ignored.
 |-|-|
 | `refresh_interval_min` (required) | Minutes between refreshes, counted from the end of the previous refresh. Default file: `60`. |
 | `recheck_interval_min` | Minutes between rechecks of the active config. A successful refresh triggers one immediately and restarts this timer. `0` disables periodic rechecks. Default: `1`. |
-| `crisis_timeout_min` | Minutes before crisis mode ends automatically. Must be finite and `0` or greater. `0` disables crisis mode and the outage freeze; any crisis or freeze that is already active ends immediately, and refreshes never start the direct `crisis_check_urls` checks. Default: `30`. |
-| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty and `crisis_timeout_min` is greater than `0`, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks use them too. When empty, the refresh checks and the crisis-mode recheck are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. When `crisis_timeout_min` is `0`, none of these checks run. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
+| `crisis_timeout_min` | Minutes before crisis mode ends automatically. When the timeout expires, `crisis_check_urls` is checked directly first if it is non-empty; a failed check restarts the timeout and keeps crisis mode active. Must be finite and `0` or greater. `0` disables crisis mode and the outage freeze; any crisis or freeze that is already active ends immediately, and refreshes never start the direct `crisis_check_urls` checks. Default: `30`. |
+| `crisis_check_urls` | A list of `{ url, status_code?, md5?, response_text? }` tables. It may be empty. When non-empty and `crisis_timeout_min` is greater than `0`, every refresh checks these URLs directly at its beginning and end (the end check is skipped when the start check fails); crisis-mode rechecks and crisis timeouts use them too. When empty, the refresh checks, crisis-mode rechecks and timeout checks are skipped, so a crisis ends only when its timeout expires, while the credibility-window freeze still lasts until a refresh is not a crisis. When `crisis_timeout_min` is `0`, none of these checks run. The same response rules as `check_urls` apply. Default: `https://www.google.com/generate_204` with `status_code = 204`. |
 | `check_crisis_urls_during_refresh` | Whether every refresh checks `crisis_check_urls` directly at its beginning and end. Set it to `false` to skip both refresh-boundary checks; crisis-mode rechecks still use `crisis_check_urls` unless the list is empty. It has no effect when `crisis_check_urls` is empty or `crisis_timeout_min` is `0`. Default: `true`. |
 | `max_checks_per_refresh` | Check at most this many randomly chosen configs per refresh. `0` means no limit. Default: `500`. |
 | `credibility_window_duration_min` | Duration of each credibility window, independent of `refresh_interval_min`. Must be finite and positive. Default: `30`. |
@@ -651,7 +656,9 @@ Log in with the panel password, then:
   working configs as a running task (optionally activating the fastest one;
   the checkbox starts checked only when "auto select highest score" is on),
   toggle "auto select highest score", show this README.md, open the settings,
-  or shut v2tired down.
+  or shut v2tired down. When there is enough space in the title bar (for
+  example on desktop or a phone in landscape), an icon-only "show logs"
+  button also sits to the left of search; the main menu item remains.
 
 - A refresh, every manual check or speed-test batch, and "speed test top N
   configs" are running tasks. While at least one task is running, a clock
@@ -679,8 +686,8 @@ Log in with the panel password, then:
   can be undeprived individually or all at once.
   The log-level selector takes effect immediately for Python and Xray; the
   command-line setting is used again on the next restart. The log dialog is
-  opened from the home page three-dots menu. Clicking its dimmed background
-  closes it.
+  opened from the home page three-dots menu or the log button in the title bar.
+  Clicking its dimmed background closes it.
 
 - Local configs are the share links in `local-configs.txt`. The list is split
   into pages and can be searched. The add button takes any pasted text: valid share links are added, everything else is ignored. The

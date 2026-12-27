@@ -2311,9 +2311,8 @@ def run_refresh(recheck_triggered: bool = False) -> None:
         finally:
             finish_task(task)
         if finished and not STOP.is_set():
-            # a recheck from before the refresh is stale now; stop it and
-            # verify the freshly selected config before the next interval
-            cancel_recheck()
+            # verify the freshly selected config before the next interval;
+            # run_recheck skips it if a recheck is already running
             if recheck_has_target():
                 run_recheck(force=True)
 
@@ -2533,7 +2532,11 @@ def clear_failing_configs() -> int:
 
 def expire_crisis_if_needed() -> bool:
     """end crisis mode after its deadline (paused during outages), or
-    immediately when crises are disabled."""
+    immediately when crises are disabled.
+
+    when the deadline passes, crisis_check_urls is checked directly first; a
+    failed check restarts the timeout and keeps crisis mode active.
+    """
     global crisis_until_s, crisis_paused_since_s
     if settings.crisis_timeout_min <= 0:
         with STATE_LOCK:
@@ -2558,10 +2561,44 @@ def expire_crisis_if_needed() -> bool:
             crisis_paused_since_s = None
         expired = now_s >= crisis_until_s
         if expired:
-            crisis_until_s = None
-    if expired:
-        LOG.info("crisis mode timed out")
-    return expired
+            deadline_s = crisis_until_s
+            cfg = settings
+            urls = list(cfg.crisis_check_urls)
+        else:
+            deadline_s = 0.0
+            cfg = settings
+            urls = []
+    if not expired:
+        return False
+    if urls:
+        try:
+            passed = check_direct_urls(urls, cfg)
+        except Exception:
+            LOG.exception("direct crisis check failed")
+            passed = False
+        if not passed:
+            continued = False
+            with STATE_LOCK:
+                if crisis_until_s == deadline_s:
+                    timeout_min = settings.crisis_timeout_min
+                    if timeout_min <= 0:
+                        end_crisis_and_outage_freeze_locked()
+                    else:
+                        crisis_until_s = now_s + timeout_min * SEC_PER_MIN
+                        crisis_paused_since_s = None
+                        continued = True
+            if continued:
+                LOG.warning(
+                    "crisis_check_urls failed, continuing crisis mode"
+                )
+            return False
+    with STATE_LOCK:
+        if crisis_until_s != deadline_s:
+            return False
+        crisis_until_s = None
+        crisis_paused_since_s = None
+    LOG.info("crisis mode timed out")
+    return True
 
 
 def enter_crisis(cfg: Settings) -> None:
@@ -2630,14 +2667,14 @@ def recheck_has_target() -> bool:
 
 
 def run_recheck(force: bool = False) -> None:
-    """run one recheck, serializing rechecks and resetting their timer.
+    """run one recheck and reset its timer, unless one is already running.
 
-    when force is false the interval is checked again after waiting for a
-    running recheck, so a refresh-triggered recheck also postpones a
-    periodic one that was about to start.
+    when force is false, the interval is checked first.
     """
     global recheck_task, last_recheck_s
-    with RECHECK_LOCK:
+    if not RECHECK_LOCK.acquire(blocking=False):
+        return
+    try:
         if not force and not recheck_due():
             return
         # rechecks are cancellable like tasks, but stay out of the panel
@@ -2654,6 +2691,8 @@ def run_recheck(force: bool = False) -> None:
                 if recheck_task is task:
                     recheck_task = None
                 last_recheck_s = stable_clock_s()
+    finally:
+        RECHECK_LOCK.release()
 
 
 def recheck_one(config: Config, cfg: Settings) -> bool | None:
@@ -2737,12 +2776,16 @@ def recheck_active() -> None:
                 if was_in_crisis:
                     crisis_until_s = None
                     crisis_paused_since_s = None
-                already_running = refresh_running
             if was_in_crisis:
                 LOG.info("crisis is over")
-                if not already_running:
-                    request_refresh()
-        return
+                request_refresh()
+        with STATE_LOCK:
+            still_in_crisis = crisis_until_s is not None
+        if still_in_crisis:
+            return
+        # recheck immediately after coming out of crisis mode, even when a
+        # refresh is already running
+        busy = False
     if busy:
         # while a refresh runs, only replace an active config that failed,
         # and only when auto select is on
