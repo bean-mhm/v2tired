@@ -203,7 +203,8 @@
     col.w-score { width: 84px; } col.w-time { width: 116px; }
     col.w-speed { width: 112px; } col.w-cred { width: 124px; }
     col.w-act { width: 282px; }
-    col.w-lact { width: 170px; }
+    col.w-lact { width: 184px; }
+    col.w-aact { width: 100px; }
     .narrow-only { display: none; }
     .acts { display: inline-flex; gap: 8px; justify-content: flex-end; }
     .act-cell { display: flex; gap: 8px; justify-content: flex-end; }
@@ -247,8 +248,8 @@
       border: var(--bd) solid var(--ink); box-shadow: var(--shadow);
     }
     .selection-bar .grow { flex: 1; }
-    .acts .btn, .row-more { min-height: 34px; width: 34px; padding: 0;
-      border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
+    .acts .btn, .row-more { flex: none; min-height: 34px; width: 34px;
+      padding: 0; border-width: 2px; box-shadow: 2px 2px 0 var(--shadow-ink); }
     .row-more { display: inline-flex; }
     .acts .btn:active, .row-more:active { transform: translate(2px, 2px);
       box-shadow: 0 0 0 var(--shadow-ink); }
@@ -509,7 +510,8 @@
       .acts { display: none; }
       col.w-name { width: 150px; }
       col.w-act { width: 56px; } col.w-score { width: 70px; }
-      col.w-lact { width: 56px; } .narrow-only { display: inline-flex; }
+      col.w-lact, col.w-aact { width: 56px; }
+      .narrow-only { display: inline-flex; }
       col.w-time { width: 108px; } col.w-speed { width: 96px; }
       col.w-cred { width: 108px; }
       td, th { padding: 8px; }
@@ -2224,7 +2226,7 @@ function archive_table_html(scope) {
         '<div class="table-wrap"><table class="settings-table">' +
         '<colgroup>' + (state.selecting ? '<col class="w-select">' : "") +
         '<col>' + (deprived ? '<col class="w-time">' : "") +
-        '<col class="w-lact"></colgroup><thead><tr>' +
+        '<col class="w-aact"></colgroup><thead><tr>' +
         (state.selecting ? select_head_html(scope, rows) : "") +
         head_html(state, "name", "name", "", scope.name) +
         (deprived ? head_html(state, "remaining", "remaining", "",
