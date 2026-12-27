@@ -58,8 +58,8 @@ DEFAULT_MAX_CHECKS_PER_REFRESH: int = 500
 DEFAULT_CREDIBILITY_WINDOW_DURATION_MIN: float = 30.0
 DEFAULT_N_CREDIBILITY_WINDOWS: int = 48
 DEFAULT_MAX_CONSECUTIVE_FAILS: int = 2
-DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 720.0
-DEFAULT_DEPRIVE_TIMEOUT_TOLERANCE: float = 120.0
+DEFAULT_DEPRIVE_TIMEOUT_MIN: float = 1440.0
+DEFAULT_DEPRIVE_TIMEOUT_TOLERANCE: float = 240.0
 DEFAULT_TOP_CONFIGS_TO_SPEED_TEST: int = 0
 
 
@@ -132,7 +132,13 @@ DEFAULT_SETTINGS_TEXT: str = "\n".join(
         "max_concurrent_checks = 8",
         "sources = [",
         '  # { type = "file", path = "./configs.txt" },  # relative paths are based on this settings file\'s directory',
-        '  { type = "url", url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt" }',
+        '  { type = "url", url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/MustafaBaqer/VestraNet-Nodes/refs/heads/main/subscriptions/mix-normal.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/Firmfox/Proxify/refs/heads/main/v2ray_configs/subscriptions/subscription-1.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/Firmfox/Proxify/refs/heads/main/v2ray_configs/subscriptions/subscription-2.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/refs/heads/main/configs/all.txt" },',
+        '  { type = "url", url = "https://raw.githubusercontent.com/roosterkid/openproxylist/refs/heads/main/V2RAY_RAW.txt" },',
         "]",
         "",
     ]
