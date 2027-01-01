@@ -668,8 +668,9 @@ Log in with the panel password, then:
   last task finishes, the open window shows "no running tasks". Canceling a
   manual check or speed test stops the remaining work but keeps the check
   times and speed-test results that already finished; it does not restore the
-  values from before the task. Canceling a refresh works like the refresh
-  cancel action in the main menu.
+  values from before the task. Canceling also interrupts in-flight downloads
+  and checks immediately. Canceling a refresh works like the refresh cancel
+  action in the main menu.
 
 - Settings holds the color palette (flamingo, penguin, chicken, panda and the
   dark blue night-time raven theme), the local configs, the `settings.toml`

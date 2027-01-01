@@ -75,10 +75,12 @@ from share_links import (
     parse_share_link,
 )
 from proxy import (
+    FetchCanceled,
     FetchError,
     XrayProcess,
     build_main_config,
     build_test_config,
+    cancel_fetch_sockets,
     check_direct_urls,
     clear_tls_contexts,
     connect_host,
@@ -509,6 +511,12 @@ def current_task() -> Task | None:
     return getattr(CURRENT_TASK, "task", None)
 
 
+def current_cancel_event() -> threading.Event | None:
+    """the cancel event of the task running on this thread, if any."""
+    task = current_task()
+    return task.cancel_event if task is not None else None
+
+
 @contextlib.contextmanager
 def task_context(task: Task | None):
     """make a task current for this thread; None is a no-op."""
@@ -575,6 +583,7 @@ def cancel_task(task_id: int) -> bool:
         task.cancel_event.set()
         if task.kind == "refresh":
             CANCEL_REFRESH.set()
+    cancel_fetch_sockets(task.cancel_event)
     kill_task_processes(task.id)
     return True
 
@@ -635,6 +644,7 @@ def check_config_link(share_link: str, cfg: Settings) -> tuple | None:
                     CHECK_MAX_BYTES,
                     cfg.user_agent,
                     connect_timeout_s=cfg.timeout_sec,
+                    cancel_event=current_cancel_event(),
                 )
                 if not verify_response(item, result):
                     LOG.debug("check failed (verification): %s", item.url)
@@ -681,6 +691,7 @@ def speed_test_config(
                     1024**4,
                     cfg.user_agent,
                     connect_timeout_s=cfg.timeout_sec,
+                    cancel_event=current_cancel_event(),
                 )
                 if not verify_response(item, result):
                     raise FetchError(
@@ -1440,6 +1451,7 @@ def set_refresh_cancel() -> None:
         if task is not None:
             task.cancel_event.set()
     if task is not None:
+        cancel_fetch_sockets(task.cancel_event)
         kill_task_processes(task.id)
 
 
@@ -1535,6 +1547,7 @@ def fetch_source_text(url: str, cfg: Settings, via: tuple | None) -> str:
         SOURCE_MAX_BYTES,
         cfg.user_agent,
         connect_timeout_s=cfg.timeout_sec,
+        cancel_event=current_cancel_event(),
     )
     if not 200 <= result.status <= 299:
         raise FetchError(f"http status {result.status}")
@@ -1551,7 +1564,11 @@ def fetch_through_active(url: str, cfg: Settings) -> str | None:
     try:
         with temporary_proxy(outbound_from_link(link, cfg)) as port:
             return fetch_source_text(url, cfg, ("127.0.0.1", port))
+    except FetchCanceled:
+        return None
     except (FetchError, ShareLinkError, OSError) as error:
+        if aborted():
+            return None
         LOG.warning("fetching %s through the active config failed: %s",
                     url, error)
         return None
@@ -1574,12 +1591,20 @@ def load_source(
         text: str | None = None
         try:
             text = fetch_source_text(source.target, cfg, None)
+        except FetchCanceled:
+            return False
         except FetchError as error:
+            if aborted():
+                return False
             LOG.info("direct fetch of %s failed (%s)", source.target, error)
             text = fetch_through_active(source.target, cfg)
         if text is None:
+            if aborted():
+                return False
             LOG.warning("source %s is unavailable", source.target)
             return False
+    if aborted():
+        return False
     found, added, filtered = add_links(extract_share_links(text), cfg)
     LOG.info(
         "source %s: %s, %s%s",
@@ -2261,16 +2286,29 @@ def finish_refresh(cfg: Settings, crisis: bool = False) -> None:
         )
 
 
-def check_refresh_crisis_urls(cfg: Settings, phase: str) -> bool:
-    """check the crisis URLs directly at one refresh boundary, if enabled."""
+def check_refresh_crisis_urls(
+    cfg: Settings, phase: str
+) -> bool | None:
+    """check the crisis URLs directly at one refresh boundary, if enabled.
+
+    returns None when the refresh was canceled during the check.
+    """
     if (
         cfg.crisis_timeout_min <= 0
         or not cfg.crisis_check_urls
         or not cfg.check_crisis_urls_during_refresh
     ):
         return True
+    if aborted():
+        return None
     try:
-        return check_direct_urls(cfg.crisis_check_urls, cfg)
+        return check_direct_urls(
+            cfg.crisis_check_urls,
+            cfg,
+            cancel_event=current_cancel_event(),
+        )
+    except FetchCanceled:
+        return None
     except Exception:
         LOG.exception("direct crisis check failed %s", phase)
         return False
@@ -2367,7 +2405,8 @@ def run_refresh_locked(recheck_triggered: bool = False) -> bool:
     snapshot: list = []
     crisis = False
     try:
-        if not check_refresh_crisis_urls(cfg, "at refresh start"):
+        start_check = check_refresh_crisis_urls(cfg, "at refresh start")
+        if start_check is False:
             crisis_probe_failed = True
             cancel_refresh_for_crisis(
                 pre_refresh_snapshot, pre_refresh_states, "at refresh start"
@@ -2424,14 +2463,15 @@ def run_refresh_locked(recheck_triggered: bool = False) -> bool:
         # a start check that failed already canceled the refresh; do not
         # check the same crisis URLs again at the end
         if not crisis_probe_failed and not aborted():
-            if not check_refresh_crisis_urls(cfg, "at refresh end"):
+            end_check = check_refresh_crisis_urls(cfg, "at refresh end")
+            if end_check is False:
                 crisis_probe_failed = True
                 cancel_refresh_for_crisis(
                     pre_refresh_snapshot,
                     pre_refresh_states,
                     "at refresh end",
                 )
-            else:
+            elif end_check is True and not aborted():
                 finish_refresh(cfg, crisis=crisis)
                 crisis_to_enter = crisis and recheck_triggered
                 finished = not crisis
@@ -2572,7 +2612,11 @@ def expire_crisis_if_needed() -> bool:
         return False
     if urls:
         try:
-            passed = check_direct_urls(urls, cfg)
+            passed = check_direct_urls(
+                urls, cfg, cancel_event=current_cancel_event()
+            )
+        except FetchCanceled:
+            return False
         except Exception:
             LOG.exception("direct crisis check failed")
             passed = False
@@ -2642,6 +2686,7 @@ def cancel_recheck() -> bool:
         if task is None:
             return False
         task.cancel_event.set()
+    cancel_fetch_sockets(task.cancel_event)
     kill_task_processes(task.id)
     return True
 
@@ -2766,9 +2811,14 @@ def recheck_active() -> None:
     if in_crisis:
         crisis_check_passed = False
         if cfg.crisis_check_urls:
-            crisis_check_passed = check_direct_urls(
-                cfg.crisis_check_urls, cfg
-            )
+            try:
+                crisis_check_passed = check_direct_urls(
+                    cfg.crisis_check_urls,
+                    cfg,
+                    cancel_event=current_cancel_event(),
+                )
+            except FetchCanceled:
+                return
         expire_crisis_if_needed()
         if crisis_check_passed:
             with STATE_LOCK:
@@ -3663,8 +3713,9 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
                 )
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            # the client disconnected before the response was sent
+        except OSError:
+            # client disconnected, stopped reading, or timed out
+            self.close_connection = True
             return
 
     def send_json(self, status: int, data: dict, cookie: str = "") -> None:
@@ -3839,6 +3890,16 @@ def request_stop() -> None:
     STOP.set()
     CANCEL_REFRESH.set()
     WAKE.set()
+    with STATE_LOCK:
+        tasks = list(TASKS.values())
+        if recheck_task is not None and not any(
+            task is recheck_task for task in tasks
+        ):
+            tasks.append(recheck_task)
+    for task in tasks:
+        task.cancel_event.set()
+    for task in tasks:
+        cancel_fetch_sockets(task.cancel_event)
     kill_temporary_processes()
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import collections
 import copy
+import errno
 import hashlib
 import http.client
 import importlib
@@ -12,6 +13,7 @@ import json
 import logging
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -539,6 +541,61 @@ class FetchError(Exception):
     """raised when a download fails for any reason."""
 
 
+class FetchCanceled(FetchError):
+    """raised when a download is stopped by a canceled task."""
+
+
+FETCH_POLL_S: float = 0.1
+ACTIVE_FETCH_SOCKETS: dict = {}  # cancel event -> sockets in use
+ACTIVE_FETCH_LOCK: threading.Lock = threading.Lock()
+
+
+def check_fetch_canceled(cancel_event: threading.Event | None) -> None:
+    """raise FetchCanceled when the event is set."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise FetchCanceled("canceled")
+
+
+def register_fetch_socket(
+    cancel_event: threading.Event | None, sock: socket.socket
+) -> None:
+    """track a socket so cancellation can wake its blocking operation."""
+    if cancel_event is None:
+        return
+    with ACTIVE_FETCH_LOCK:
+        if cancel_event.is_set():
+            raise FetchCanceled("canceled")
+        ACTIVE_FETCH_SOCKETS.setdefault(cancel_event, set()).add(sock)
+
+
+def unregister_fetch_socket(
+    cancel_event: threading.Event | None, sock: socket.socket
+) -> None:
+    """stop tracking a fetch socket."""
+    if cancel_event is None:
+        return
+    with ACTIVE_FETCH_LOCK:
+        sockets = ACTIVE_FETCH_SOCKETS.get(cancel_event)
+        if sockets is None:
+            return
+        sockets.discard(sock)
+        if not sockets:
+            del ACTIVE_FETCH_SOCKETS[cancel_event]
+
+
+def cancel_fetch_sockets(cancel_event: threading.Event | None) -> None:
+    """wake every blocking fetch socket of a canceled task."""
+    if cancel_event is None:
+        return
+    with ACTIVE_FETCH_LOCK:
+        sockets = list(ACTIVE_FETCH_SOCKETS.get(cancel_event, ()))
+    for sock in sockets:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 @dataclass
 class FetchResult:
     status: int
@@ -583,18 +640,108 @@ def recv_exact(sock: socket.socket, count: int, deadline: float) -> bytes:
     return data
 
 
+def is_ip_literal(host: str) -> bool:
+    """true when host is an IPv4 or IPv6 literal."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_host(
+    host: str, port: int, cancel_event: threading.Event | None
+) -> list:
+    """resolve host, checking cancellation while a lookup is in flight."""
+    check_fetch_canceled(cancel_event)
+    if is_ip_literal(host):
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    result: dict = {}
+
+    def resolve() -> None:
+        try:
+            result["infos"] = socket.getaddrinfo(
+                host, port, 0, socket.SOCK_STREAM
+            )
+        except OSError as error:
+            result["error"] = error
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        check_fetch_canceled(cancel_event)
+        worker.join(FETCH_POLL_S)
+    if "error" in result:
+        raise result["error"]
+    infos = result.get("infos", [])
+    if not infos:
+        raise OSError(f"cannot resolve {host}")
+    return infos
+
+
+def connect_tcp(
+    host: str,
+    port: int,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> socket.socket:
+    """connect to host:port before the deadline, stopping if canceled."""
+    infos = resolve_host(host, port, cancel_event)
+    in_progress = {
+        errno.EINPROGRESS,
+        errno.EWOULDBLOCK,
+        errno.EAGAIN,
+        getattr(errno, "WSAEWOULDBLOCK", -1),
+        getattr(errno, "WSAEINPROGRESS", -1),
+    }
+    last_error: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        check_fetch_canceled(cancel_event)
+        if deadline - time.monotonic() <= 0:
+            raise FetchError("timed out")
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.setblocking(False)
+            code = sock.connect_ex(sockaddr)
+            if code != 0 and code not in in_progress:
+                raise OSError(code, os.strerror(code))
+            while code != 0:
+                check_fetch_canceled(cancel_event)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FetchError("timed out")
+                _readable, writable, exceptional = select.select(
+                    [], [sock], [sock], min(remaining, FETCH_POLL_S)
+                )
+                if not (writable or exceptional):
+                    continue
+                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if code != 0:
+                    raise OSError(code, os.strerror(code))
+            sock.setblocking(True)
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            return sock
+        except (FetchCanceled, FetchError):
+            sock.close()
+            raise
+        except OSError as error:
+            sock.close()
+            last_error = error
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"cannot connect to {host}")
+
+
 def SOCKS5_connect(
-    proxy: tuple,
+    sock: socket.socket,
     host: str,
     port: int,
     deadline: float,
     auth: tuple | None,
-) -> socket.socket:
-    """open a tunnel through a SOCKS5 proxy; the proxy resolves 'host'."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise FetchError("timed out")
-    sock = socket.create_connection(proxy, timeout=remaining)
+) -> None:
+    """open a tunnel through a connected SOCKS5 proxy socket."""
     try:
         # method negotiation, with optional username/password
         if auth:
@@ -649,7 +796,6 @@ def SOCKS5_connect(
             recv_exact(sock, length + 2, deadline)
         else:
             raise FetchError("SOCKS5 proxy sent a bad address type")
-        return sock
     except BaseException:
         sock.close()
         raise
@@ -668,6 +814,7 @@ class ProxyConnection(http.client.HTTPConnection):
         verify: bool,
         connect_timeout_s: float,
         download_deadline: float | None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__(host, port)
         self.use_tls: bool = use_tls
@@ -676,33 +823,62 @@ class ProxyConnection(http.client.HTTPConnection):
         self.verify: bool = verify
         self.connect_timeout_s: float = connect_timeout_s
         self.download_deadline: float | None = download_deadline
+        self.cancel_event: threading.Event | None = cancel_event
+        self._tracked_sock: socket.socket | None = None
         if use_tls:
             self.default_port = 443  # keeps ':443' out of the host header
+
+    def track(self, sock: socket.socket) -> None:
+        """track a socket for cancellation, closing it if already canceled."""
+        try:
+            register_fetch_socket(self.cancel_event, sock)
+        except BaseException:
+            sock.close()
+            raise
+        self._tracked_sock = sock
+
+    def untrack(self) -> None:
+        sock = self._tracked_sock
+        self._tracked_sock = None
+        if sock is not None:
+            unregister_fetch_socket(self.cancel_event, sock)
 
     def connect(self) -> None:
         deadline = time.monotonic() + self.connect_timeout_s
         if self.download_deadline is not None:
             deadline = min(deadline, self.download_deadline)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if deadline - time.monotonic() <= 0:
             raise FetchError("timed out")
         if self.proxy:
-            sock = SOCKS5_connect(
-                self.proxy, self.host, self.port, deadline, self.auth
+            sock = connect_tcp(
+                self.proxy[0], self.proxy[1], deadline, self.cancel_event
             )
+            self.track(sock)
+            SOCKS5_connect(sock, self.host, self.port, deadline, self.auth)
         else:
-            sock = socket.create_connection(
-                (self.host, self.port), timeout=remaining
+            sock = connect_tcp(
+                self.host, self.port, deadline, self.cancel_event
             )
+            self.track(sock)
         if self.use_tls:
+            self.untrack()
             try:
-                sock.settimeout(max(0.05, deadline - time.monotonic()))
                 sock = get_tls_context(self.verify).wrap_socket(
-                    sock, server_hostname=self.host
+                    sock, server_hostname=self.host,
+                    do_handshake_on_connect=False,
                 )
             except BaseException:
                 sock.close()
                 raise
+            self.track(sock)
+            try:
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
+                sock.do_handshake()
+            except BaseException:
+                self.untrack()
+                sock.close()
+                raise
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
         self.sock = sock
 
 
@@ -716,6 +892,7 @@ def fetch(
     max_bytes: int,
     user_agent: str,
     connect_timeout_s: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> FetchResult:
     """download a URL with separate connection and download timeouts."""
     started = time.monotonic()
@@ -724,6 +901,7 @@ def fetch(
     download_deadline: float | None = None
     current = url
     for _hop in range(max_redirects + 1):
+        check_fetch_canceled(cancel_event)
         parts = urllib.parse.urlsplit(current)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https") or not parts.hostname:
@@ -738,7 +916,7 @@ def fetch(
         )
         connection = ProxyConnection(
             parts.hostname, port, use_tls, proxy, auth, verify_tls,
-            connect_timeout_s, download_deadline
+            connect_timeout_s, download_deadline, cancel_event
         )
         try:
             connection.request(
@@ -771,6 +949,7 @@ def fetch(
             chunks: list = []
             total = 0
             while not response.isclosed():
+                check_fetch_canceled(cancel_event)
                 remaining = download_deadline - time.monotonic()
                 if remaining <= 0:
                     raise FetchError("timed out")
@@ -780,21 +959,27 @@ def fetch(
                     pass  # HTTP.client already closed it after the body
                 chunk = response.read(65536)
                 if not chunk:
+                    check_fetch_canceled(cancel_event)
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     raise FetchError("response too large")
                 chunks.append(chunk)
+            check_fetch_canceled(cancel_event)
             return FetchResult(
                 response.status,
                 b"".join(chunks),
                 time.monotonic() - started,
             )
         except FetchError:
+            check_fetch_canceled(cancel_event)
             raise
         except (OSError, http.client.HTTPException, ValueError) as error:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FetchCanceled("canceled") from error
             raise FetchError(f"{type(error).__name__}: {error}") from error
         finally:
+            connection.untrack()
             connection.close()
     raise FetchError("too many redirects")
 
@@ -824,7 +1009,11 @@ def verify_response(item: CheckUrl, result: FetchResult) -> bool:
     return True
 
 
-def check_direct_urls(urls: list, cfg: Settings) -> bool:
+def check_direct_urls(
+    urls: list,
+    cfg: Settings,
+    cancel_event: threading.Event | None = None,
+) -> bool:
     """check every URL directly, without starting Xray or using SOCKS."""
     for item in urls:
         try:
@@ -837,7 +1026,10 @@ def check_direct_urls(urls: list, cfg: Settings) -> bool:
                 cfg.verify_tls,
                 CHECK_MAX_BYTES,
                 cfg.user_agent,
+                cancel_event=cancel_event,
             )
+        except FetchCanceled:
+            raise
         except FetchError as error:
             LOG.debug("direct check failed: %s", error)
             return False
